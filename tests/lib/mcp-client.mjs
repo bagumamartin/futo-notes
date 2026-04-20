@@ -1,3 +1,4 @@
+// Trigger path: megatest verification (no-op)
 /**
  * Shared MCP bridge WebSocket client.
  *
