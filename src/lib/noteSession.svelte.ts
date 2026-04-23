@@ -85,6 +85,10 @@ export interface NoteSession {
   applyExternalContent: (freshContent: string) => void;
   /** Called by sync when the open note was renamed remotely. */
   applyRemoteRename: (toId: string, newTitle: string) => void;
+  /** Called by live collaboration when the open note receives a remote edit. */
+  applyCollaborativeUpdate: (newTitle: string, freshContent: string) => void;
+  /** Called by live collaboration when the shared note title changes. */
+  applyCollaborativeTitle: (newTitle: string) => void;
 }
 
 export function shouldWriteNoteToDisk(params: {
@@ -450,6 +454,20 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     }
   }
 
+  function applyCollaborativeUpdate(newTitle: string, freshContent: string): void {
+    title = newTitle.trim() || title || 'Untitled';
+    suppressSaveOnChange = true;
+    deps.setEditorContent(freshContent, { preserveSelection: true });
+    suppressSaveOnChange = false;
+    debouncedSave();
+  }
+
+  function applyCollaborativeTitle(newTitle: string): void {
+    title = newTitle.trim() || title || 'Untitled';
+    autoResizeTitleTextarea();
+    debouncedSave();
+  }
+
   function applyRemoteRename(toId: string, newTitle: string): void {
     originalId = toId;
     title = newTitle;
@@ -512,6 +530,8 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     cancelAndClear,
     applyExternalContent,
     applyRemoteRename,
+    applyCollaborativeUpdate,
+    applyCollaborativeTitle,
     setPrevNoteId,
   };
 }

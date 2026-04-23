@@ -1,5 +1,36 @@
 # Future: Sharing and Real-Time Collaboration
 
+## Spike Tracking: Hosted Collaboration Link
+
+Acceptance criteria captured from the April 23, 2026 spike request:
+
+- A note owner can open the note `...` menu and choose `Collab`.
+- The app generates a public collaboration link.
+- The link is hosted on the configured Stonefruit server domain/namespace, so self-hosters can expose their own URL.
+- Opening the link in a browser shows a lightweight Stonefruit collaboration page.
+- Edits flow in real time between the desktop editor and the browser collaborator.
+- Server changes are allowed only in `/home/justin/Developer/stonfruit-server-collab` for this spike.
+
+Current spike decisions:
+
+- Collaboration shares are separate from the existing E2EE sync objects.
+- The server stores Yjs CRDT state in `collab_shares.ydoc_state` and keeps plaintext `title`/`content` as query/display projections.
+- The server appends Yjs binary updates to `collab_updates` so room history is durable before snapshot compaction exists.
+- Public access is controlled by an unguessable capability token in the link.
+- The live transport is the `y-websocket` protocol hosted under `/collab/yjs/:shareId`.
+- The merge model is Yjs CRDT text for note body and title, with CodeMirror bound through `y-codemirror.next`.
+- The browser page now uses a bundled CodeMirror/Yjs editor served from the self-hosted server namespace.
+- The browser collaboration page shows a right-side document history panel derived from the persisted Yjs update log.
+
+Follow-up work before productizing:
+
+- Decide whether collaboration contents must be E2EE before public release.
+- Add share management UI: revoke, reuse existing share, copy existing link, and show active collaborators.
+- Reuse the full Stonefruit Svelte editor bundle in the public page instead of the focused server-hosted CodeMirror bundle.
+- Add collaborator names/colors UI instead of hard-coded owner/guest labels.
+- Add update-log compaction and retention policy for `collab_updates`.
+- Add history preview/revert UX once the product semantics are clear.
+
 ## Vision
 
 - Share a link from your phone; anyone can open it in a browser

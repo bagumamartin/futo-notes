@@ -30,6 +30,13 @@
   import { keyboard } from '$lib/keyboard.svelte';
   import { navigate } from '../router';
   import { onToast } from '$lib/toast';
+  import {
+    createCollabShare,
+    createOwnerCollabSession,
+    getConfiguredCollabServer,
+    type CollabEditorBinding,
+    type OwnerCollabSession,
+  } from '$lib/collab';
 
 
   interface Props {
@@ -98,6 +105,13 @@
   // Note menu
   let noteMenuOpen = $state(false);
   let deleteConfirmOpen = $state(false);
+  let collabPanelOpen = $state(false);
+  let collabLink = $state('');
+  let collabStatus = $state('');
+  let collabSession: OwnerCollabSession | null = null;
+  let collabEditorBinding = $state.raw<CollabEditorBinding | null>(null);
+  let editorKey = $state(0);
+  let applyingCollabTitle = false;
 
 
   // Graph sidebar
@@ -314,6 +328,95 @@
     showToast('Note deleted');
   }
 
+  async function copyTextToClipboard(text: string): Promise<boolean> {
+    try {
+      if (isTauri) {
+        const { writeText } = await import('@tauri-apps/plugin-clipboard-manager');
+        await writeText(text);
+      } else {
+        await navigator.clipboard.writeText(text);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function stopCollabSession(options: { resetPanel?: boolean; remount?: boolean } = {}): void {
+    const { resetPanel = true, remount = true } = options;
+    const hadCollabEditor = collabEditorBinding !== null;
+    collabSession?.close();
+    collabSession = null;
+    collabEditorBinding = null;
+    if (resetPanel) {
+      collabLink = '';
+      collabStatus = '';
+      collabPanelOpen = false;
+    }
+    if (remount && hadCollabEditor) editorKey += 1;
+  }
+
+  function handleEditorChange(content: string): void {
+    void content;
+    session.debouncedSave();
+  }
+
+  function handleTitleInput(event: Event): void {
+    session.handleTitleInput(event);
+    if (!applyingCollabTitle) {
+      collabSession?.setTitle(session.title || session.originalId || 'Untitled');
+    }
+  }
+
+  async function handleStartCollab(): Promise<void> {
+    noteMenuOpen = false;
+    if (!getConfiguredCollabServer()) {
+      showToast('Connect sync before starting collab');
+      return;
+    }
+
+    await session.flushSave();
+    const activeId = session.originalId ?? (noteId && noteId !== 'new' ? noteId : null);
+    if (!activeId) {
+      showToast('Save the note before starting collab');
+      return;
+    }
+
+    try {
+      const ownerClientId = crypto.randomUUID?.() ?? `owner-${Date.now()}`;
+      const share = await createCollabShare({
+        noteId: activeId,
+        title: session.title || activeId,
+        content: editor?.getContent() ?? session.content,
+        clientId: ownerClientId,
+      });
+
+      stopCollabSession({ resetPanel: false });
+      const nextSession = createOwnerCollabSession(
+        { ...share, clientId: ownerClientId },
+        {
+          onStatus: (status) => { collabStatus = status; },
+          onTitleChange: (title) => {
+            if (title === session.title) return;
+            applyingCollabTitle = true;
+            session.applyCollaborativeTitle(title);
+            applyingCollabTitle = false;
+          },
+        },
+      );
+      collabSession = nextSession;
+      collabEditorBinding = nextSession.editor;
+      editorKey += 1;
+      collabLink = share.url;
+      collabPanelOpen = true;
+      collabStatus = 'Collab live';
+
+      showToast(await copyTextToClipboard(share.url) ? 'Collab link copied' : 'Collab link ready');
+    } catch (error) {
+      showToast(error instanceof Error ? error.message : 'Failed to start collab');
+    }
+  }
+
   function isSwipeExcludedTarget(target: EventTarget | null): boolean {
     if (!(target instanceof Element)) return false;
     return Boolean(
@@ -377,6 +480,7 @@
   async function loadNoteAndResetUI(id: string | null): Promise<void> {
     noteMenuOpen = false;
     deleteConfirmOpen = false;
+    stopCollabSession();
     if (!id) editorFocused = false;
     await session.loadNote(id);
   }
@@ -618,8 +722,27 @@
               <button onclick={() => { noteMenuOpen = false; void openGraphSidebar(); }}>Graph view</button>
               <button onclick={() => { noteMenuOpen = false; void copyNotePath(); }}>Copy file path</button>
             {/if}
+            <button onclick={() => { void handleStartCollab(); }}>Collab</button>
             <button class="danger" onclick={() => { noteMenuOpen = false; deleteConfirmOpen = true; }}>Delete note</button>
           </div>
+        {/if}
+      </div>
+    {/if}
+    {#if collabPanelOpen && collabLink}
+      <div class="collab-share-popover">
+        <div class="collab-share-heading">Collab link</div>
+        <input
+          class="collab-share-input"
+          readonly
+          value={collabLink}
+          onclick={(event) => (event.currentTarget as HTMLInputElement).select()}
+        />
+        <div class="collab-share-actions">
+          <button onclick={() => { void copyTextToClipboard(collabLink).then((ok) => showToast(ok ? 'Collab link copied' : 'Failed to copy link')); }}>Copy</button>
+          <button onclick={() => { collabPanelOpen = false; }}>Hide</button>
+        </div>
+        {#if collabStatus}
+          <div class="collab-share-status">{collabStatus}</div>
         {/if}
       </div>
     {/if}
@@ -651,7 +774,7 @@
             style="font-family: var(--font-serif); font-size: 30px; font-weight: 700; line-height: 1.2; letter-spacing: -0.01em; color: var(--color-text); resize: none; overflow: hidden; min-height: 36px;"
             placeholder="Untitled"
             bind:value={session.title}
-            oninput={session.handleTitleInput}
+            oninput={handleTitleInput}
             onkeydown={session.handleTitleKeydown}
             onfocus={session.handleTitleFocus}
             onpointerdown={session.handleTitlePointerDown}
@@ -669,13 +792,16 @@
           notes={appCtx.notes}
         />
         <div class="editor-container">
-          <MarkdownEditor
-            bind:this={editor}
-            content={session.content}
-            onchange={session.debouncedSave}
-            oncursorcontext={(ctx) => { cursorOnListLine = ctx.onListLine; }}
-            scrollParent={noteBody ?? null}
-          />
+          {#key editorKey}
+            <MarkdownEditor
+              bind:this={editor}
+              content={session.content}
+              collaboration={collabEditorBinding}
+              onchange={handleEditorChange}
+              oncursorcontext={(ctx) => { cursorOnListLine = ctx.onListLine; }}
+              scrollParent={noteBody ?? null}
+            />
+          {/key}
         </div>
       {:else}
         <ForYouPage onbrowse={() => setDrawerOpen(true)} onquickcapture={createNewNote} />

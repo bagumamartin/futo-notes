@@ -8,7 +8,7 @@
     ViewPlugin
   } from '@codemirror/view';
   import type { DecorationSet, ViewUpdate } from '@codemirror/view';
-  import { EditorState, EditorSelection, Transaction } from '@codemirror/state';
+  import { EditorState, EditorSelection, Transaction, type Extension } from '@codemirror/state';
   import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
   import { markdown, markdownLanguage } from '@codemirror/lang-markdown';
   import { syntaxTree } from '@codemirror/language';
@@ -28,15 +28,17 @@
   import { wikilinkAutocomplete } from '$lib/wikilinkAutocomplete';
   import { acceptCompletion, completionKeymap } from '@codemirror/autocomplete';
   import { navigate } from '../router';
+  import type { CollabEditorBinding } from '$lib/collab';
 
   interface Props {
     content?: string;
     onchange?: (content: string) => void;
     oncursorcontext?: (ctx: { onListLine: boolean }) => void;
     scrollParent?: HTMLElement | null;
+    collaboration?: CollabEditorBinding | null;
   }
 
-  let { content = '', onchange, oncursorcontext, scrollParent = null }: Props = $props();
+  let { content = '', onchange, oncursorcontext, scrollParent = null, collaboration = null }: Props = $props();
 
   let container: HTMLDivElement;
   let view: EditorView | null = $state(null);
@@ -465,7 +467,12 @@
   }
 
   onMount(() => {
-    preloadImages(content, hasFileSystem ? getImageWebPath : undefined, () => view);
+    const collab = collaboration;
+    const initialContent = collab?.initialContent ?? content;
+    const historyExtensions: Extension[] = collab ? [] : [history()];
+    const undoKeymap = collab ? [] : historyKeymap;
+
+    preloadImages(initialContent, hasFileSystem ? getImageWebPath : undefined, () => view);
 
     // Reset anchor state for new editor
     anchorPos = -1;
@@ -476,7 +483,7 @@
       drawSelection(),
       cursorMotionKeymap,
       listContinuationKeymap,
-      history(),
+      ...historyExtensions,
       keymap.of([
         { key: 'Mod-b', run: (v) => { toggleBold(v); return true; } },
         { key: 'Mod-i', run: (v) => { toggleItalic(v); return true; } },
@@ -485,10 +492,11 @@
         indentWithTab,
         ...completionKeymap,
         ...defaultKeymap,
-        ...historyKeymap,
+        ...undoKeymap,
       ]),
       markdown({ base: markdownLanguage }),
       liveMarkdownTransform,
+      ...(collab?.extensions ?? []),
       autoLinkHighlight,
       interactiveTableEditor,
       selectionToolbar,
@@ -511,6 +519,21 @@
         '.cm-content': {
           padding: '0',
           fontFamily: "'Outfit', 'GeneralSans', system-ui, sans-serif",
+        },
+        '.cm-ySelectionCaret': {
+          borderLeftWidth: '2px',
+          borderRightWidth: '0',
+          marginLeft: '-1px',
+        },
+        '.cm-ySelectionInfo': {
+          top: '-1.5em',
+          padding: '2px 7px',
+          borderRadius: '8px 8px 8px 0',
+          fontFamily: "'Outfit', 'GeneralSans', system-ui, sans-serif",
+          fontSize: '11px',
+          fontWeight: '800',
+          lineHeight: '1.35',
+          opacity: '1',
         },
         '.cm-focused': { outline: 'none' }
       }),
@@ -568,7 +591,7 @@
 
     const v = new EditorView({
       state: EditorState.create({
-        doc: content,
+        doc: initialContent,
         extensions
       }),
       parent: container
@@ -611,6 +634,7 @@
 
   $effect(() => {
     if (!view) return;
+    if (collaboration) return;
     // Read `content` to ensure Svelte tracks it as a dependency,
     // but skip the work if this change originated from the editor itself
     // (the editor already has this content — no round-trip needed).
