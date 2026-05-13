@@ -28,16 +28,19 @@ lint:
 
 tauri-dev:
   node scripts/fetch-ort-linux.mjs
+  node scripts/fetch-splade-model.mjs --target linux
   node scripts/tauri-dev.mjs
 
 tauri-prod:
   pnpm run build
   node scripts/fetch-ort-linux.mjs
+  node scripts/fetch-splade-model.mjs --target linux
   cd apps/tauri && WINIT_UNIX_BACKEND=wayland GDK_BACKEND=wayland WEBKIT_DISABLE_DMABUF_RENDERER=1 cargo tauri dev --config src-tauri/tauri.prod.conf.json
 
 tauri-build:
   pnpm run build
   node scripts/fetch-ort-linux.mjs
+  node scripts/fetch-splade-model.mjs --target linux
   # NO_STRIP=true: linuxdeploy ships an old `strip` that can't read
   # .relr.dyn sections emitted by newer binutils (Fedora 39+, Arch, etc.),
   # which breaks AppImage bundling. CI runs on ubuntu:22.04 where stock
@@ -45,6 +48,7 @@ tauri-build:
   cd apps/tauri && NO_STRIP=true cargo tauri build
 
 android-dev:
+  node scripts/fetch-splade-model.mjs --target android
   cd apps/tauri && cargo tauri android dev --config src-tauri/tauri.android.dev-mode.conf.json
 
 android-offline:
@@ -59,6 +63,7 @@ android-offline:
     done
   fi
   pnpm run build
+  node scripts/fetch-splade-model.mjs --target android
   cd apps/tauri
   cargo tauri android build --debug --apk --config src-tauri/tauri.android.offline.conf.json
   if [[ -n "${ANDROID_SERIAL:-}" ]]; then
@@ -80,6 +85,7 @@ android-build:
 ios-dev:
   #!/usr/bin/env bash
   set -euo pipefail
+  node scripts/fetch-splade-model.mjs --target apple >/dev/null
   # Prefer a connected physical iPhone; fall back to a booted simulator.
   # Devices need the Mac's LAN IP for the dev server (127.0.0.1 isn't reachable
   # from the device); simulators reach 127.0.0.1 directly and skip code signing.
@@ -123,6 +129,7 @@ ios-offline:
   IPA_DIR="apps/tauri/src-tauri/gen/apple/build/arm64"
   pnpm run build
   node scripts/fetch-ort-ios.mjs >/dev/null
+  node scripts/fetch-splade-model.mjs --target apple >/dev/null
   # Clean stale IPAs so we always install the freshly built one
   rm -f "$IPA_DIR"/*.ipa
   cd apps/tauri
@@ -258,15 +265,23 @@ deploy-deb:
   # Stamp version from latest git tag + commit distance
   LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
   COMMITS_SINCE=$(git rev-list "${LATEST_TAG}..HEAD" --count)
-  BASE_VER="${LATEST_TAG#v}"
+  # Truncate to MAJOR.MINOR.PATCH — tauri/cargo require strict semver, but
+  # historical tags like v0.1.3.3 have 4 components and would otherwise
+  # produce an invalid version string.
+  BASE_VER=$(echo "${LATEST_TAG#v}" | awk -F. '{ printf "%d.%d.%d", ($1+0), ($2+0), ($3+0) }')
   if [ "$COMMITS_SINCE" -gt 0 ]; then
     VERSION="${BASE_VER}-dev.${COMMITS_SINCE}"
   else
     VERSION="${BASE_VER}"
   fi
   echo "Version: ${VERSION}"
+  # Capture the original version so we can restore only the version field
+  # (not the whole file) at the end — `git checkout -- "$CONF"` would blow
+  # away unrelated uncommitted edits to tauri.conf.json.
+  ORIGINAL_VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('${CONF}')).version)")
   node -e "const fs=require('fs'),f='${CONF}',c=JSON.parse(fs.readFileSync(f));c.version='${VERSION}';fs.writeFileSync(f,JSON.stringify(c,null,2)+'\n')"
   node scripts/fetch-ort-linux.mjs >/dev/null
+  node scripts/fetch-splade-model.mjs --target linux >/dev/null
   # Clean stale bundles so we never install an old one
   rm -rf "$BUNDLE_DIR"
   echo "Building .deb package..."
@@ -277,8 +292,9 @@ deploy-deb:
   pkill -f futo-notes-tauri 2>/dev/null && echo "Stopped running instance." && sleep 1 || true
   echo "Installing ${DEB}..."
   sudo dpkg -i "$DEB"
-  # Restore tauri.conf.json so git stays clean
-  git checkout -- "$CONF"
+  # Restore ONLY the version field — keeps any uncommitted edits to
+  # tauri.conf.json intact (bundle file entries, dev settings, etc.).
+  node -e "const fs=require('fs'),f='${CONF}',c=JSON.parse(fs.readFileSync(f));c.version='${ORIGINAL_VERSION}';fs.writeFileSync(f,JSON.stringify(c,null,2)+'\n')"
   echo "Done. Installed FUTO Notes ${VERSION}."
 
 # Build .rpm from current repo state and install it
@@ -290,15 +306,23 @@ deploy-rpm:
   # Stamp version from latest git tag + commit distance
   LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
   COMMITS_SINCE=$(git rev-list "${LATEST_TAG}..HEAD" --count)
-  BASE_VER="${LATEST_TAG#v}"
+  # Truncate to MAJOR.MINOR.PATCH — tauri/cargo require strict semver, but
+  # historical tags like v0.1.3.3 have 4 components and would otherwise
+  # produce an invalid version string.
+  BASE_VER=$(echo "${LATEST_TAG#v}" | awk -F. '{ printf "%d.%d.%d", ($1+0), ($2+0), ($3+0) }')
   if [ "$COMMITS_SINCE" -gt 0 ]; then
     VERSION="${BASE_VER}-dev.${COMMITS_SINCE}"
   else
     VERSION="${BASE_VER}"
   fi
   echo "Version: ${VERSION}"
+  # Capture the original version so we can restore only the version field
+  # (not the whole file) at the end — `git checkout -- "$CONF"` would blow
+  # away unrelated uncommitted edits to tauri.conf.json.
+  ORIGINAL_VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('${CONF}')).version)")
   node -e "const fs=require('fs'),f='${CONF}',c=JSON.parse(fs.readFileSync(f));c.version='${VERSION}';fs.writeFileSync(f,JSON.stringify(c,null,2)+'\n')"
   node scripts/fetch-ort-linux.mjs >/dev/null
+  node scripts/fetch-splade-model.mjs --target linux >/dev/null
   # Clean stale bundles so we never install an old one
   rm -rf "$BUNDLE_DIR"
   echo "Building .rpm package..."
@@ -314,8 +338,9 @@ deploy-rpm:
   # already installed at the same version), fall back to install for
   # the fresh-install / upgrade / downgrade cases.
   sudo dnf reinstall -y "$RPM" 2>/dev/null || sudo dnf install -y "$RPM"
-  # Restore tauri.conf.json so git stays clean
-  git checkout -- "$CONF"
+  # Restore ONLY the version field — keeps any uncommitted edits to
+  # tauri.conf.json intact (bundle file entries, dev settings, etc.).
+  node -e "const fs=require('fs'),f='${CONF}',c=JSON.parse(fs.readFileSync(f));c.version='${ORIGINAL_VERSION}';fs.writeFileSync(f,JSON.stringify(c,null,2)+'\n')"
   echo "Done. Installed FUTO Notes ${VERSION}."
 
 # Build iOS .ipa from current repo state and install on connected iPhone
@@ -348,16 +373,24 @@ deploy-ios:
   # Stamp version from latest git tag + commit distance
   LATEST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0")
   COMMITS_SINCE=$(git rev-list "${LATEST_TAG}..HEAD" --count)
-  BASE_VER="${LATEST_TAG#v}"
+  # Truncate to MAJOR.MINOR.PATCH — tauri/cargo require strict semver, but
+  # historical tags like v0.1.3.3 have 4 components and would otherwise
+  # produce an invalid version string.
+  BASE_VER=$(echo "${LATEST_TAG#v}" | awk -F. '{ printf "%d.%d.%d", ($1+0), ($2+0), ($3+0) }')
   if [ "$COMMITS_SINCE" -gt 0 ]; then
     VERSION="${BASE_VER}-dev.${COMMITS_SINCE}"
   else
     VERSION="${BASE_VER}"
   fi
   echo "Version: ${VERSION}"
+  # Capture the original version so we can restore only the version field
+  # (not the whole file) at the end — `git checkout -- "$CONF"` would blow
+  # away unrelated uncommitted edits to tauri.conf.json.
+  ORIGINAL_VERSION=$(node -e "console.log(JSON.parse(require('fs').readFileSync('${CONF}')).version)")
   node -e "const fs=require('fs'),f='${CONF}',c=JSON.parse(fs.readFileSync(f));c.version='${VERSION}';fs.writeFileSync(f,JSON.stringify(c,null,2)+'\n')"
   # Fetch ORT xcframework for iOS inference (cached after first run)
   node scripts/fetch-ort-ios.mjs >/dev/null
+  node scripts/fetch-splade-model.mjs --target apple >/dev/null
   # Clean stale build so we never install an old one
   rm -f "$IPA"
   echo "Building iOS .ipa..."
@@ -365,13 +398,17 @@ deploy-ios:
   cd ../..
   if [ ! -f "$IPA" ]; then
     echo "Error: IPA not found at ${IPA}"
-    git checkout -- "$CONF"
+    node -e "const fs=require('fs'),f='${CONF}',c=JSON.parse(fs.readFileSync(f));c.version='${ORIGINAL_VERSION}';fs.writeFileSync(f,JSON.stringify(c,null,2)+'\n')"
     exit 1
   fi
   echo "Installing on device ${DEVICE}..."
   xcrun devicectl device install app --device "$DEVICE" "$IPA"
   echo "Launching..."
   xcrun devicectl device process launch --device "$DEVICE" "$BUNDLE_ID"
-  # Restore stamped files so git stays clean
-  git checkout -- "$CONF" "$INFO_PLIST"
+  # Restore ONLY the stamped version field in tauri.conf.json so any other
+  # uncommitted edits to the config survive. Info.plist is harder to edit
+  # selectively in shell so it's still restored via git checkout — fine in
+  # practice since the plist is auto-generated.
+  node -e "const fs=require('fs'),f='${CONF}',c=JSON.parse(fs.readFileSync(f));c.version='${ORIGINAL_VERSION}';fs.writeFileSync(f,JSON.stringify(c,null,2)+'\n')"
+  git checkout -- "$INFO_PLIST"
   echo "Done. Installed FUTO Notes ${VERSION} on iOS device."

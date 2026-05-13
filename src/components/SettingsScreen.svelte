@@ -11,13 +11,15 @@
   import { formatRelativeTime } from '$lib/utils';
   import { invoke } from '@tauri-apps/api/core';
   import type { InferenceTestResult } from '$lib/testInference';
+  import { searchSubsystem } from '$lib/notes.svelte';
 
   interface Props {
     onclose: () => void;
     onimported: (count: number) => void;
+    onreindex: () => void;
   }
 
-  let { onclose, onimported }: Props = $props();
+  let { onclose, onimported, onreindex }: Props = $props();
 
   let nuking = $state(false);
   let nukeConfirm = $state(false);
@@ -498,6 +500,27 @@
             </table>
             <p class="settings-btn-desc settings-hint">Output: {benchResults[0].dims}-dim vectors. The real indexer holds one session — load cost is paid once.</p>
           {/if}
+        </div>
+      </section>
+
+      <section class="settings-section">
+        <h3 class="settings-section-title">Search</h3>
+        <div class="settings-card">
+          <p class="settings-btn-desc settings-hint" style="margin-top: 0">
+            Rebuild the semantic search index from scratch. Use this if search is
+            missing notes or feels stale. The app will index every note again
+            (a few minutes for large libraries).
+          </p>
+          {#if searchSubsystem.status.totalCount > 0}
+            <p class="settings-btn-desc settings-hint">
+              {searchSubsystem.status.indexedCount} of {searchSubsystem.status.totalCount} notes indexed.
+            </p>
+          {/if}
+          <div class="settings-actions">
+            <button class="settings-btn settings-btn-inline" onclick={onreindex}>
+              Re-index search
+            </button>
+          </div>
         </div>
       </section>
 

@@ -13,10 +13,16 @@
   // Lazy-loaded: SearchPopup only needed when user opens search (Ctrl+P or button)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let SearchPopup: any = $state(null);
+  // Lazy-loaded: MigrationProgress shown on first launch when the SPLADE
+  // sparse index hasn't been built yet.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let MigrationProgress: any = $state(null);
   import {
     getAllNotes,
     createNote,
     deleteNote,
+    refreshSparseStatus,
+    searchSubsystem,
   } from '$lib/notes.svelte';
   import { sanitizeFilename } from '$lib/utils';
   import type { SyncSummary } from '$lib/syncServiceE2ee';
@@ -93,6 +99,45 @@
       SearchPopup = (await import('./SearchPopup.svelte')).default;
     }
     searchOpen = true;
+  }
+
+  // SPLADE migration UI. Decide once `searchSubsystem.initialized` flips true:
+  // if the encoder isn't ready and there are notes to encode, show the modal.
+  // It dismisses itself when `oncomplete` fires.
+  let migrationOpen = $state(false);
+  $effect(() => {
+    if (!isTauri) return;
+    if (!searchSubsystem.initialized) return;
+    if (migrationOpen) return;
+    const hasNotes = getAllNotes().length > 0;
+    const needsMigration =
+      !searchSubsystem.status.ready &&
+      searchSubsystem.status.fallbackReason !== 'model_file_missing' &&
+      hasNotes;
+    if (needsMigration) {
+      void (async () => {
+        if (!MigrationProgress) {
+          MigrationProgress = (await import('./MigrationProgress.svelte')).default;
+        }
+        migrationOpen = true;
+      })();
+    }
+  });
+
+  // Kick off the first status fetch when the shell mounts.
+  $effect(() => {
+    void refreshSparseStatus();
+  });
+
+  // Manual re-index trigger from Settings. Closes settings and re-uses the
+  // MigrationProgress modal — the modal's onMount kicks `migrate_sparse_index`
+  // which rebuilds the index from scratch, same path as first-launch.
+  async function handleReindexSearch(): Promise<void> {
+    settingsOpen = false;
+    if (!MigrationProgress) {
+      MigrationProgress = (await import('./MigrationProgress.svelte')).default;
+    }
+    migrationOpen = true;
   }
 
   function handleSearchSelect(id: string): void {
@@ -831,6 +876,7 @@
   <SettingsScreen
     onclose={() => { settingsOpen = false; }}
     onimported={handleImported}
+    onreindex={handleReindexSearch}
   />
 {/if}
 
@@ -855,6 +901,10 @@
 
 {#if searchOpen && SearchPopup}
   <SearchPopup onclose={() => { searchOpen = false; }} onselect={handleSearchSelect} />
+{/if}
+
+{#if migrationOpen && MigrationProgress}
+  <MigrationProgress oncomplete={() => { migrationOpen = false; }} />
 {/if}
 
 {#if movePickerOpen}

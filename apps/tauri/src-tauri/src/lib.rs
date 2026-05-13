@@ -176,6 +176,12 @@ pub fn run() {
                     })
                     .unwrap();
             }
+            // Spawn the SPLADE persist worker and load the on-disk index
+            // (if any). On a fresh install this is fast — empty index, no
+            // disk read. On subsequent launches it restores the migration
+            // work so users don't re-encode their corpus on every boot.
+            core::splade_search::init_on_startup(_app.handle());
+
             // On Linux, disable native GTK decorations so the frontend can
             // render its own Breeze-style titlebar consistently across DEs.
             #[cfg(target_os = "linux")]
@@ -217,6 +223,12 @@ pub fn run() {
             // the module level in core::inference_dev so the command only
             // exists in debug builds and non-iOS targets.
             inference_test_embed,
+            // SPLADE sparse retrieval — replaces BM25 as primary search
+            // once the model file is bundled. See plan in
+            // .claude/plans/bubbly-weaving-hinton.md.
+            sparse_search,
+            sparse_index_status,
+            migrate_sparse_index,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

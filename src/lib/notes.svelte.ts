@@ -24,6 +24,7 @@ import {
   getMtimeMap,
   clearSearchIndex,
 } from './searchIndex';
+import { searchSparse, getSparseStatus, isSparseSearchAvailable, type SparseStatus } from './sparseSearch';
 import { runPool } from './util/pool';
 import { rewriteWikilinks } from './wikilinks';
 import { refreshEmptyFolders } from './folders.svelte';
@@ -453,13 +454,74 @@ export async function deleteAllNotes(): Promise<void> {
   }
 }
 
+/**
+ * Reactive view of the SPLADE sparse-search subsystem. Populated on app boot
+ * and refreshed after migration completes. Components use this to drive the
+ * "Search limited" status badge.
+ */
+export const searchSubsystem = $state<{
+  status: SparseStatus;
+  /** True once the first status fetch has completed at least once. */
+  initialized: boolean;
+}>({
+  status: {
+    ready: false,
+    fallbackReason: 'uninitialized',
+    indexedCount: 0,
+    totalCount: 0,
+  },
+  initialized: false,
+});
+
+/** Refresh `searchSubsystem.status`. Cheap — pure IPC call. */
+export async function refreshSparseStatus(): Promise<void> {
+  if (!isSparseSearchAvailable()) {
+    searchSubsystem.initialized = true;
+    return;
+  }
+  searchSubsystem.status = await getSparseStatus();
+  searchSubsystem.initialized = true;
+}
+
 export async function search(query: string): Promise<SearchResultItem[]> {
   if (!query.trim()) {
     return getAllNotes().map((note) => ({ note, snippet: null }));
   }
-  // Bootstrap runs in the background; wait for it so results are complete
-  // for the first search after launch.
+  // Bootstrap runs in the background; wait for it so the BM25 fallback +
+  // snippet extraction have body data available.
   if (searchIndexReady) await searchIndexReady;
+
+  // Prefer SPLADE if it's ready. Fall back to BM25 silently on failure.
+  if (isSparseSearchAvailable() && searchSubsystem.status.ready) {
+    const sparseHits = await searchSparse(query, 10);
+    if (sparseHits.length > 0) {
+      const queryTerms = query.toLowerCase().split(/\s+/).filter(Boolean);
+      const results: SearchResultItem[] = [];
+      for (const hit of sparseHits) {
+        const note = notesCache.find((n) => n.id === hit.noteId);
+        if (!note) continue;
+        // Reuse the existing BM25 snippet extractor by synthesizing a
+        // SearchHit. Falls back to the lead automatically if the literal
+        // query terms don't appear in the body.
+        const syntheticHit = {
+          noteId: hit.noteId,
+          score: hit.score,
+          terms: queryTerms,
+          queryTerms,
+          match: {},
+        };
+        results.push({
+          note,
+          snippet: extractSnippet(syntheticHit),
+          source: 'keyword' as const,
+        });
+      }
+      return results;
+    }
+    // sparse_search returned empty — likely a tail query. Fall through to
+    // BM25 so the user still gets the prefix-fuzzy-match behavior.
+  }
+
   const hits = searchNotes(query);
   const results: SearchResultItem[] = [];
   for (const hit of hits) {

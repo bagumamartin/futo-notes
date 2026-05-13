@@ -3,6 +3,8 @@
 # Dependencies
 node_modules/
 Pods/
+# Repo uses pnpm; reject stray npm lockfiles
+package-lock.json
 
 # Build output
 dist/
@@ -74,6 +76,9 @@ data/
 # Experiments live in ../notes-experiments
 experiments/
 .tmp
+
+# Offline SPLADE eval scratch (model-selection notebook, not runtime)
+scripts/splade-eval/
 
 # Verification
 test-screenshots

@@ -1371,6 +1371,7 @@ dependencies = [
 name = "futo-notes-inference"
 version = "0.1.0"
 dependencies = [
+ "futo-notes-core",
  "ort",
  "reqwest 0.12.28",
  "serde",
@@ -1379,6 +1380,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokenizers",
  "tracing",
+ "walkdir",
 ]
 
 [[package]]
@@ -1410,6 +1412,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-process",
  "tauri-plugin-single-instance",
+ "tokio",
  "trash",
  "walkdir",
 ]

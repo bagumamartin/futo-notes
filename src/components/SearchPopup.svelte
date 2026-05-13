@@ -1,7 +1,8 @@
 <script lang="ts">
   import type { SearchResultItem } from '../types';
-  import { searchKeyword } from '$lib/notes.svelte';
+  import { searchKeyword, searchSubsystem } from '$lib/notes.svelte';
   import { shouldPreventScrollChaining } from '$lib/touchScrollContain';
+  import SearchStatusBadge from './SearchStatusBadge.svelte';
 
   interface Props {
     onclose: () => void;
@@ -170,7 +171,17 @@
           </svg>
         </button>
       {/if}
+      <SearchStatusBadge
+        ready={searchSubsystem.status.ready}
+        fallbackReason={searchSubsystem.status.fallbackReason}
+      />
     </div>
+
+    <SearchStatusBadge
+      variant="banner"
+      ready={searchSubsystem.status.ready}
+      fallbackReason={searchSubsystem.status.fallbackReason}
+    />
 
     <div class="search-results">
       {#each results as result, i (result.note.id)}
