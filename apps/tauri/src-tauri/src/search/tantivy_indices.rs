@@ -1,0 +1,373 @@
+//! Tantivy index handles for BM25 (keyword) and SPLADE (sparse).
+//!
+//! BM25 schema: one doc per note. Title + body + tags + folder + mtime fast field.
+//! SPLADE schema: one doc per chunk. `terms` field stores pre-tokenized SPLADE
+//! expansion tokens with frequency = `round(weight * SPLADE_SCALE)`. The custom
+//! `WeightedSpladeQuery` scorer reads `term_freq` to recover the weight.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tantivy::collector::{Collector, TopDocs};
+use tantivy::query::QueryParser;
+use tantivy::schema::{
+    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, INDEXED, STORED,
+    STRING,
+};
+use tantivy::tokenizer::PreTokenizedString;
+use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
+
+// Silence unused-import warnings: Collector trait import is required for
+// `Searcher::search` to recognize `TopDocs` as a Collector.
+#[allow(dead_code)]
+fn _collector_in_scope<C: Collector>() {}
+
+use futo_notes_inference::SpladeSparseVec;
+
+use super::SPLADE_SCALE;
+
+/// Schema field handles for the BM25 index.
+pub struct Bm25Schema {
+    pub schema: Schema,
+    pub note_id: Field,
+    pub title: Field,
+    pub body: Field,
+    pub tags: Field,
+    pub folder: Field,
+    pub mtime: Field,
+}
+
+impl Bm25Schema {
+    fn build() -> Self {
+        let mut sb = Schema::builder();
+        // Use the default tokenizer (lowercase + ASCII fold + simple split).
+        let text_opts = TextOptions::default().set_indexing_options(
+            TextFieldIndexing::default()
+                .set_tokenizer("default")
+                .set_index_option(IndexRecordOption::WithFreqsAndPositions),
+        );
+        let note_id = sb.add_text_field("note_id", STRING | STORED);
+        let title = sb.add_text_field("title", text_opts.clone());
+        let body = sb.add_text_field("body", text_opts.clone());
+        let tags = sb.add_text_field("tags", text_opts.clone());
+        let folder = sb.add_text_field("folder", text_opts);
+        // i64 fast field for recency tiebreaks. Numeric fields need INDEXED
+        // for range queries.
+        let mtime = sb.add_i64_field("mtime", FAST | STORED | INDEXED);
+        let schema = sb.build();
+        Self {
+            schema,
+            note_id,
+            title,
+            body,
+            tags,
+            folder,
+            mtime,
+        }
+    }
+}
+
+/// Schema field handles for the SPLADE index.
+pub struct SpladeSchema {
+    pub schema: Schema,
+    pub note_id: Field,
+    pub chunk_idx: Field,
+    pub terms: Field,
+}
+
+impl SpladeSchema {
+    fn build() -> Self {
+        let mut sb = Schema::builder();
+        // `raw` tokenizer means the text is treated as a single token by
+        // default. We bypass tokenization entirely by passing
+        // `PreTokenizedString` documents, so what matters here is that the
+        // tokenizer name resolves at query time when we look up Terms.
+        let terms_opts = TextOptions::default().set_indexing_options(
+            TextFieldIndexing::default()
+                .set_tokenizer("raw")
+                .set_index_option(IndexRecordOption::WithFreqs),
+        );
+        // STRING already enables exact-token indexing; INDEXED only applies
+        // to numeric fields.
+        let note_id = sb.add_text_field("note_id", STRING | STORED);
+        let chunk_idx = sb.add_u64_field("chunk_idx", STORED);
+        let terms = sb.add_text_field("terms", terms_opts);
+        let schema = sb.build();
+        Self {
+            schema,
+            note_id,
+            chunk_idx,
+            terms,
+        }
+    }
+}
+
+/// Combined handle: both indices, their writers, readers, and schemas.
+///
+/// Writers are buffered (10 MB each). Callers commit explicitly via `commit`.
+pub struct TantivyIndices {
+    pub bm25: Index,
+    pub bm25_schema: Bm25Schema,
+    pub bm25_writer: IndexWriter,
+    pub bm25_reader: IndexReader,
+
+    pub splade: Index,
+    pub splade_schema: SpladeSchema,
+    pub splade_writer: IndexWriter,
+    pub splade_reader: IndexReader,
+}
+
+/// Bump when any change makes existing on-disk SPLADE docs unreadable or
+/// produces wrong scores at query time (schema fields, quantization scale,
+/// term naming, ...). On boot, the indexer compares this to a sidecar in the
+/// search dir and blows away both `splade/` and `splade-progress.json` if it
+/// mismatches, forcing a clean reindex.
+pub const SPLADE_INDEX_VERSION: &str = "v2-scale32";
+
+impl TantivyIndices {
+    pub fn open(index_root: &Path) -> Result<Self, String> {
+        std::fs::create_dir_all(index_root).map_err(|e| format!("mkdir search root: {e}"))?;
+
+        // Discard the splade dir if the on-disk version marker doesn't match
+        // the running build. Old SCALE=100 docs read back with garbled scores
+        // under SCALE=32, so silent mismatch is worse than a one-time rebuild.
+        let version_file = index_root.join("splade.version");
+        let existing = std::fs::read_to_string(&version_file).ok();
+        if existing.as_deref() != Some(SPLADE_INDEX_VERSION) {
+            let _ = std::fs::remove_dir_all(index_root.join("splade"));
+            let _ = std::fs::remove_file(index_root.join("splade-progress.json"));
+            let _ = std::fs::write(&version_file, SPLADE_INDEX_VERSION);
+        }
+
+        let bm25_dir = index_root.join("bm25");
+        let splade_dir = index_root.join("splade");
+        std::fs::create_dir_all(&bm25_dir).map_err(|e| format!("mkdir bm25: {e}"))?;
+        std::fs::create_dir_all(&splade_dir).map_err(|e| format!("mkdir splade: {e}"))?;
+
+        let bm25_schema = Bm25Schema::build();
+        let splade_schema = SpladeSchema::build();
+
+        let bm25 = Index::open_or_create(
+            tantivy::directory::MmapDirectory::open(&bm25_dir)
+                .map_err(|e| format!("open bm25 dir: {e}"))?,
+            bm25_schema.schema.clone(),
+        )
+        .map_err(|e| format!("open bm25 index: {e}"))?;
+
+        let splade = Index::open_or_create(
+            tantivy::directory::MmapDirectory::open(&splade_dir)
+                .map_err(|e| format!("open splade dir: {e}"))?,
+            splade_schema.schema.clone(),
+        )
+        .map_err(|e| format!("open splade index: {e}"))?;
+
+        // 50 MB heap split across one indexing thread per writer is plenty
+        // at our corpus size and keeps memory predictable on mobile.
+        let bm25_writer = bm25
+            .writer(50_000_000)
+            .map_err(|e| format!("bm25 writer: {e}"))?;
+        let splade_writer = splade
+            .writer(50_000_000)
+            .map_err(|e| format!("splade writer: {e}"))?;
+
+        let bm25_reader = bm25
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .map_err(|e| format!("bm25 reader: {e}"))?;
+        let splade_reader = splade
+            .reader_builder()
+            .reload_policy(ReloadPolicy::Manual)
+            .try_into()
+            .map_err(|e| format!("splade reader: {e}"))?;
+
+        Ok(Self {
+            bm25,
+            bm25_schema,
+            bm25_writer,
+            bm25_reader,
+            splade,
+            splade_schema,
+            splade_writer,
+            splade_reader,
+        })
+    }
+
+    /// Upsert one note's content into the BM25 index (delete-then-add by note_id).
+    pub fn upsert_note_bm25(
+        &mut self,
+        note_id: &str,
+        title: &str,
+        body: &str,
+        tags: &str,
+        folder: &str,
+        mtime_ms: i64,
+    ) {
+        let term = Term::from_field_text(self.bm25_schema.note_id, note_id);
+        let _ = self.bm25_writer.delete_term(term);
+        let mut doc = TantivyDocument::default();
+        doc.add_text(self.bm25_schema.note_id, note_id);
+        doc.add_text(self.bm25_schema.title, title);
+        doc.add_text(self.bm25_schema.body, body);
+        doc.add_text(self.bm25_schema.tags, tags);
+        doc.add_text(self.bm25_schema.folder, folder);
+        doc.add_i64(self.bm25_schema.mtime, mtime_ms);
+        let _ = self.bm25_writer.add_document(doc);
+    }
+
+    /// Replace all SPLADE docs for a note with the provided chunk vectors.
+    pub fn upsert_note_splade(&mut self, note_id: &str, chunks: &[SpladeSparseVec]) {
+        let term = Term::from_field_text(self.splade_schema.note_id, note_id);
+        let _ = self.splade_writer.delete_term(term);
+        for (idx, vec) in chunks.iter().enumerate() {
+            if vec.indices.is_empty() {
+                continue;
+            }
+            let pre = build_splade_pretokenized(vec);
+            let mut doc = TantivyDocument::default();
+            doc.add_text(self.splade_schema.note_id, note_id);
+            doc.add_u64(self.splade_schema.chunk_idx, idx as u64);
+            doc.add_pre_tokenized_text(self.splade_schema.terms, pre);
+            let _ = self.splade_writer.add_document(doc);
+        }
+    }
+
+    pub fn delete_note(&mut self, note_id: &str) {
+        let bm25_term = Term::from_field_text(self.bm25_schema.note_id, note_id);
+        let _ = self.bm25_writer.delete_term(bm25_term);
+        let splade_term = Term::from_field_text(self.splade_schema.note_id, note_id);
+        let _ = self.splade_writer.delete_term(splade_term);
+    }
+
+    pub fn commit_bm25(&mut self) -> Result<(), String> {
+        self.bm25_writer
+            .commit()
+            .map(|_| ())
+            .map_err(|e| format!("bm25 commit: {e}"))?;
+        self.bm25_reader
+            .reload()
+            .map_err(|e| format!("bm25 reader reload: {e}"))
+    }
+
+    pub fn commit_splade(&mut self) -> Result<(), String> {
+        self.splade_writer
+            .commit()
+            .map(|_| ())
+            .map_err(|e| format!("splade commit: {e}"))?;
+        self.splade_reader
+            .reload()
+            .map_err(|e| format!("splade reader reload: {e}"))
+    }
+
+    /// Top-K BM25 hits for `query`. Empty query returns empty.
+    pub fn search_bm25(&self, query: &str, k: usize) -> Result<Vec<(String, f32)>, String> {
+        if query.trim().is_empty() {
+            return Ok(vec![]);
+        }
+        let searcher = self.bm25_reader.searcher();
+        let parser = QueryParser::for_index(
+            &self.bm25,
+            vec![
+                self.bm25_schema.title,
+                self.bm25_schema.body,
+                self.bm25_schema.tags,
+                self.bm25_schema.folder,
+            ],
+        );
+        // QueryParser parse errors are usually syntax issues from user input;
+        // fall back to a simple-text query by escaping wildcards.
+        let q = match parser.parse_query(query) {
+            Ok(q) => q,
+            Err(_) => {
+                let cleaned = query.replace(|c: char| !c.is_alphanumeric() && c != ' ', " ");
+                parser
+                    .parse_query(&cleaned)
+                    .map_err(|e| format!("query parse: {e}"))?
+            }
+        };
+        let top = searcher
+            .search(&q, &TopDocs::with_limit(k).order_by_score())
+            .map_err(|e| format!("bm25 search: {e}"))?;
+        let mut hits = Vec::with_capacity(top.len());
+        for (score, addr) in top {
+            let doc: TantivyDocument = searcher
+                .doc(addr)
+                .map_err(|e| format!("bm25 doc fetch: {e}"))?;
+            if let Some(note_id) = read_stored_text(&doc, self.bm25_schema.note_id) {
+                hits.push((note_id, score));
+            }
+        }
+        Ok(hits)
+    }
+
+    /// Snapshot of indexed note count in the BM25 index (cheap; reads segment counts).
+    pub fn bm25_num_docs(&self) -> u64 {
+        self.bm25_reader.searcher().num_docs()
+    }
+}
+
+/// Build the pre-tokenized SPLADE representation. Each token appears
+/// `round(weight * SPLADE_SCALE)` times so the Tantivy term-frequency
+/// equals the quantized weight (the field is indexed `WithFreqs`, no
+/// positions — Tantivy counts repeats and that becomes the score input).
+///
+/// Hot path during backfill: a 103-note vault with ~3 chunks/note and
+/// ~150 expansion-terms/chunk produces ~46k Token allocations even at
+/// SCALE=32. Keep this loop tight — no offset bookkeeping (we don't do
+/// positional queries or highlighting on SPLADE terms) and a single
+/// pre-allocated `Vec`.
+fn build_splade_pretokenized(vec: &SpladeSparseVec) -> PreTokenizedString {
+    use tantivy::tokenizer::Token;
+    let est = vec.indices.len() * (SPLADE_SCALE as usize / 2);
+    let mut tokens: Vec<Token> = Vec::with_capacity(est);
+    let mut text_buf = String::with_capacity(vec.indices.len() * 6);
+    for (&idx, &weight) in vec.indices.iter().zip(vec.values.iter()) {
+        let quantized = (weight * SPLADE_SCALE).round() as i64;
+        if quantized <= 0 {
+            continue;
+        }
+        // Append once to the field text (offsets unused by WithFreqs but
+        // required by PreTokenizedString to be non-empty + ordered).
+        let start = text_buf.len();
+        let text = format!("t{}", idx);
+        text_buf.push_str(&text);
+        let end = text_buf.len();
+        text_buf.push(' ');
+        // All repeats share the same offsets and position. Tantivy's posting
+        // writer (`WithFreqs`) only reads token.text and counts occurrences.
+        for _ in 0..quantized {
+            tokens.push(Token {
+                offset_from: start,
+                offset_to: end,
+                position: 0,
+                text: text.clone(),
+                position_length: 1,
+            });
+        }
+    }
+    PreTokenizedString { text: text_buf, tokens }
+}
+
+fn read_stored_text(doc: &TantivyDocument, field: Field) -> Option<String> {
+    use tantivy::schema::Value;
+    doc.get_first(field)
+        .and_then(|v| v.as_str().map(|s| s.to_string()))
+}
+
+/// Index storage location helper (`<app_data_dir>/search`).
+pub fn ensure_index_root(root: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(root).map_err(|e| format!("ensure_index_root: {e}"))?;
+    Ok(root.to_path_buf())
+}
+
+/// Shared read-only handles. Cloned into the indexer's query handle so
+/// `search_query` doesn't need to lock the writer mutex.
+#[derive(Clone)]
+pub struct IndicesReader {
+    pub bm25: Index,
+    pub bm25_schema: Arc<Bm25Schema>,
+    pub bm25_reader: IndexReader,
+    pub splade: Index,
+    pub splade_schema: Arc<SpladeSchema>,
+    pub splade_reader: IndexReader,
+}

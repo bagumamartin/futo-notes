@@ -40,7 +40,11 @@ tauri-prod:
 tauri-build:
   pnpm run build
   node scripts/fetch-ort-linux.mjs
+  # Populate per-platform SPLADE artifact dirs. Linux uses gen/linux/, macOS
+  # uses gen/apple/assets/ (Tauri's bundle.resources mapping pulls it into
+  # FUTO Notes.app/Contents/Resources/). Cheap thanks to the model cache.
   node scripts/fetch-splade-model.mjs --target linux
+  node scripts/fetch-splade-model.mjs --target apple
   # NO_STRIP=true: linuxdeploy ships an old `strip` that can't read
   # .relr.dyn sections emitted by newer binutils (Fedora 39+, Arch, etc.),
   # which breaks AppImage bundling. CI runs on ubuntu:22.04 where stock
@@ -86,12 +90,22 @@ ios-dev:
   #!/usr/bin/env bash
   set -euo pipefail
   node scripts/fetch-splade-model.mjs --target apple >/dev/null
+  node scripts/fetch-ort-ios.mjs >/dev/null
   # Prefer a connected physical iPhone; fall back to a booted simulator.
-  # Devices need the Mac's LAN IP for the dev server (127.0.0.1 isn't reachable
-  # from the device); simulators reach 127.0.0.1 directly and skip code signing.
+  #
+  # Physical device path: USB-only. We bundle the frontend (`pnpm run build`)
+  # instead of pointing the webview at vite, then install via `devicectl` and
+  # forward the Tauri MCP bridge over USB via `iproxy`. Works on locked-down
+  # Wi-Fi (coffee shops, conference networks) where peer-isolation prevents
+  # iPhone → Mac reaches the dev server, and avoids `xcodebuild`'s "developer
+  # disk image could not be mounted" failure mode on devices that haven't been
+  # "prepared for development" recently. See docs/splade-search.md.
+  #
+  # Simulator path: simctl runs natively on the Mac, can reach 127.0.0.1, no
+  # signing — `cargo tauri ios dev` is fine as-is.
   DEVFILE=$(mktemp /tmp/devices.XXXXXX.json)
   xcrun devicectl list devices --json-output "$DEVFILE" >/dev/null 2>&1 || true
-  PHYSICAL=$(python3 -c "
+  PHYSICAL_ID=$(python3 -c "
   import json, sys
   try:
       data = json.load(open('$DEVFILE'))
@@ -101,18 +115,44 @@ ios-dev:
       conn = d.get('connectionProperties', {})
       if conn.get('transportType'):
           name = d.get('deviceProperties', {}).get('name', '')
-          print(name)
+          ident = d.get('identifier', '')
+          print(f'{ident}\\t{name}')
           break
   ")
   rm -f "$DEVFILE"
-  if [ -n "${PHYSICAL}" ]; then
-    HOST=$(ipconfig getifaddr en0 || ipconfig getifaddr en1 || true)
-    if [ -z "${HOST}" ]; then
-      echo "Error: physical device '${PHYSICAL}' is connected but couldn't determine Mac's LAN IP from en0/en1. Is Wi-Fi on?"
+  if [ -n "${PHYSICAL_ID}" ]; then
+    DEVICE_UDID="${PHYSICAL_ID%%$'\t'*}"
+    DEVICE_NAME="${PHYSICAL_ID##*$'\t'}"
+    BUNDLE_ID="com.futo.notes.dev"
+    IPA="apps/tauri/src-tauri/gen/apple/build/arm64/FUTO Notes Dev.ipa"
+    echo "iOS dev: physical device '${DEVICE_NAME}' (${DEVICE_UDID}) — USB-only path"
+    # Pair first so devicectl install/launch can mount its developer service.
+    # Idempotent; cheap if already paired.
+    xcrun devicectl manage pair --device "${DEVICE_UDID}" >/dev/null 2>&1 || true
+    pnpm run build
+    rm -f "$IPA"
+    cd apps/tauri
+    cargo tauri ios build --debug --config src-tauri/tauri.ios.dev.conf.json
+    cd ../..
+    if [ ! -f "$IPA" ]; then
+      echo "Error: IPA not produced at ${IPA}" >&2
       exit 1
     fi
-    echo "iOS dev: physical device '${PHYSICAL}' via ${HOST}"
-    cd apps/tauri && TAURI_DEV_HOST="${HOST}" cargo tauri ios dev "${PHYSICAL}" --host "${HOST}" --config src-tauri/tauri.ios.conf.json --config src-tauri/tauri.ios.dev.conf.json
+    xcrun devicectl device install app --device "${DEVICE_UDID}" "$IPA"
+    xcrun devicectl device process launch --device "${DEVICE_UDID}" "$BUNDLE_ID"
+    # Forward the device's MCP bridge over USB so `mcp-invoke.mjs --port 9224`
+    # talks to the running app without depending on LAN reachability.
+    pkill -f "iproxy 9224 9223" 2>/dev/null || true
+    iproxy 9224 9223 >/dev/null 2>&1 &
+    sleep 1
+    echo ""
+    echo "Installed + launched. App MCP bridge tunneled to ws://127.0.0.1:9224"
+    echo "  node scripts/mcp-invoke.mjs --port 9224 search_status"
+    echo "  node scripts/mcp-invoke.mjs --port 9224 search_debug_paths"
+    echo "  node scripts/mcp-invoke.mjs --port 9224 search_query '{\"query\":\"foo\",\"limit\":5}'"
+    echo ""
+    echo "Logs (only stdout — stderr is dropped on physical iOS):"
+    echo "  idevicesyslog | grep 'FUTO Notes Dev'"
   else
     SIM=$(xcrun simctl list devices booted | awk -F'[()]' '/Booted/ { gsub(/^[[:space:]]+|[[:space:]]+$/, "", $1); print $1; exit }')
     if [ -z "${SIM}" ]; then

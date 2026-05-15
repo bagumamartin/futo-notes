@@ -1,7 +1,8 @@
 pub mod core;
+pub mod search;
 
 use core::*;
-use tauri::{Emitter, Manager};
+use tauri::Manager;
 
 fn should_suppress_libsoup_http2_warning(log_domain: Option<&str>, message: &str) -> bool {
     log_domain == Some("libsoup-http2")
@@ -176,11 +177,11 @@ pub fn run() {
                     })
                     .unwrap();
             }
-            // Spawn the SPLADE persist worker and load the on-disk index
-            // (if any). On a fresh install this is fast — empty index, no
-            // disk read. On subsequent launches it restores the migration
-            // work so users don't re-encode their corpus on every boot.
-            core::splade_search::init_on_startup(_app.handle());
+            // Spin up the search subsystem (two Tantivy indices + indexer
+            // task). Cheap: opens or creates the indices, queues a
+            // reconcile pass against the notes root, then returns. No
+            // blocking I/O on the setup thread.
+            search::init_on_startup(_app.handle());
 
             // On Linux, disable native GTK decorations so the frontend can
             // render its own Breeze-style titlebar consistently across DEs.
@@ -223,12 +224,13 @@ pub fn run() {
             // the module level in core::inference_dev so the command only
             // exists in debug builds and non-iOS targets.
             inference_test_embed,
-            // SPLADE sparse retrieval — replaces BM25 as primary search
-            // once the model file is bundled. See plan in
-            // .claude/plans/bubbly-weaving-hinton.md.
-            sparse_search,
-            sparse_index_status,
-            migrate_sparse_index,
+            // Search subsystem (Tantivy BM25 + SPLADE + RRF). The indexer
+            // task drives reconcile/backfill at boot and consumes
+            // fs:change events for steady-state updates.
+            search::search_query,
+            search::search_status,
+            search::search_rebuild,
+            search::search_debug_paths,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

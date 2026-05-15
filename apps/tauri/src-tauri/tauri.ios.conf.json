@@ -14,6 +14,7 @@
   "bundle": {
     "iOS": {
       "developmentTeam": "2W7AC6T8T5"
-    }
+    },
+    "resources": {}
   }
 }

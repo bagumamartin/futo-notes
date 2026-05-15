@@ -172,15 +172,15 @@
         </button>
       {/if}
       <SearchStatusBadge
-        ready={searchSubsystem.status.ready}
-        fallbackReason={searchSubsystem.status.fallbackReason}
+        ready={searchSubsystem.splade.ready}
+        fallbackReason={searchSubsystem.splade.fallbackReason}
       />
     </div>
 
     <SearchStatusBadge
       variant="banner"
-      ready={searchSubsystem.status.ready}
-      fallbackReason={searchSubsystem.status.fallbackReason}
+      ready={searchSubsystem.splade.ready}
+      fallbackReason={searchSubsystem.splade.fallbackReason}
     />
 
     <div class="search-results">

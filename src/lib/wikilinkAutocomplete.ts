@@ -2,7 +2,6 @@ import { autocompletion, startCompletion } from '@codemirror/autocomplete';
 import type { CompletionContext, CompletionResult, Completion } from '@codemirror/autocomplete';
 import { EditorView } from '@codemirror/view';
 import { getAllNotes } from '$lib/notes.svelte';
-import { searchNotes } from '$lib/searchIndex';
 import { shortestUniqueSuffix } from '$lib/wikilinks';
 
 function makeApply(fullPath: string) {
@@ -41,17 +40,14 @@ function wikilinkCompletions(context: CompletionContext): CompletionResult | nul
   let options: Completion[];
 
   if (query.trim()) {
-    // Ranked search via MiniSearch, fallback to substring filter
-    const hits = searchNotes(query);
-    if (hits.length > 0) {
-      options = hits.slice(0, 20).map((hit) => buildCompletion(hit.noteId));
-    } else {
-      const lowerQ = query.toLowerCase();
-      options = allNotes
-        .filter((n) => n.id.toLowerCase().includes(lowerQ))
-        .slice(0, 20)
-        .map((n) => buildCompletion(n.id));
-    }
+    // Substring filter over note IDs (titles + folder paths). Cheap and
+    // synchronous; the full search backend (Tantivy BM25 + SPLADE) lives
+    // on the Rust side and is async — overkill for autocomplete.
+    const lowerQ = query.toLowerCase();
+    options = allNotes
+      .filter((n) => n.id.toLowerCase().includes(lowerQ))
+      .slice(0, 20)
+      .map((n) => buildCompletion(n.id));
   } else {
     // No query — show 20 most recent notes
     options = allNotes

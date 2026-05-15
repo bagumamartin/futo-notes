@@ -1,8 +1,17 @@
 import type { NotePreview } from "../types";
 import type { FileSystem } from "./platform/types";
 import { extractTags } from "@futo-notes/shared";
-import { extractHeadings } from "./searchIndex";
 import { runPool } from "./util/pool";
+
+function extractHeadings(content: string): string {
+  const lines = content.split('\n');
+  const headings: string[] = [];
+  for (const line of lines) {
+    const m = line.match(/^#{1,6}\s+(.+)$/);
+    if (m) headings.push(m[1].trim());
+  }
+  return headings.join(' ');
+}
 
 // Concurrency for parallel body reads during startup scans. Matches the
 // existing E2EE push/pull pool size — on iOS Tauri IPC serializes enough

@@ -14,17 +14,12 @@ import { pauseSyncV2, resumeSyncV2, waitForSyncIdleV2 } from './autoSyncV2';
 import { extractTags } from '@futo-notes/shared';
 import { scanNotePreviewsWithBodies, makePreview } from './notesIndex';
 import {
-  searchNotes,
-  extractSnippet,
-  addToSearchIndex,
-  removeFromSearchIndex,
-  initSearchIndex,
-  loadPersistedIndex,
-  persistIndex,
-  getMtimeMap,
-  clearSearchIndex,
-} from './searchIndex';
-import { searchSparse, getSparseStatus, isSparseSearchAvailable, type SparseStatus } from './sparseSearch';
+  searchQuery,
+  extractSnippetFromBody,
+  startSearchStatusListener,
+  searchSubsystem,
+  isSearchAvailable,
+} from './search.svelte';
 import { runPool } from './util/pool';
 import { rewriteWikilinks } from './wikilinks';
 import { refreshEmptyFolders } from './folders.svelte';
@@ -38,11 +33,9 @@ const RECONCILE_CONCURRENCY = 8;
 let notesCache = $state<NotePreview[]>([]);
 let initialized = false;
 
-// Tracks the in-flight (or completed) search-index bootstrap so search()
-// can wait for it without blocking initNotes() / UI rendering on it.
-// initNotes() returns as soon as notesCache is populated; the index is
-// built in the background. See AGENTS.md "Editor responsiveness is sacred".
-let searchIndexReady: Promise<void> | null = null;
+// Re-export the search subsystem so existing call sites
+// (`import { searchSubsystem } from './notes.svelte'`) keep working.
+export { searchSubsystem };
 
 const sortedNotes = $derived.by(() =>
   [...notesCache].sort(
@@ -70,7 +63,9 @@ export async function initNotes(onStep?: (label: string) => void): Promise<void>
   await ensureNotesFolder();
 
   onStep?.('initNotes: scanNotePreviewsWithBodies');
-  const { previews, freshBodies } = await scanNotePreviewsWithBodies(getFS());
+  // freshBodies is unused now (Rust owns the index) but the preview cache
+  // it produces is still used to populate notesCache.
+  const { previews } = await scanNotePreviewsWithBodies(getFS());
   notesCache = previews;
 
   // Hydrate the empty-folder set from disk so user-created folders that
@@ -80,126 +75,26 @@ export async function initNotes(onStep?: (label: string) => void): Promise<void>
     console.warn('Empty-folder refresh failed:', err);
   });
 
-  // Build the search index in the background. Search awaits
-  // searchIndexReady, but the UI can render the note list immediately.
-  // Past hangs ("stuck on bootstrapSearchIndex") were not a fast-path
-  // bug to optimize away — they were UI gated on background I/O.
-  searchIndexReady = bootstrapSearchIndex(freshBodies).catch((err) => {
-    console.warn('Search index bootstrap failed:', err);
-  });
+  // Subscribe to search:status events from the Rust indexer. Search is
+  // available almost immediately (BM25 reconcile happens on a Rust
+  // background task triggered by setup). The SPLADE half streams progress
+  // through the same channel.
+  startSearchStatusListener();
 
   onStep?.('initNotes: done');
   initialized = true;
 }
 
-/** Test/diagnostic helper: resolve when the in-flight (or most recent)
- * bootstrap finishes. Always-defined so tests can `await` regardless
- * of whether bootstrap is still running. */
+/** Test/diagnostic helper retained for callers that used to await search
+ *  index bootstrap. The Rust indexer owns the index now, so this resolves
+ *  immediately — search degrades gracefully if the index isn't ready yet. */
 export function whenSearchIndexReady(): Promise<void> {
-  return searchIndexReady ?? Promise.resolve();
-}
-
-/**
- * Ensure the search index reflects the current notesCache. Called at startup
- * and after any bulk filesystem change (external refresh, sync apply).
- *
- * Strategy: try to load the persisted index, then reconcile against the current
- * file mtimes — re-read bodies only for notes that are new or changed. If no
- * persisted index exists, build from scratch, reusing any bodies we already
- * have in hand from `scanNotePreviewsWithBodies`.
- */
-async function bootstrapSearchIndex(freshBodies?: Map<string, string>): Promise<void> {
-  const loaded = await loadPersistedIndex();
-
-  if (loaded) {
-    await reconcileSearchIndex(freshBodies);
-  } else {
-    initSearchIndex();
-    await buildSearchIndexFromScratch(freshBodies);
-  }
-
-  // Persist in the background — don't block startup on disk I/O.
-  void persistIndex();
-}
-
-/**
- * Build the search index from every note in `notesCache`, reusing bodies
- * already read during `scanNotePreviewsWithBodies` (cold preview cache)
- * and only hitting disk for anything that's still missing. Reads run
- * through a bounded pool.
- */
-async function buildSearchIndexFromScratch(
-  freshBodies?: Map<string, string>,
-): Promise<void> {
-  const fs = getFS();
-  const stillNeeded: NotePreview[] = [];
-
-  for (const note of notesCache) {
-    const body = freshBodies?.get(note.id);
-    if (body !== undefined) {
-      addToSearchIndex({ id: note.id, title: noteTitleFromId(note.id), body, mtime: note.modificationTime });
-    } else {
-      stillNeeded.push(note);
-    }
-  }
-
-  if (stillNeeded.length === 0) return;
-
-  await runPool(stillNeeded, RECONCILE_CONCURRENCY, async (note) => {
-    try {
-      const body = await fs.readNote(note.id);
-      addToSearchIndex({ id: note.id, title: noteTitleFromId(note.id), body, mtime: note.modificationTime });
-    } catch {
-      // Skip unreadable files
-    }
-  });
-}
-
-/**
- * Reconcile the search index against the current notesCache: remove entries
- * for deleted notes, and re-read bodies for notes with new/changed mtimes.
- * Reuses `freshBodies` when available to skip redundant IPC.
- */
-async function reconcileSearchIndex(freshBodies?: Map<string, string>): Promise<void> {
-  const fs = getFS();
-  const mtimes = getMtimeMap();
-  const currentIds = new Set(notesCache.map((n) => n.id));
-
-  for (const id of Object.keys(mtimes)) {
-    if (!currentIds.has(id)) removeFromSearchIndex(id);
-  }
-
-  const toRead: NotePreview[] = [];
-  for (const note of notesCache) {
-    if (mtimes[note.id] === note.modificationTime) continue;
-    const cachedBody = freshBodies?.get(note.id);
-    if (cachedBody !== undefined) {
-      addToSearchIndex({ id: note.id, title: noteTitleFromId(note.id), body: cachedBody, mtime: note.modificationTime });
-    } else {
-      toRead.push(note);
-    }
-  }
-
-  if (toRead.length === 0) return;
-  await runPool(toRead, RECONCILE_CONCURRENCY, async (note) => {
-    try {
-      const body = await fs.readNote(note.id);
-      addToSearchIndex({ id: note.id, title: noteTitleFromId(note.id), body, mtime: note.modificationTime });
-    } catch {
-      // Skip unreadable files
-    }
-  });
+  return Promise.resolve();
 }
 
 export async function refreshNotesFromStorage(): Promise<void> {
-  const { previews, freshBodies } = await scanNotePreviewsWithBodies(getFS());
+  const { previews } = await scanNotePreviewsWithBodies(getFS());
   notesCache = previews;
-  // Serialize after any in-flight bootstrap — otherwise the bootstrap
-  // pool and reconcile pool race on the same MiniSearch / mtimeMap.
-  const prior = searchIndexReady ?? Promise.resolve();
-  searchIndexReady = prior.then(() => reconcileSearchIndex(freshBodies));
-  await searchIndexReady;
-  void persistIndex();
   // Reconcile the empty-folder set against disk after any bulk refresh
   // (sync apply, watcher rebuild, folder operation). Background — the
   // sidebar doesn't gate on this.
@@ -231,7 +126,8 @@ export async function createNote(id: string, content: string, overrideMtime?: nu
     modificationTime: mtime,
     tags: extractTags(content),
   });
-  addToSearchIndex({ id, title: noteTitleFromId(id), body: content, mtime });
+  // Indexing happens Rust-side via the watcher + the fs_write_note_atomic
+  // hook. Nothing to do here.
 
   return { id, mtime };
 }
@@ -248,7 +144,6 @@ export async function updateNote(
 
   if (originalId && originalId !== finalId) {
     mtime = await renameNoteFile(originalId, finalId, content, overrideMtime);
-    removeFromSearchIndex(originalId);
     await rewriteWikilinksForRename(originalId, finalId);
   } else {
     mtime = await writeNote(finalId, content, overrideMtime);
@@ -267,8 +162,6 @@ export async function updateNote(
   let idx = notesCache.findIndex(n => n.id === (originalId ?? finalId));
   if (idx < 0 && originalId) idx = notesCache.findIndex(n => n.id === finalId);
   if (idx >= 0) notesCache[idx] = preview; else notesCache.push(preview);
-
-  addToSearchIndex({ id: finalId, title: noteTitleFromId(finalId), body: content, mtime });
 
   return { id: finalId, mtime };
 }
@@ -310,7 +203,6 @@ export async function rewriteWikilinksForRename(
           tags: extractTags(result.text),
         };
       }
-      addToSearchIndex({ id: note.id, title: noteTitleFromId(note.id), body: result.text, mtime: newMtime });
     } catch (err) {
       console.warn(`[wikilink-rewrite] Failed to update ${note.id}:`, err);
     }
@@ -352,15 +244,8 @@ export async function moveNote(
     // re-sort after the disk op completes.
     await moveNoteFile(fromId, finalId);
     const mtime = prev?.modificationTime ?? Date.now();
-    // Re-key the search index from the moved file's body. Body unchanged,
-    // so we just need fromId removed and finalId added.
-    removeFromSearchIndex(fromId);
-    try {
-      const body = await readNoteFile(finalId);
-      addToSearchIndex({ id: finalId, title: noteTitleFromId(finalId), body, mtime });
-    } catch {
-      // Best-effort — file should be readable after rename.
-    }
+    // The Rust indexer picks up the rename via the watcher (Renamed
+    // message). No TS-side index work needed.
     // Other notes' wikilinks targeting fromId now need to point at finalId.
     await rewriteWikilinksForRename(fromId, finalId);
     return { id: finalId, mtime };
@@ -430,9 +315,8 @@ export async function moveNotesUnderPrefix(
 
 export async function deleteNote(id: string): Promise<void> {
   await deleteNoteFile(id);
-  removeFromSearchIndex(id);
   notesCache = notesCache.filter(n => n.id !== id);
-  void persistIndex();
+  // Indexer picks up the unlink via the watcher.
 }
 
 export async function deleteAllNotes(): Promise<void> {
@@ -441,95 +325,72 @@ export async function deleteAllNotes(): Promise<void> {
   pauseSyncV2();
   try {
     await waitForSyncIdleV2();
-    // Wait for any in-flight bootstrap to finish before clearing — otherwise
-    // a stale pool read can re-add a deleted doc after clearSearchIndex().
-    if (searchIndexReady) await searchIndexReady;
     await deleteAllContent();
     notesCache = [];
-    clearSearchIndex();
-    searchIndexReady = Promise.resolve();
-    void persistIndex();
+    // Indexer will receive an `unlink` per file via the watcher and
+    // drop the entries from Tantivy on the next debounce tick.
   } finally {
     resumeSyncV2();
   }
 }
 
-/**
- * Reactive view of the SPLADE sparse-search subsystem. Populated on app boot
- * and refreshed after migration completes. Components use this to drive the
- * "Search limited" status badge.
- */
-export const searchSubsystem = $state<{
-  status: SparseStatus;
-  /** True once the first status fetch has completed at least once. */
-  initialized: boolean;
-}>({
-  status: {
-    ready: false,
-    fallbackReason: 'uninitialized',
-    indexedCount: 0,
-    totalCount: 0,
-  },
-  initialized: false,
-});
-
-/** Refresh `searchSubsystem.status`. Cheap — pure IPC call. */
-export async function refreshSparseStatus(): Promise<void> {
-  if (!isSparseSearchAvailable()) {
-    searchSubsystem.initialized = true;
-    return;
-  }
-  searchSubsystem.status = await getSparseStatus();
-  searchSubsystem.initialized = true;
-}
-
+/** Hybrid search: BM25 alone when SPLADE isn't ready, BM25+SPLADE RRF when it is.
+ *  Snippet extraction happens locally against `notesCache` previews; we don't
+ *  ship bodies through IPC for every result.
+ *
+ *  Non-Tauri fallback: simple TS-side substring scan of note IDs + bodies.
+ *  Web/dev/unit-test environments don't have the Rust indexer; this keeps
+ *  search functional. */
 export async function search(query: string): Promise<SearchResultItem[]> {
-  if (!query.trim()) {
+  const trimmed = query.trim();
+  if (!trimmed) {
     return getAllNotes().map((note) => ({ note, snippet: null }));
   }
-  // Bootstrap runs in the background; wait for it so the BM25 fallback +
-  // snippet extraction have body data available.
-  if (searchIndexReady) await searchIndexReady;
-
-  // Prefer SPLADE if it's ready. Fall back to BM25 silently on failure.
-  if (isSparseSearchAvailable() && searchSubsystem.status.ready) {
-    const sparseHits = await searchSparse(query, 10);
-    if (sparseHits.length > 0) {
-      const queryTerms = query.toLowerCase().split(/\s+/).filter(Boolean);
-      const results: SearchResultItem[] = [];
-      for (const hit of sparseHits) {
-        const note = notesCache.find((n) => n.id === hit.noteId);
-        if (!note) continue;
-        // Reuse the existing BM25 snippet extractor by synthesizing a
-        // SearchHit. Falls back to the lead automatically if the literal
-        // query terms don't appear in the body.
-        const syntheticHit = {
-          noteId: hit.noteId,
-          score: hit.score,
-          terms: queryTerms,
-          queryTerms,
-          match: {},
-        };
-        results.push({
-          note,
-          snippet: extractSnippet(syntheticHit),
-          source: 'keyword' as const,
-        });
-      }
-      return results;
+  if (isSearchAvailable()) {
+    const hits = await searchQuery(trimmed, 50);
+    const results: SearchResultItem[] = [];
+    for (const hit of hits) {
+      const note = notesCache.find((n) => n.id === hit.noteId);
+      if (!note) continue;
+      const snippet = extractSnippetFromBody(note.preview, trimmed);
+      results.push({ note, snippet, source: 'keyword' as const });
     }
-    // sparse_search returned empty — likely a tail query. Fall through to
-    // BM25 so the user still gets the prefix-fuzzy-match behavior.
+    return results;
   }
+  return searchNotesTsFallback(trimmed);
+}
 
-  const hits = searchNotes(query);
+/** Substring search over note IDs and bodies. Used outside Tauri (web/dev,
+ *  tests) where the Rust Tantivy indices don't exist. */
+async function searchNotesTsFallback(query: string): Promise<SearchResultItem[]> {
+  const fs = getFS();
+  const q = query.toLowerCase();
   const results: SearchResultItem[] = [];
-  for (const hit of hits) {
-    const note = notesCache.find((n) => n.id === hit.noteId);
-    if (note) {
-      results.push({ note, snippet: extractSnippet(hit), source: 'keyword' as const });
+  // Cap concurrency so tests with many notes don't fan out unbounded.
+  const candidates = notesCache.slice();
+  await runPool(candidates, RECONCILE_CONCURRENCY, async (note) => {
+    if (note.id.toLowerCase().includes(q)) {
+      results.push({
+        note,
+        snippet: extractSnippetFromBody(note.preview, query),
+        source: 'keyword' as const,
+      });
+      return;
     }
-  }
+    let body: string;
+    try {
+      body = await fs.readNote(note.id);
+    } catch {
+      return;
+    }
+    if (body.toLowerCase().includes(q)) {
+      results.push({
+        note,
+        snippet: extractSnippetFromBody(body, query),
+        source: 'keyword' as const,
+      });
+    }
+  });
   return results;
 }
 

@@ -34,6 +34,7 @@ const REPO_ROOT = resolve(SCRIPT_DIR, '..');
 const BUILD_SCRIPT = join(SCRIPT_DIR, 'build-splade-onnx.py');
 const CACHE_DIR = join(tmpdir(), 'futo-notes-splade-cache');
 const CACHED_MODEL = join(CACHE_DIR, 'splade-model.onnx');
+const CACHED_MODEL_FP16 = join(CACHE_DIR, 'splade-model-fp16.onnx');
 const CACHED_TOKENIZER = join(CACHE_DIR, 'splade-tokenizer.json');
 
 // Where each platform expects the files. Tauri bundling reads from these
@@ -113,7 +114,16 @@ async function placeForPlatform(target) {
   await mkdir(dir, { recursive: true });
   await copyFile(CACHED_MODEL, join(dir, 'splade-model.onnx'));
   await copyFile(CACHED_TOKENIZER, join(dir, 'splade-tokenizer.json'));
-  console.log(`  ${target}: ${dir.replace(REPO_ROOT + '/', '')}/{splade-model.onnx, splade-tokenizer.json}`);
+  // Apple platforms (macOS + iOS) also get the fp16 variant. CoreML EP
+  // doesn't accept the int8-quantized graph; fp16 with seq=128 fixed
+  // shape runs natively on ANE/GPU. The encoder picks fp16 over int8 at
+  // load time when the feature + env are set.
+  if (target === 'apple') {
+    await copyFile(CACHED_MODEL_FP16, join(dir, 'splade-model-fp16.onnx'));
+    console.log(`  ${target}: ${dir.replace(REPO_ROOT + '/', '')}/{splade-model.onnx, splade-model-fp16.onnx, splade-tokenizer.json}`);
+  } else {
+    console.log(`  ${target}: ${dir.replace(REPO_ROOT + '/', '')}/{splade-model.onnx, splade-tokenizer.json}`);
+  }
 }
 
 async function placeForTargetDirs() {
@@ -133,7 +143,7 @@ async function ensureGitignore(dir) {
     body = await readFile(gitignore, 'utf8');
   }
   let changed = false;
-  for (const name of ['splade-model.onnx', 'splade-tokenizer.json']) {
+  for (const name of ['splade-model.onnx', 'splade-model-fp16.onnx', 'splade-tokenizer.json']) {
     if (!body.split('\n').includes(name)) {
       if (body && !body.endsWith('\n')) body += '\n';
       body += `${name}\n`;

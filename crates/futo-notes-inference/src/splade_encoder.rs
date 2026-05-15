@@ -65,14 +65,24 @@ pub struct SpladeDocEncoder {
 impl SpladeDocEncoder {
     /// Load an ONNX SPLADE doc encoder and its tokenizer.
     pub fn load(model_path: &Path, tokenizer_path: &Path) -> Result<Self> {
-        // ORT intra-op thread pool. Cap at 8 — beyond that the AVX2/AVX-512
-        // matmuls in DistilBERT INT8 hit diminishing returns and start fighting
-        // SMT siblings on the same physical core. 8 also matches the typical
-        // physical-core count on dev/desktop machines, which is what the
-        // migration loop runs on.
-        let threads = std::thread::available_parallelism()
-            .map(|n| n.get().min(8))
-            .unwrap_or(4);
+        // ORT intra-op thread pool. When CoreML EP is actually active
+        // (feature compiled AND FUTO_COREML_ON set), most matmuls run on
+        // GPU/ANE so 4 threads of glue is plenty. CPU-only path wants
+        // closer to physical core count; cap at 8 to leave headroom for
+        // the rest of the system while backfill runs.
+        // Override with `FUTO_SPLADE_THREADS=N`.
+        let env_threads = std::env::var("FUTO_SPLADE_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|n| *n > 0);
+        let coreml_active =
+            cfg!(feature = "coreml") && std::env::var("FUTO_COREML_ON").is_ok();
+        let default_cap = if coreml_active { 4 } else { 8 };
+        let threads = env_threads.unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get().min(default_cap))
+                .unwrap_or(2)
+        });
         Self::load_with_threads(model_path, tokenizer_path, threads)
     }
 
@@ -85,20 +95,97 @@ impl SpladeDocEncoder {
     ) -> Result<Self> {
         let mut tokenizer =
             Tokenizer::from_file(tokenizer_path).map_err(|e| Error::Tokenizer(e.to_string()))?;
-        tokenizer.with_padding(Some(PaddingParams::default()));
+        // FUTO_SPLADE_FIXED_SEQ=1 pads every input to seq=512 always. Use this
+        // with the static-shape ONNX exports that CoreML's ANE / MPS compiler
+        // requires (dynamic seq breaks shape inference on those backends).
+        let pad_params = if let Ok(s) = std::env::var("FUTO_SPLADE_FIXED_SEQ") {
+            use tokenizers::utils::padding::{PaddingDirection, PaddingStrategy};
+            let len: usize = s.parse().unwrap_or(SPLADE_MAX_SEQ_LEN);
+            PaddingParams {
+                strategy: PaddingStrategy::Fixed(len),
+                direction: PaddingDirection::Right,
+                pad_to_multiple_of: None,
+                pad_id: 0,
+                pad_type_id: 0,
+                pad_token: "[PAD]".to_string(),
+            }
+        } else {
+            PaddingParams::default()
+        };
+        let trunc_len = std::env::var("FUTO_SPLADE_FIXED_SEQ")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(SPLADE_MAX_SEQ_LEN);
+        tokenizer.with_padding(Some(pad_params));
         tokenizer
             .with_truncation(Some(TruncationParams {
-                max_length: SPLADE_MAX_SEQ_LEN,
+                max_length: trunc_len,
                 strategy: TruncationStrategy::LongestFirst,
                 stride: 0,
                 direction: TruncationDirection::Right,
             }))
             .map_err(|e| Error::Tokenizer(e.to_string()))?;
 
-        let session = Session::builder()?
+        let builder = Session::builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
-            .with_intra_threads(intra_threads)?
-            .commit_from_file(model_path)?;
+            .with_intra_threads(intra_threads)?;
+
+        // CoreML EP: routes DistilBERT matmuls to the Neural Engine / GPU on
+        // Apple Silicon. Falls back to CPU per-op for anything the ANE can't
+        // run. MLProgram format because the older NeuralNetwork format
+        // rejects too many of the ops in the SPLADE MLM head.
+        //
+        // OPT-IN: the bundled INT8-quantized SPLADE model doesn't fully run
+        // through CoreML (some quantized ops are unsupported), so encode
+        // calls error out at runtime. iOS uses a CoreML-compatible model
+        // variant (fp16 with op blocklist) and sets FUTO_COREML_ON=1 + the
+        // matching FUTO_SPLADE_FIXED_SEQ flag. Default off until a desktop
+        // variant of the CoreML model is shipped.
+        #[cfg(feature = "coreml")]
+        let builder = if std::env::var("FUTO_COREML_ON").is_err() {
+            builder
+        } else {
+            use ort::ep::{coreml::{ComputeUnits, ModelFormat}, CoreML};
+            // FUTO_COREML_UNITS supports comma-separated values (e.g. "ane,gpu,cpu")
+            // — each encoder in the pool picks the i-th entry by index, set via
+            // FUTO_COREML_UNITS_IDX. This lets the bench run different units per
+            // session so independent compute resources (ANE / GPU / CPU) all work
+            // in parallel instead of contending for one accelerator.
+            // Default to ANE: on our SPLADE fp16 graph (patched with Cast nodes at
+            // fp16/fp32 boundaries — see `scripts/patch-fp16-casts.py`) the Apple
+            // Neural Engine is ~3x faster than the GPU EP. Override with
+            // FUTO_COREML_UNITS=gpu / cpu / all if needed.
+            let units_csv = std::env::var("FUTO_COREML_UNITS").unwrap_or_else(|_| "ane".to_string());
+            let idx: usize = std::env::var("FUTO_COREML_UNITS_IDX")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let units_list: Vec<&str> = units_csv.split(',').collect();
+            let pick = units_list[idx % units_list.len()];
+            let units = match pick {
+                "all" => ComputeUnits::All,
+                "ane" => ComputeUnits::CPUAndNeuralEngine,
+                "gpu" => ComputeUnits::CPUAndGPU,
+                "cpu" => ComputeUnits::CPUOnly,
+                _ => ComputeUnits::CPUAndGPU,
+            };
+            eprintln!("[splade] encoder slot {idx} → CoreML units {pick}");
+            let format = match std::env::var("FUTO_COREML_FORMAT").as_deref() {
+                Ok("nn") => ModelFormat::NeuralNetwork,
+                _ => ModelFormat::MLProgram,
+            };
+            let static_shapes = std::env::var("FUTO_COREML_STATIC").is_ok();
+            builder.with_execution_providers([
+                CoreML::default()
+                    .with_compute_units(units)
+                    .with_model_format(format)
+                    .with_static_input_shapes(static_shapes)
+                    .build(),
+            ])?
+        };
+
+        let mut builder = builder;
+        let session = builder.commit_from_file(model_path)?;
 
         Ok(Self { session, tokenizer })
     }
@@ -115,6 +202,39 @@ impl SpladeDocEncoder {
             return Ok(Vec::new());
         }
 
+        // When loaded against a [1, 512] static model (CoreML ANE), loop the
+        // texts one-at-a-time. Multi-sample batches violate the static batch
+        // dim and ORT rejects them at run().
+        if std::env::var("FUTO_SPLADE_BATCH1").is_ok() {
+            let mut out = Vec::with_capacity(texts.len());
+            for t in texts {
+                out.extend(self.encode_one_batch1(t)?);
+            }
+            return Ok(out);
+        }
+
+        // FUTO_SPLADE_FIXED_BATCH=N pads each call to exactly N inputs (static
+        // batch model). Last partial chunk is padded with "" placeholders;
+        // pad outputs are discarded.
+        if let Ok(fixed_n) = std::env::var("FUTO_SPLADE_FIXED_BATCH").and_then(|s| s.parse::<usize>().map_err(|_| std::env::VarError::NotPresent)) {
+            let mut out = Vec::with_capacity(texts.len());
+            for window in texts.chunks(fixed_n) {
+                let real = window.len();
+                let mut buf: Vec<&str> = window.to_vec();
+                while buf.len() < fixed_n {
+                    buf.push("[PAD]");
+                }
+                let r = self.encode_dynamic_batch(&buf)?;
+                out.extend(r.into_iter().take(real));
+            }
+            return Ok(out);
+        }
+        self.encode_dynamic_batch(texts)
+    }
+
+    fn encode_dynamic_batch(&mut self, texts: &[&str]) -> Result<Vec<SpladeSparseVec>> {
+
+        let t_tok_start = std::time::Instant::now();
         let encodings = self
             .tokenizer
             .encode_batch(texts.to_vec(), true)
@@ -123,20 +243,21 @@ impl SpladeDocEncoder {
         let batch = encodings.len();
         let seq_len = encodings[0].get_ids().len();
 
-        // DistilBERT-based SPLADE exports take only input_ids + attention_mask
-        // (no token_type_ids — DistilBERT discards segment embeddings).
         let mut input_ids = Vec::with_capacity(batch * seq_len);
         let mut attention_mask = Vec::with_capacity(batch * seq_len);
         for enc in &encodings {
             input_ids.extend(enc.get_ids().iter().map(|&x| x as i64));
             attention_mask.extend(enc.get_attention_mask().iter().map(|&x| x as i64));
         }
+        let tok_ms = t_tok_start.elapsed().as_millis();
 
+        let t_ort_start = std::time::Instant::now();
         let shape = [batch, seq_len];
         let outputs = self.session.run(inputs![
             "input_ids" => TensorRef::from_array_view((shape, input_ids.as_slice()))?,
             "attention_mask" => TensorRef::from_array_view((shape, attention_mask.as_slice()))?,
         ])?;
+        let ort_ms = t_ort_start.elapsed().as_millis();
 
         // SPLADE-family ONNX exports name the MLM logits output `logits`.
         let logits = outputs.get("logits").ok_or(Error::BadModelOutput)?;
@@ -160,13 +281,38 @@ impl SpladeDocEncoder {
             )));
         }
 
-        Ok(splade_pool(
-            data,
-            &attention_mask,
-            batch,
-            seq_len,
-            vocab,
-        ))
+        let t_pool_start = std::time::Instant::now();
+        let pooled = splade_pool(data, &attention_mask, batch, seq_len, vocab);
+        let pool_ms = t_pool_start.elapsed().as_millis();
+        if std::env::var("FUTO_SPLADE_TIMING").is_ok() {
+            eprintln!("[splade timing] batch={batch} seq={seq_len} tok_ms={tok_ms} ort_ms={ort_ms} pool_ms={pool_ms}");
+        }
+        Ok(pooled)
+    }
+
+    fn encode_one_batch1(&mut self, text: &str) -> Result<Vec<SpladeSparseVec>> {
+        let enc = self
+            .tokenizer
+            .encode(text, true)
+            .map_err(|e| Error::Tokenizer(e.to_string()))?;
+        let seq_len = enc.get_ids().len();
+        let input_ids: Vec<i64> = enc.get_ids().iter().map(|&x| x as i64).collect();
+        let attention_mask: Vec<i64> = enc.get_attention_mask().iter().map(|&x| x as i64).collect();
+        let shape = [1usize, seq_len];
+        let t_ort_start = std::time::Instant::now();
+        let outputs = self.session.run(inputs![
+            "input_ids" => TensorRef::from_array_view((shape, input_ids.as_slice()))?,
+            "attention_mask" => TensorRef::from_array_view((shape, attention_mask.as_slice()))?,
+        ])?;
+        let ort_ms = t_ort_start.elapsed().as_millis();
+        let logits = outputs.get("logits").ok_or(Error::BadModelOutput)?;
+        let (out_shape, data) = logits.try_extract_tensor::<f32>()?;
+        let vocab = out_shape[2] as usize;
+        let pooled = splade_pool(data, &attention_mask, 1, seq_len, vocab);
+        if std::env::var("FUTO_SPLADE_TIMING").is_ok() {
+            eprintln!("[splade timing] batch1 seq={seq_len} ort_ms={ort_ms}");
+        }
+        Ok(pooled)
     }
 
     /// Tokenize-only query encoder (the inference-free retrieval path).
@@ -215,46 +361,37 @@ fn splade_pool(
     seq: usize,
     vocab: usize,
 ) -> Vec<SpladeSparseVec> {
+    // The SPLADE activation `log(1 + log(1 + relu(x)))` is monotonically
+    // increasing on x>0, so max(activation) == activation(max). Hoist the
+    // expensive log1p calls out of the hot loop: max-pool first (just relu +
+    // compare, vectorisable), then apply log1p(log1p(...)) once per surviving
+    // nonzero. Drops ~3M log1p calls per batch1×seq=256 down to a few hundred.
     let mut out = Vec::with_capacity(batch);
-    // Dense accumulator: cheaper than a hash map for vocab=30522, and we
-    // re-zero it per batch row.
     let mut pooled = vec![0f32; vocab];
-
     for b in 0..batch {
         pooled.iter_mut().for_each(|v| *v = 0.0);
-
         for s in 0..seq {
-            let m = mask[b * seq + s];
-            if m == 0 {
+            if mask[b * seq + s] == 0 {
                 continue;
             }
             let offset = (b * seq + s) * vocab;
-            for v in 0..vocab {
-                let x = data[offset + v];
-                let activated = if x > 0.0 {
-                    // log1p(log1p(x)) = ln(1 + ln(1 + x))
-                    (1.0 + (1.0 + x).ln()).ln()
-                } else {
-                    0.0
-                };
-                if activated > pooled[v] {
-                    pooled[v] = activated;
+            let row = &data[offset..offset + vocab];
+            for (slot, &x) in pooled.iter_mut().zip(row.iter()) {
+                if x > *slot {
+                    *slot = x;
                 }
             }
         }
-
-        // Compact to sparse: keep only nonzero entries.
         let mut indices = Vec::new();
         let mut values = Vec::new();
         for (i, &v) in pooled.iter().enumerate() {
             if v > 0.0 {
                 indices.push(i as u32);
-                values.push(v);
+                values.push((1.0 + (1.0 + v).ln()).ln());
             }
         }
         out.push(SpladeSparseVec { indices, values });
     }
-
     out
 }
 

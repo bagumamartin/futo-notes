@@ -1,25 +1,18 @@
 <script lang="ts">
-  // Status indicator for the SPLADE sparse search subsystem.
-  //
-  // Two variants:
-  //   - 'icon'   — 16px exclamation badge for the input row (tooltip on hover).
-  //   - 'banner' — full-width inline notice with title + explanation,
-  //                rendered inside the search popup so the user sees it
-  //                while searching.
-  //
-  // Both suppress while migrating (the MigrationProgress modal already
-  // owns that UI) and while ready.
+  // In-popup notice for when the smart search backend isn't available.
+  // The corner indicator (SearchIndexIndicator) shows progress; this banner
+  // explains *why* search quality is degraded when SPLADE is unavailable.
 
-  import type { FallbackReason } from '$lib/sparseSearch';
+  import type { SpladeFallbackReason } from '$lib/search.svelte';
 
   interface Props {
     ready: boolean;
-    fallbackReason: FallbackReason | null;
+    fallbackReason: SpladeFallbackReason | null;
     variant?: 'icon' | 'banner';
   }
   let { ready, fallbackReason, variant = 'icon' }: Props = $props();
 
-  const visible = $derived(!ready && fallbackReason !== null && fallbackReason !== 'migrating');
+  const visible = $derived(!ready && fallbackReason !== null);
 
   const message = $derived.by(() => {
     switch (fallbackReason) {
@@ -32,16 +25,6 @@
         return {
           title: 'Smart search failed to load',
           body: 'The semantic search model is present but the encoder could not start. Restart the app, or check the terminal logs for an error. Search is using keyword-only matching in the meantime.',
-        };
-      case 'uninitialized':
-        return {
-          title: 'Search is still starting up',
-          body: 'The semantic search index is initializing. Results will get smarter in a few seconds.',
-        };
-      case 'fallback_other':
-        return {
-          title: 'Smart search is unavailable',
-          body: 'Search is using keyword-only matching. See the console for details.',
         };
       default:
         return {

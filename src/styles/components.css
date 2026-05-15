@@ -1364,6 +1364,40 @@
   color: var(--color-muted);
 }
 
+/* Search index indicator: stacks to the left of the sync indicator in the
+   bottom-right corner. Allows mouse hover for the tooltip even though
+   syncs are pointer-events: none. */
+.search-index-indicator {
+  position: absolute;
+  bottom: max(16px, calc(16px + env(safe-area-inset-bottom)));
+  /* Sit 44px left of the sync indicator so the spinners don't overlap.
+     On narrow viewports the text label is hidden by the rule below. */
+  right: max(48px, calc(48px + env(safe-area-inset-right)));
+  color: var(--color-primary);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  z-index: 20;
+  cursor: default;
+}
+
+.search-index-indicator.error {
+  color: var(--color-muted);
+}
+
+.search-index-spinner {
+  animation: sync-spin 1s linear infinite;
+}
+
+/* Hide the text on narrow viewports (mobile) — tooltip still carries
+   the count. */
+@media (max-width: 640px) {
+  .search-index-text {
+    display: none;
+  }
+}
+
 /* ===========================
    Sidebar Tag View
    =========================== */

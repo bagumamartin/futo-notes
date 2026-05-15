@@ -42,6 +42,7 @@ struct Args {
     warmup: usize,
     sort_by_length: bool,
     intra_threads: Option<usize>,
+    pool: usize,
 }
 
 fn parse_args() -> Args {
@@ -51,6 +52,7 @@ fn parse_args() -> Args {
         warmup: 0,
         sort_by_length: false,
         intra_threads: None,
+        pool: 1,
         ..Default::default()
     };
     let mut it = std::env::args().skip(1);
@@ -76,6 +78,7 @@ fn parse_args() -> Args {
                         .unwrap(),
                 )
             }
+            "--pool" => out.pool = it.next().expect("--pool needs a value").parse().unwrap(),
             other => panic!("unknown flag: {other}"),
         }
     }
@@ -136,13 +139,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let load_start = Instant::now();
-    let mut encoder = if let Some(t) = args.intra_threads {
-        SpladeDocEncoder::load_with_threads(&model_path, &tokenizer_path, t)?
-    } else {
-        SpladeDocEncoder::load(&model_path, &tokenizer_path)?
-    };
+    let pool_size = args.pool.max(1);
+    eprintln!("[bench] encoder pool size: {pool_size}");
+    let encoders: Vec<std::sync::Mutex<SpladeDocEncoder>> = (0..pool_size)
+        .map(|i| -> Result<_, Box<dyn std::error::Error>> {
+            std::env::set_var("FUTO_COREML_UNITS_IDX", i.to_string());
+            let enc = if let Some(t) = args.intra_threads {
+                SpladeDocEncoder::load_with_threads(&model_path, &tokenizer_path, t)?
+            } else {
+                SpladeDocEncoder::load(&model_path, &tokenizer_path)?
+            };
+            Ok(std::sync::Mutex::new(enc))
+        })
+        .collect::<Result<_, _>>()?;
+    let encoders = std::sync::Arc::new(encoders);
     let load_ms = load_start.elapsed().as_millis();
-    eprintln!("[bench] encoder loaded in {load_ms} ms");
+    eprintln!("[bench] {pool_size} encoder(s) loaded in {load_ms} ms");
 
     let walk_start = Instant::now();
     let notes = collect_notes(&notes_root, args.limit);
@@ -182,45 +194,67 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Warmup: encode a few batches before timing so first-batch overhead
     // (CPU cache, allocator) doesn't pollute the steady-state number.
-    // Pick warmup chunks from the middle of the (possibly sorted) list so
-    // we exercise the typical sequence length rather than the extremes.
+    // Each encoder in the pool warms up separately so CoreML's per-session
+    // compile / first-call lazy init doesn't get charged to the steady state.
     if args.warmup > 0 && !all_chunks.is_empty() {
         let mid = all_chunks.len() / 2;
         let take = args.warmup.min(all_chunks.len());
         let lo = mid.saturating_sub(take / 2);
         let hi = (lo + take).min(all_chunks.len());
         let head = &all_chunks[lo..hi];
-        for batch in head.chunks(args.batch) {
-            let refs: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
-            if !refs.is_empty() {
-                let _ = encoder.encode_batch(&refs)?;
+        for (i, enc) in encoders.iter().enumerate() {
+            let mut e = enc.lock().unwrap();
+            for batch in head.chunks(args.batch) {
+                let refs: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
+                if !refs.is_empty() {
+                    let _ = e.encode_batch(&refs)?;
+                }
             }
+            eprintln!("[bench] warmup of {} chunks done on encoder {i}", args.warmup);
         }
-        eprintln!("[bench] warmup of {} chunks done", args.warmup);
     }
 
-    let mut total_chunks: usize = 0;
-    let mut total_batches: usize = 0;
-    let mut batch_ms_min = u128::MAX;
-    let mut batch_ms_max: u128 = 0;
-    let mut batch_ms_sum: u128 = 0;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use rayon::prelude::*;
+
+    let total_chunks_atom = AtomicUsize::new(0);
+    let total_batches_atom = AtomicUsize::new(0);
+    let batch_ms_min_atom = AtomicU64::new(u64::MAX);
+    let batch_ms_max_atom = AtomicU64::new(0);
+    let batch_ms_sum_atom = AtomicU64::new(0);
+
+    // Build a vec of batches up-front so rayon can parallelise it across the
+    // encoder pool. Each rayon worker grabs an encoder by round-robin and
+    // serialises on its mutex; with pool>=worker-count this is contention-free.
+    let batches: Vec<Vec<(usize, String)>> = all_chunks
+        .chunks(args.batch)
+        .map(|b| b.to_vec())
+        .collect();
 
     let total_start = Instant::now();
-    for batch in all_chunks.chunks(args.batch) {
+    let next_encoder = AtomicUsize::new(0);
+    batches.par_iter().for_each(|batch| {
         let refs: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
         if refs.is_empty() {
-            continue;
+            return;
         }
+        let idx = next_encoder.fetch_add(1, Ordering::Relaxed) % encoders.len();
+        let mut enc = encoders[idx].lock().unwrap();
         let batch_start = Instant::now();
-        let _vecs = encoder.encode_batch(&refs)?;
-        let batch_ms = batch_start.elapsed().as_millis();
-        total_chunks += refs.len();
-        total_batches += 1;
-        batch_ms_min = batch_ms_min.min(batch_ms);
-        batch_ms_max = batch_ms_max.max(batch_ms);
-        batch_ms_sum += batch_ms;
-    }
+        let _vecs = enc.encode_batch(&refs).expect("encode");
+        let batch_ms = batch_start.elapsed().as_millis() as u64;
+        total_chunks_atom.fetch_add(refs.len(), Ordering::Relaxed);
+        total_batches_atom.fetch_add(1, Ordering::Relaxed);
+        batch_ms_min_atom.fetch_min(batch_ms, Ordering::Relaxed);
+        batch_ms_max_atom.fetch_max(batch_ms, Ordering::Relaxed);
+        batch_ms_sum_atom.fetch_add(batch_ms, Ordering::Relaxed);
+    });
     let total_ms = total_start.elapsed().as_millis();
+    let total_chunks = total_chunks_atom.load(Ordering::Relaxed);
+    let total_batches = total_batches_atom.load(Ordering::Relaxed);
+    let batch_ms_min = batch_ms_min_atom.load(Ordering::Relaxed) as u128;
+    let batch_ms_max = batch_ms_max_atom.load(Ordering::Relaxed) as u128;
+    let batch_ms_sum = batch_ms_sum_atom.load(Ordering::Relaxed) as u128;
 
     let avg_batch_ms = if total_batches > 0 {
         batch_ms_sum as f64 / total_batches as f64

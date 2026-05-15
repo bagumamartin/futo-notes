@@ -7,18 +7,17 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use futo_notes_core::files::{file_mtime_ms, safe_note_path, set_file_mtime_ms};
 #[cfg(test)]
 use futo_notes_core::hash::hash_sha256_bytes;
-use futo_notes_core::sparse_index::SparseIndex;
-use futo_notes_inference::SpladeDocEncoder;
 use tauri::{AppHandle, Emitter, Manager, State};
 use walkdir::WalkDir;
 
 pub(crate) use futo_notes_core::files::{now_ms, write_atomic_text};
+
+use crate::search;
 
 #[derive(Default)]
 pub struct CoreState {
@@ -31,19 +30,9 @@ pub struct CoreState {
     /// lands; an unmatched From after the window flushes as a delete.
     pending_renames: Arc<Mutex<HashMap<u128, PendingRename>>>,
 
-    /// Lazy-loaded SPLADE doc encoder. Initialized on first sparse_search /
-    /// migrate / encode_note call. Once initialized, reused for the process
-    /// lifetime.
-    splade_encoder: Arc<OnceLock<Mutex<SpladeDocEncoder>>>,
-    /// In-memory sparse index. Populated by migrate_sparse_index, kept fresh
-    /// by encode_note_sparse_best_effort, and loaded from disk on app startup.
-    splade_index: Arc<Mutex<SparseIndex>>,
-    /// Last known status of the sparse search subsystem.
-    splade_status: Arc<Mutex<splade_search::SparseStatus>>,
-    /// "Dirty since last persist" flag. Set on every upsert/remove; cleared
-    /// by the background persist worker that flushes the index to disk on a
-    /// trailing-edge debounce (see `splade_search::spawn_persist_worker`).
-    splade_dirty: Arc<AtomicBool>,
+    /// Search subsystem: two Tantivy indices + the indexer task. Set up
+    /// in `search::init_on_startup` from the Tauri setup hook.
+    pub search: search::SearchState,
 }
 
 struct PendingRename {
@@ -325,20 +314,7 @@ pub async fn core_apply_sync_delta_v2(
     input: V2SyncApplyInput,
 ) -> Result<V2SyncApplyOutput, String> {
     let suppressed = state.suppressed_watcher_events.clone();
-    // Capture filename → content map BEFORE moving `input` into the closure,
-    // so we can re-encode sync-applied notes after the write succeeds.
-    let updates_for_encode: Vec<(String, String)> = input
-        .update
-        .iter()
-        .map(|u| (u.filename.clone(), u.content.clone()))
-        .collect();
-    let conflicts_for_encode: Vec<(String, String)> = input
-        .conflicts
-        .iter()
-        .map(|c| (c.filename.clone(), c.content.clone()))
-        .collect();
-    let deletes_for_encode: Vec<String> = input.delete.clone();
-    let app_for_encode = app.clone();
+    let app_for_index = app.clone();
 
     let output = tauri::async_runtime::spawn_blocking(move || {
         let base = notes_root(&app)?;
@@ -347,34 +323,23 @@ pub async fn core_apply_sync_delta_v2(
     .await
     .map_err(task_join_err)??;
 
-    // Re-encode every sync-applied note into the sparse index. Sync used to
-    // be a silent gap: notes arriving from another device weren't searchable
-    // until the user edited and re-saved them locally. Now we encode here
-    // too, on the same best-effort terms as the save path.
-    let applied: std::collections::HashSet<String> = output
-        .updated_filenames
-        .iter()
-        .chain(output.conflict_filenames.iter())
-        .cloned()
-        .collect();
-    let removed: std::collections::HashSet<String> =
-        output.deleted_filenames.iter().cloned().collect();
-    tauri::async_runtime::spawn_blocking(move || {
-        for (filename, content) in updates_for_encode.into_iter().chain(conflicts_for_encode) {
-            if applied.contains(&filename) {
-                splade_search::encode_note_sparse_best_effort(
-                    &app_for_encode,
-                    &filename,
-                    &content,
-                );
-            }
+    // Push every applied filename into the search indexer. The watcher's
+    // event for these writes is suppressed (sync-write feedback loop), so
+    // we have to tell the indexer directly. Conflicts are written as
+    // separate `.conflict.md` files; treat them like updates.
+    {
+        let st = app_for_index.state::<CoreState>();
+        for filename in output
+            .updated_filenames
+            .iter()
+            .chain(output.conflict_filenames.iter())
+        {
+            st.search.send(search::indexer::IndexerMsg::Changed(filename.clone()));
         }
-        for filename in deletes_for_encode {
-            if removed.contains(&filename) {
-                splade_search::remove_note_sparse_best_effort(&app_for_encode, &filename);
-            }
+        for filename in &output.deleted_filenames {
+            st.search.send(search::indexer::IndexerMsg::Removed(filename.clone()));
         }
-    });
+    }
 
     Ok(output)
 }
@@ -512,13 +477,8 @@ pub async fn fs_write_note_atomic(
     content: String,
     modified_at_ms: Option<i64>,
 ) -> Result<i64, String> {
-    let app_for_encode = app.clone();
-    // fs_write_note_atomic takes `id` without the `.md` suffix
-    // (safe_note_path appends it). The SPLADE index keys notes by their
-    // relative-path-with-`.md` form so the same key matches both the save
-    // path and the sync-apply path (which uses `update.filename` directly).
-    let note_id_for_encode = format!("{id}.md");
-    let content_for_encode = content.clone();
+    let app_for_index = app.clone();
+    let id_for_index = format!("{id}.md");
     let mtime = tauri::async_runtime::spawn_blocking(move || {
         let base = notes_root(&app)?;
         fs_write_note_atomic_impl(&base, &id, &content, modified_at_ms)
@@ -526,16 +486,11 @@ pub async fn fs_write_note_atomic(
     .await
     .map_err(task_join_err)??;
 
-    // Best-effort SPLADE re-encode in the background. Failures don't block
-    // the save (logged inside the helper). Persist happens lazily via the
-    // debounced background worker.
-    tauri::async_runtime::spawn_blocking(move || {
-        splade_search::encode_note_sparse_best_effort(
-            &app_for_encode,
-            &note_id_for_encode,
-            &content_for_encode,
-        );
-    });
+    // Tell the search indexer about the save. The watcher will also see this
+    // write, but routing here gives us a deterministic update on platforms
+    // where notify is flaky.
+    let st = app_for_index.state::<CoreState>();
+    st.search.send(search::indexer::IndexerMsg::Changed(id_for_index));
 
     Ok(mtime)
 }
@@ -632,6 +587,10 @@ pub async fn fs_paste_clipboard_image(app: AppHandle) -> Result<String, String> 
 
 /// Emit a single `fs:change` event for a relative path under the notes
 /// root. `change_type` is one of "add", "change", "unlink".
+///
+/// Also pushes an indexer message regardless of JS-side suppression — the
+/// search indexer needs to track every disk change, even those originating
+/// from our own sync writes.
 fn emit_fs_change(
     app: &AppHandle,
     suppressed: &Arc<Mutex<HashMap<String, i64>>>,
@@ -644,6 +603,19 @@ fn emit_fs_change(
     let lower = rel_path.to_lowercase();
     if !lower.ends_with(".md") && !lower.ends_with(".txt") {
         return;
+    }
+    // Indexer push — runs before the JS suppression check so sync-applied
+    // writes still hit the index.
+    {
+        let st = app.state::<CoreState>();
+        let msg = match change_type {
+            "unlink" => Some(search::indexer::IndexerMsg::Removed(rel_path.to_string())),
+            "add" | "change" => Some(search::indexer::IndexerMsg::Changed(rel_path.to_string())),
+            _ => None,
+        };
+        if let Some(m) = msg {
+            st.search.send(m);
+        }
     }
     let should_suppress = if let Ok(mut map) = suppressed.lock() {
         let now = now_ms();
@@ -671,6 +643,13 @@ fn emit_fs_rename(
     from: &str,
     to: &str,
 ) {
+    {
+        let st = app.state::<CoreState>();
+        st.search.send(search::indexer::IndexerMsg::Renamed {
+            from: from.to_string(),
+            to: to.to_string(),
+        });
+    }
     let suppress_from = if let Ok(mut map) = suppressed.lock() {
         let now = now_ms();
         map.retain(|_, expiry| *expiry > now);
@@ -1260,593 +1239,131 @@ mod inference_dev {
 pub use inference_dev::inference_test_embed;
 
 // ---------------------------------------------------------------------------
-// SPLADE sparse search — Phase 1
+// SPLADE / search helpers — paths only
 // ---------------------------------------------------------------------------
 //
-// Doc-side: SpladeDocEncoder runs the OS-v3-doc-distill DistilBERT ONNX over
-// each chunk on every save (debounced) and after first-launch migration.
-// Query-side: tokenize-only (no model forward pass) — WordPiece IDs against
-// the doc-expanded inverted index. See `scripts/splade-eval/eval.py` for the
-// reference implementation that established this model + scoring choice.
-//
-// Phase 1 wires the commands in but tolerates a missing model file: if the
-// ONNX hasn't been bundled yet, the status command reports
-// `fallback_reason: "model_file_missing"` and search falls back to BM25 in TS.
-pub(crate) mod splade_search {
-    use std::path::{Path, PathBuf};
-    use std::sync::atomic::Ordering;
-    use std::sync::Mutex;
-    use std::time::{Duration, Instant};
+// The full SPLADE encoder + index implementation now lives in
+// `apps/tauri/src-tauri/src/search/`. The helpers below are the small set
+// of cross-platform path probes the indexer needs and that lived inside
+// the old `splade_search` module: app data dir, model file location,
+// tokenizer file location.
 
-    use serde::{Deserialize, Serialize};
-    use tauri::{AppHandle, Emitter, Manager, State};
-    use walkdir::WalkDir;
-
-    use futo_notes_core::search::{build_embedding_text, chunk_content_with_target};
-    use futo_notes_core::sparse_index::SparseIndex;
-    use futo_notes_inference::{tokenize_only_query, SpladeDocEncoder};
-
-    /// Target tokens per chunk for SPLADE encoding. DistilBERT caps positions
-    /// at 512; chunker uses word-count × 1.3, so 400 keeps the worst-case
-    /// WordPiece-token count under the cap.
-    pub(crate) const SPLADE_TARGET_TOKENS: usize = 400;
-
-    /// On-disk index filename, sibling to .md notes in the notes root.
-    /// Matches the location pattern of `.search-index-v1.json` (BM25).
-    const SPLADE_INDEX_FILENAME: &str = ".search-splade-v1.bin";
-
-    /// Trailing-edge debounce window for the index persist worker. Encodes
-    /// happen in-memory immediately; the disk flush waits until the corpus
-    /// has been quiet for this long. Tradeoff: if the app crashes within
-    /// this window, the very-recent edits' encodings are lost — but the
-    /// startup reconciler (TODO) catches that by re-encoding any note whose
-    /// mtime is newer than the persisted index. Worst case: a re-encode on
-    /// next launch, not lost search quality.
-    const PERSIST_DEBOUNCE: Duration = Duration::from_secs(10);
-
-    /// One result row returned to the webview.
-    #[derive(Debug, Clone, Serialize)]
-    #[serde(rename_all = "camelCase")]
-    pub struct SparseHit {
-        pub note_id: String,
-        pub score: f32,
+/// App data dir, respecting `FUTO_NOTES_DATA_DIR` (test isolation) and
+/// otherwise the platform's default.
+pub(crate) fn app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(p) = env_data_dir() {
+        return Ok(p);
     }
-
-    /// Subsystem status reported to the UI. Drives the search-status badge
-    /// and the migration progress modal's "ready" state.
-    #[derive(Debug, Clone, Serialize, Deserialize, Default)]
-    #[serde(rename_all = "camelCase")]
-    pub struct SparseStatus {
-        /// True when the encoder is loaded and the index is non-empty.
-        pub ready: bool,
-        /// When `ready` is false, why. Stable string keys for UI mapping.
-        /// Possible: "uninitialized", "model_file_missing", "encoder_load_failed",
-        /// "migrating", "fallback_other".
-        pub fallback_reason: Option<String>,
-        /// Number of notes currently represented in the index.
-        pub indexed_count: u32,
-        /// Total notes the migration / save path has seen so far.
-        pub total_count: u32,
-    }
-
-    /// Probe known on-disk locations for the bundled ONNX model. Returns the
-    /// first existing path or `None` if no install location has it.
-    ///
-    /// Order:
-    /// 1. `SPLADE_MODEL_PATH` env var (testing, sandboxing).
-    /// 2. Sibling of the running executable (AppImage / Windows / macOS).
-    /// 3. `../lib/futo-notes/splade-model.onnx` (Linux .deb/.rpm install).
-    /// 4. Dev gen/ path: `apps/tauri/src-tauri/gen/{linux,apple,android}/...`.
-    /// 5. App resource dir via Tauri's path resolver.
-    pub fn locate_model_file(app: &AppHandle) -> Option<PathBuf> {
-        if let Ok(p) = std::env::var("SPLADE_MODEL_PATH") {
-            let path = PathBuf::from(p);
-            if path.exists() {
-                return Some(path);
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                let sibling = parent.join("splade-model.onnx");
-                if sibling.exists() {
-                    return Some(sibling);
-                }
-                let lib = parent.join("../lib/futo-notes/splade-model.onnx");
-                if lib.exists() {
-                    return Some(lib);
-                }
-            }
-        }
-        if let Ok(resource) = app.path().resource_dir() {
-            let candidate = resource.join("splade-model.onnx");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-        None
-    }
-
-    /// Same probe, for the tokenizer.json file. Lives next to the model in
-    /// every shipped layout.
-    pub fn locate_tokenizer_file(app: &AppHandle) -> Option<PathBuf> {
-        if let Ok(p) = std::env::var("SPLADE_TOKENIZER_PATH") {
-            let path = PathBuf::from(p);
-            if path.exists() {
-                return Some(path);
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                let sibling = parent.join("splade-tokenizer.json");
-                if sibling.exists() {
-                    return Some(sibling);
-                }
-                let lib = parent.join("../lib/futo-notes/splade-tokenizer.json");
-                if lib.exists() {
-                    return Some(lib);
-                }
-            }
-        }
-        if let Ok(resource) = app.path().resource_dir() {
-            let candidate = resource.join("splade-tokenizer.json");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-        }
-        None
-    }
-
-    /// Path to the on-disk binary index for the given notes root.
-    pub fn index_path(notes_root: &Path) -> PathBuf {
-        notes_root.join(SPLADE_INDEX_FILENAME)
-    }
-
-    fn set_status(state: &State<'_, super::CoreState>, status: SparseStatus) {
-        let mut s = state.splade_status.lock().expect("splade status mutex poisoned");
-        *s = status;
-    }
-
-    fn read_status(state: &State<'_, super::CoreState>) -> SparseStatus {
-        state.splade_status.lock().expect("splade status mutex poisoned").clone()
-    }
-
-    /// Lazy-load the encoder. On success, returns a borrow of the mutex'd
-    /// encoder. On failure, records a fallback reason in the status and
-    /// returns an error string (the caller decides whether to surface or
-    /// swallow it).
-    pub fn ensure_encoder(
-        state: &State<'_, super::CoreState>,
-        app: &AppHandle,
-    ) -> Result<&'static Mutex<SpladeDocEncoder>, String> {
-        // OnceLock returns &Mutex<SpladeDocEncoder> with the cell's lifetime —
-        // which is the lifetime of the State. We re-attribute as 'static via
-        // an unsafe transmute below to satisfy the return type ergonomically;
-        // safe because CoreState lives for the whole app process.
-        let cell = state.splade_encoder.clone();
-        let model_path = match locate_model_file(app) {
-            Some(p) => p,
-            None => {
-                set_status(
-                    state,
-                    SparseStatus {
-                        ready: false,
-                        fallback_reason: Some("model_file_missing".to_string()),
-                        ..read_status(state)
-                    },
-                );
-                return Err("model_file_missing".to_string());
-            }
-        };
-        let tokenizer_path = match locate_tokenizer_file(app) {
-            Some(p) => p,
-            None => {
-                set_status(
-                    state,
-                    SparseStatus {
-                        ready: false,
-                        fallback_reason: Some("model_file_missing".to_string()),
-                        ..read_status(state)
-                    },
-                );
-                return Err("model_file_missing".to_string());
-            }
-        };
-        cell.get_or_init(|| {
-            // First-time load. Log timing for diagnostics; downgrade panics
-            // to a poisoned mutex by panicking only on truly unrecoverable
-            // ORT errors — which we'd want surfaced.
-            let started = Instant::now();
-            let loaded = SpladeDocEncoder::load(&model_path, &tokenizer_path)
-                .expect("SpladeDocEncoder::load failed; check ONNX + tokenizer files");
-            eprintln!("[splade] encoder loaded in {} ms", started.elapsed().as_millis());
-            Mutex::new(loaded)
-        });
-        // Safety: CoreState owns the OnceLock for the process lifetime. The
-        // borrow we hand out is valid for as long as the state is.
-        let r: &Mutex<SpladeDocEncoder> = cell.get().expect("OnceLock just initialized");
-        let r_static: &'static Mutex<SpladeDocEncoder> = unsafe { std::mem::transmute(r) };
-        Ok(r_static)
-    }
-
-    /// Encode all chunks of `content` and upsert them into the in-memory
-    /// index. Best-effort: returns Err on encoder failure but the caller may
-    /// log + ignore so a single bad note doesn't break note save.
-    pub fn encode_and_upsert(
-        state: &State<'_, super::CoreState>,
-        app: &AppHandle,
-        note_id: &str,
-        content: &str,
-    ) -> Result<(), String> {
-        let encoder = ensure_encoder(state, app)?;
-        let chunks = chunk_content_with_target(content, SPLADE_TARGET_TOKENS);
-        if chunks.is_empty() {
-            state.splade_index.lock().expect("splade index mutex poisoned").remove(note_id);
-            return Ok(());
-        }
-        let texts: Vec<String> = chunks
-            .iter()
-            .map(|c| build_embedding_text(note_id, &c.text))
-            .collect();
-        let text_refs: Vec<&str> = texts.iter().map(|s| s.as_str()).collect();
-        let vecs = {
-            let mut enc = encoder.lock().expect("encoder mutex poisoned");
-            enc.encode_batch(&text_refs).map_err(|e| format!("splade encode: {e}"))?
-        };
-        let upsert_data: Vec<(Vec<u32>, Vec<f32>)> = vecs
-            .into_iter()
-            .map(|v| (v.indices, v.values))
-            .collect();
-        state
-            .splade_index
-            .lock()
-            .expect("splade index mutex poisoned")
-            .upsert(note_id, upsert_data);
-        Ok(())
-    }
-
-    /// Migration-time helper: encode many notes in one ORT call.
-    ///
-    /// The per-note `encode_and_upsert` path issues one ORT inference per note,
-    /// which for typical short notes is a batch-of-1 forward pass. Cross-note
-    /// batching folds N notes' chunks into a single call so ORT's matmul SIMD
-    /// is actually saturated. Empirically a 3-5× speedup on the migration
-    /// loop. Per-save we still use the per-note path — encoding is in the
-    /// background and a single note isn't worth complicating that hot path.
-    pub fn encode_and_upsert_batch(
-        state: &State<'_, super::CoreState>,
-        encoder: &Mutex<SpladeDocEncoder>,
-        notes: &[(String, String)], // (note_id, content)
-    ) -> Result<(), String> {
-        let mut all_texts: Vec<String> = Vec::new();
-        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(notes.len());
-        for (note_id, content) in notes {
-            let chunks = chunk_content_with_target(content, SPLADE_TARGET_TOKENS);
-            let start = all_texts.len();
-            for c in chunks {
-                all_texts.push(build_embedding_text(note_id, &c.text));
-            }
-            ranges.push((start, all_texts.len()));
-        }
-
-        if all_texts.is_empty() {
-            let mut idx = state.splade_index.lock().expect("splade index mutex poisoned");
-            for (note_id, _) in notes {
-                idx.remove(note_id);
-            }
-            return Ok(());
-        }
-
-        let text_refs: Vec<&str> = all_texts.iter().map(|s| s.as_str()).collect();
-        let vecs = {
-            let mut enc = encoder.lock().expect("encoder mutex poisoned");
-            enc.encode_batch(&text_refs).map_err(|e| format!("splade encode: {e}"))?
-        };
-
-        let mut idx = state.splade_index.lock().expect("splade index mutex poisoned");
-        for ((note_id, _), (start, end)) in notes.iter().zip(ranges.iter()) {
-            if start == end {
-                idx.remove(note_id);
-                continue;
-            }
-            let note_vecs: Vec<(Vec<u32>, Vec<f32>)> = vecs[*start..*end]
-                .iter()
-                .map(|v| (v.indices.clone(), v.values.clone()))
-                .collect();
-            idx.upsert(note_id, note_vecs);
-        }
-        Ok(())
-    }
-
-    /// Persist the current in-memory index to disk. Atomic via tmp-rename.
-    /// `state.splade_index` is locked while writing; for large indexes this
-    /// is a 50-100 ms hold. Acceptable because saves only fire ~once per
-    /// `PERSIST_DEBOUNCE`.
-    fn persist_index_with(
-        index: &std::sync::Arc<Mutex<SparseIndex>>,
-        notes_root: &Path,
-    ) -> Result<(), String> {
-        let idx = index.lock().expect("splade index mutex poisoned");
-        let final_path = index_path(notes_root);
-        let tmp_path = final_path.with_extension("bin.tmp");
-        idx.persist(&tmp_path).map_err(|e| format!("splade persist: {e}"))?;
-        std::fs::rename(&tmp_path, &final_path).map_err(|e| format!("splade rename: {e}"))?;
-        Ok(())
-    }
-
-    // -- Tauri commands --
-
-    /// Search the sparse index. Tokenize-only query path (no model forward
-    /// pass). Returns top-k notes by score, descending.
-    #[tauri::command]
-    pub async fn sparse_search(
-        app: AppHandle,
-        query: String,
-        k: usize,
-    ) -> Result<Vec<SparseHit>, String> {
-        tauri::async_runtime::spawn_blocking(move || {
-            let state = app.state::<super::CoreState>();
-            // Tokenizer is owned by the encoder. Load it on demand (this is
-            // the inference-free path, so we don't need the ORT session, just
-            // the WordPiece tokenizer — but they ship paired, and loading
-            // once is fine).
-            let encoder = ensure_encoder(&state, &app)?;
-            let q_vec = {
-                let enc = encoder.lock().expect("encoder mutex poisoned");
-                tokenize_only_query(enc.tokenizer(), &query).map_err(|e| format!("tokenize: {e}"))?
-            };
-            let idx = state.splade_index.lock().expect("splade index mutex poisoned");
-            let top = idx.top_k(&q_vec.indices, &q_vec.values, k);
-            Ok(top
-                .into_iter()
-                .map(|(note_id, score)| SparseHit { note_id, score })
-                .collect())
-        })
-        .await
-        .map_err(super::task_join_err)?
-    }
-
-    /// Report current status. Used by the TS layer to drive the
-    /// search-status badge and decide whether to fall back to BM25.
-    #[tauri::command]
-    pub async fn sparse_index_status(app: AppHandle) -> Result<SparseStatus, String> {
-        let state = app.state::<super::CoreState>();
-        Ok(read_status(&state))
-    }
-
-    /// Run the full migration: walk the notes root, encode every .md file's
-    /// chunks, persist the index. Emits `splade:migrate-progress` events
-    /// every batch so the UI can show a progress bar.
-    #[tauri::command]
-    pub async fn migrate_sparse_index(app: AppHandle) -> Result<SparseStatus, String> {
-        let app_clone = app.clone();
-        tauri::async_runtime::spawn_blocking(move || {
-            let state = app_clone.state::<super::CoreState>();
-            let notes_root = super::notes_root(&app_clone)?;
-
-            // Walk all .md files under the notes root, recursing into
-            // folders. The note_id we store is the relative path including
-            // `.md` extension — same form sync apply uses (see
-            // `safe_relative_md_path`).
-            let mut files: Vec<(PathBuf, String)> = Vec::new();
-            for entry in WalkDir::new(&notes_root).follow_links(false) {
-                let entry = match entry {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                let path = entry.path();
-                if !entry.file_type().is_file() {
-                    continue;
-                }
-                if path.extension().and_then(|s| s.to_str()) != Some("md") {
-                    continue;
-                }
-                let rel = match path.strip_prefix(&notes_root) {
-                    Ok(r) => r,
-                    Err(_) => continue,
-                };
-                let note_id = rel
-                    .to_string_lossy()
-                    .replace(std::path::MAIN_SEPARATOR, "/");
-                if note_id.is_empty() {
-                    continue;
-                }
-                files.push((path.to_path_buf(), note_id));
-            }
-            let total = files.len() as u32;
-
-            set_status(
-                &state,
-                SparseStatus {
-                    ready: false,
-                    fallback_reason: Some("migrating".to_string()),
-                    indexed_count: 0,
-                    total_count: total,
-                },
-            );
-            let _ = app_clone.emit(
-                "splade:migrate-progress",
-                serde_json::json!({ "encoded": 0u32, "total": total }),
-            );
-
-            // Load the encoder once up front so we hit `model_file_missing`
-            // before reading any files. Without this we'd issue one
-            // `ensure_encoder` per batch — fine, but the failure mode is
-            // less obvious.
-            let encoder = match ensure_encoder(&state, &app_clone) {
-                Ok(e) => e,
-                Err(e) if e == "model_file_missing" => {
-                    set_status(
-                        &state,
-                        SparseStatus {
-                            ready: false,
-                            fallback_reason: Some("model_file_missing".to_string()),
-                            indexed_count: 0,
-                            total_count: total,
-                        },
-                    );
-                    return Ok(read_status(&state));
-                }
-                Err(e) => return Err(e),
-            };
-
-            // Cross-note batch size. Conservative default: an ORT forward
-            // holds `batch × seq × vocab` fp32 logits (~125 MiB per note at
-            // seq=512, vocab=30522), and the tokenizer pads to the longest
-            // member of the batch. A single long note inside the group
-            // turns this into the worst case for every member, so we keep
-            // the group small. The splade_bench example sweeps this knob
-            // for the optimal value on a given machine + corpus.
-            const MIGRATE_BATCH_NOTES: usize = 8;
-
-            let mut encoded = 0u32;
-            for batch in files.chunks(MIGRATE_BATCH_NOTES) {
-                let mut batch_notes: Vec<(String, String)> = Vec::with_capacity(batch.len());
-                for (path, note_id) in batch {
-                    if let Ok(content) = std::fs::read_to_string(path) {
-                        batch_notes.push((note_id.clone(), content));
-                    }
-                }
-                if batch_notes.is_empty() {
-                    continue;
-                }
-                if let Err(e) = encode_and_upsert_batch(&state, encoder, &batch_notes) {
-                    eprintln!("[splade] migrate batch skip ({} notes): {e}", batch_notes.len());
-                    continue;
-                }
-                encoded += batch_notes.len() as u32;
-                let _ = app_clone.emit(
-                    "splade:migrate-progress",
-                    serde_json::json!({ "encoded": encoded, "total": total }),
-                );
-            }
-
-            if let Err(e) = persist_index_with(&state.splade_index, &notes_root) {
-                eprintln!("[splade] persist after migrate: {e}");
-            }
-
-            let status = SparseStatus {
-                ready: encoded > 0,
-                fallback_reason: if encoded == 0 {
-                    Some("fallback_other".to_string())
-                } else {
-                    None
-                },
-                indexed_count: encoded,
-                total_count: total,
-            };
-            set_status(&state, status.clone());
-            Ok(status)
-        })
-        .await
-        .map_err(super::task_join_err)?
-    }
-
-    /// Best-effort encode hook called from the note-save path. Re-encodes
-    /// the note into the in-memory index. **Does not persist to disk** — the
-    /// background `persist_worker` flushes lazily on a 10-second trailing-
-    /// edge debounce. This is the difference between a ~50 MB disk write per
-    /// keystroke debounce (bad) and one write per quiet period (fine).
-    ///
-    /// Failures are logged and swallowed so a single encoding error never
-    /// blocks note save.
-    pub fn encode_note_sparse_best_effort(app: &AppHandle, note_id: &str, content: &str) {
-        let state = app.state::<super::CoreState>();
-        if let Err(e) = encode_and_upsert(&state, app, note_id, content) {
-            eprintln!("[splade] encode after save skipped ({note_id}): {e}");
-            return;
-        }
-        state.splade_dirty.store(true, Ordering::Release);
-    }
-
-    /// Best-effort remove hook for the delete path. Removes any chunks for
-    /// `note_id` from the in-memory index and marks dirty.
-    pub fn remove_note_sparse_best_effort(app: &AppHandle, note_id: &str) {
-        let state = app.state::<super::CoreState>();
-        let removed = {
-            let mut idx = state.splade_index.lock().expect("splade index mutex poisoned");
-            if idx.contains_note(note_id) {
-                idx.remove(note_id);
-                true
-            } else {
-                false
-            }
-        };
-        if removed {
-            state.splade_dirty.store(true, Ordering::Release);
-        }
-    }
-
-    /// Tauri-setup-time initializer. Call once at app startup. Loads the
-    /// on-disk index if present and spawns the background persist worker.
-    pub fn init_on_startup(app: &AppHandle) {
-        // Load persisted index. Missing file → empty SparseIndex (the
-        // migration modal will trigger if there are notes to encode).
-        if let Ok(notes_root) = super::notes_root(app) {
-            let path = index_path(&notes_root);
-            match SparseIndex::load(&path) {
-                Ok(loaded) => {
-                    let state = app.state::<super::CoreState>();
-                    let chunk_count = loaded.chunk_count();
-                    let note_count = loaded.note_count();
-                    {
-                        let mut idx =
-                            state.splade_index.lock().expect("splade index mutex poisoned");
-                        *idx = loaded;
-                    }
-                    // Set ready=true so the UI doesn't show the migration
-                    // modal on every launch. The migration modal only
-                    // triggers when notes exist but the index is empty.
-                    set_status(
-                        &state,
-                        SparseStatus {
-                            ready: note_count > 0,
-                            fallback_reason: None,
-                            indexed_count: note_count as u32,
-                            total_count: note_count as u32,
-                        },
-                    );
-                    eprintln!(
-                        "[splade] loaded index: {note_count} notes, {chunk_count} chunks"
-                    );
-                }
-                Err(e) => {
-                    eprintln!("[splade] load failed (will rebuild on demand): {e}");
-                }
-            }
-        }
-
-        spawn_persist_worker(app.clone());
-    }
-
-    /// Background worker that flushes a dirty index to disk every
-    /// `PERSIST_DEBOUNCE` seconds. Sleeps when the index is clean; wakes
-    /// on the next tick.
-    fn spawn_persist_worker(app: AppHandle) {
-        tauri::async_runtime::spawn(async move {
-            loop {
-                tokio::time::sleep(PERSIST_DEBOUNCE).await;
-                let state = app.state::<super::CoreState>();
-                // swap returns the previous value; we run a flush iff it was true.
-                if !state.splade_dirty.swap(false, Ordering::AcqRel) {
-                    continue;
-                }
-                let notes_root = match super::notes_root(&app) {
-                    Ok(p) => p,
-                    Err(_) => continue,
-                };
-                // Run the actual write off the async runtime — it's a
-                // blocking syscall sequence (file create + flush + rename).
-                let state_index = state.splade_index.clone();
-                let _ = tauri::async_runtime::spawn_blocking(move || {
-                    persist_index_with(&state_index, &notes_root)
-                })
-                .await;
-            }
-        });
-    }
+    app.path().app_data_dir().map_err(|e| e.to_string())
 }
 
-pub use splade_search::{migrate_sparse_index, sparse_index_status, sparse_search};
+/// The SPLADE model variant we picked at locate time. fp16 is the
+/// CoreML-friendly fixed-shape build; int8 is the cross-platform default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SpladeModelVariant {
+    Int8Dynamic,
+    Fp16Static128,
+}
+
+/// Probe known on-disk locations for the bundled SPLADE ONNX model.
+///
+/// On Apple platforms with the CoreML feature compiled in, we prefer the
+/// fp16 fixed-shape variant — CoreML can actually run it, where the int8
+/// quantized graph trips up the EP. Other platforms (and FUTO_COREML_OFF=1)
+/// use the int8 dynamic-shape model.
+pub(crate) fn locate_splade_model_file(app: &AppHandle) -> Option<(PathBuf, SpladeModelVariant)> {
+    if let Ok(p) = std::env::var("SPLADE_MODEL_PATH") {
+        let path = PathBuf::from(p);
+        if path.exists() {
+            return Some((path, SpladeModelVariant::Int8Dynamic));
+        }
+    }
+
+    // On Apple platforms (macOS + iOS) prefer fp16 unless the user has
+    // explicitly forced CPU mode via FUTO_COREML_OFF=1. Other platforms
+    // always use int8 (no CoreML EP).
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let prefer_fp16 = std::env::var("FUTO_COREML_OFF").is_err();
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let prefer_fp16 = false;
+
+    let try_variant = |name: &str| -> Option<PathBuf> {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                let sibling = parent.join(name);
+                if sibling.exists() {
+                    return Some(sibling);
+                }
+                let lib = parent.join("../lib/futo-notes").join(name);
+                if lib.exists() {
+                    return Some(lib);
+                }
+            }
+        }
+        if let Ok(resource) = app.path().resource_dir() {
+            // iOS bundles `gen/apple/assets/` as a folder resource (project.yml
+            // declares `path: assets, type: folder`), so the SPLADE files land
+            // under `<resource>/assets/`. macOS flattens them directly into
+            // `Contents/Resources/`. Check both — first the assets-subfolder
+            // path (iOS-friendly), then the flat path (macOS / generic).
+            let assets_candidate = resource.join("assets").join(name);
+            if assets_candidate.exists() {
+                return Some(assets_candidate);
+            }
+            let candidate = resource.join(name);
+            if candidate.exists() {
+                return Some(candidate);
+            }
+        }
+        None
+    };
+
+    if prefer_fp16 {
+        if let Some(p) = try_variant("splade-model-fp16.onnx") {
+            return Some((p, SpladeModelVariant::Fp16Static128));
+        }
+    }
+    if let Some(p) = try_variant("splade-model.onnx") {
+        return Some((p, SpladeModelVariant::Int8Dynamic));
+    }
+    None
+}
+
+/// Probe known on-disk locations for the SPLADE WordPiece tokenizer.json.
+pub(crate) fn locate_splade_tokenizer_file(app: &AppHandle) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("SPLADE_TOKENIZER_PATH") {
+        let path = PathBuf::from(p);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            let sibling = parent.join("splade-tokenizer.json");
+            if sibling.exists() {
+                return Some(sibling);
+            }
+            let lib = parent.join("../lib/futo-notes/splade-tokenizer.json");
+            if lib.exists() {
+                return Some(lib);
+            }
+        }
+    }
+    if let Ok(resource) = app.path().resource_dir() {
+        // iOS bundles assets/ as a folder, macOS flattens. See
+        // `locate_splade_model_file` for the same dual-path probe.
+        let assets_candidate = resource.join("assets").join("splade-tokenizer.json");
+        if assets_candidate.exists() {
+            return Some(assets_candidate);
+        }
+        let candidate = resource.join("splade-tokenizer.json");
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 
 /// Raise the soft keyboard / IME for the focused web view.
 ///
