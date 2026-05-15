@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-get-background-sync-status"
+description = "Enables the get_background_sync_status command without any pre-configured scope."
+commands.allow = ["get_background_sync_status"]
+
+[[permission]]
+identifier = "deny-get-background-sync-status"
+description = "Denies the get_background_sync_status command without any pre-configured scope."
+commands.deny = ["get_background_sync_status"]

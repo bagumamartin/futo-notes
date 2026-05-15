@@ -22,6 +22,7 @@
     "core:window:allow-start-dragging",
     "core:window:allow-set-decorations",
     "mcp-bridge:default",
+    "futo-bg-sync:default",
     "fs:default",
     { "identifier": "fs:scope", "allow": [{ "path": "$HOME/**" }, { "path": "/tmp/**" }] },
     { "identifier": "fs:allow-read-text-file", "allow": [{ "path": "**" }] },

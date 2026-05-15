@@ -129,12 +129,23 @@ pub fn run() {
     raise_fd_limit();
     #[cfg(target_os = "linux")]
     install_linux_log_filters();
+    let bg_sync_runner: tauri_plugin_futo_bg_sync::SyncRunner<tauri::Wry> =
+        std::sync::Arc::new(|app| {
+            Box::pin(async move {
+                let state = app.state::<sync_state::SyncState>();
+                sync::e2ee_sync_run(app.clone(), state)
+                    .await
+                    .map(|_| ())
+            })
+        });
+
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_futo_bg_sync::init(bg_sync_runner))
         .manage(CoreState::default())
         .manage(sync_state::SyncState::default());
 

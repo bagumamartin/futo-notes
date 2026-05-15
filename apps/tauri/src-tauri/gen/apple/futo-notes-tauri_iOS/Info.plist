@@ -53,5 +53,15 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>FUTO Notes connects to a sync server on your local network.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>fetch</string>
+		<string>processing</string>
+	</array>
+	<key>BGTaskSchedulerPermittedIdentifiers</key>
+	<array>
+		<string>com.futo.notes.bg-sync</string>
+		<string>com.futo.notes.dev.bg-sync</string>
+	</array>
 </dict>
 </plist>

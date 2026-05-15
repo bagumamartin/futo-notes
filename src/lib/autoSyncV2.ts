@@ -1,3 +1,4 @@
+import { enableBackgroundSync } from './backgroundSync';
 import { hasFileSystem } from './platform';
 import { syncE2eeAuto, isE2eeConfigured, type SyncSummary } from './syncServiceE2ee';
 
@@ -254,6 +255,13 @@ export function startAutoSyncV2(cb: AutoSyncCallbacks): void {
   });
 
   startPolling();
+
+  // Re-register the OS-level periodic sync on every boot where E2EE is
+  // configured. Idempotent on both iOS and Android — KEEP policy /
+  // submit-replaces semantics — so it's safe to call unconditionally.
+  if (isE2eeConfigured()) {
+    void enableBackgroundSync();
+  }
 
   initialSyncTimer = window.setTimeout(() => {
     initialSyncTimer = null;

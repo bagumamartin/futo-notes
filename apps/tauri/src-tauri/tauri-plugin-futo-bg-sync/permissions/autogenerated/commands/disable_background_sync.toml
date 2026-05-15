@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-disable-background-sync"
+description = "Enables the disable_background_sync command without any pre-configured scope."
+commands.allow = ["disable_background_sync"]
+
+[[permission]]
+identifier = "deny-disable-background-sync"
+description = "Denies the disable_background_sync command without any pre-configured scope."
+commands.deny = ["disable_background_sync"]

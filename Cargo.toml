@@ -4,4 +4,5 @@ members = [
   "crates/futo-notes-core",
   "crates/futo-notes-inference",
   "apps/tauri/src-tauri",
+  "apps/tauri/src-tauri/tauri-plugin-futo-bg-sync",
 ]

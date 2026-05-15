@@ -36,6 +36,7 @@ reqwest = { version = "0.12.12", default-features = false, features = ["json", "
 png = "0.17"
 libc = "0.2"
 tauri-plugin-mcp-bridge = "0.10.0"
+tauri-plugin-futo-bg-sync = { path = "./tauri-plugin-futo-bg-sync" }
 url = "2.5"
 thiserror = "1"
 tokio = { version = "1", features = ["sync", "macros", "rt-multi-thread", "time"] }

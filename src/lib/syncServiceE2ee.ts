@@ -107,9 +107,16 @@ export async function connectE2ee(serverUrl: string, password: string): Promise<
     e2eeCollectionId: out.collectionId,
     e2eePassword: password,
   });
+  // Register the OS-level periodic sync. Non-fatal on failure.
+  const { enableBackgroundSync } = await import('./backgroundSync');
+  await enableBackgroundSync();
 }
 
 export async function disconnectE2ee(): Promise<void> {
+  // Cancel the OS scheduler before clearing credentials so it doesn't fire
+  // against a half-disconnected state.
+  const { disableBackgroundSync } = await import('./backgroundSync');
+  await disableBackgroundSync();
   try {
     await invoke('e2ee_disconnect');
   } catch {
