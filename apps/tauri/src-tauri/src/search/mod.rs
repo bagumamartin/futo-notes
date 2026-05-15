@@ -94,7 +94,8 @@ pub struct SpladeStatus {
     /// for ~40s on Apple Silicon. We surface that as a distinct UI state so the
     /// indicator doesn't look frozen at "0 / N".
     pub compiling: bool,
-    /// One of: "model_file_missing", "encoder_load_failed", or None.
+    /// One of: "model_file_missing", "encoder_load_failed",
+    /// "armv7_unsupported", or None.
     pub fallback_reason: Option<String>,
 }
 

@@ -781,6 +781,7 @@ fn backfill_splade(
     emit_status(app, &snap);
 }
 
+#[cfg_attr(target_arch = "arm", allow(unreachable_code))]
 fn load_encoder(
     app: &AppHandle,
     status: &Arc<Mutex<SearchStatus>>,
@@ -789,6 +790,20 @@ fn load_encoder(
     static CELL: OnceLock<Arc<Mutex<SpladeDocEncoder>>> = OnceLock::new();
     if let Some(e) = CELL.get() {
         return Some(e.clone());
+    }
+    // 32-bit ARM (armeabi-v7a) is unsupported: ORT's INT8 GEMM kernels SIGBUS
+    // with BUS_ADRALN inside SpladeDocEncoder::load_with_threads on these
+    // devices, and the fault happens below Rust so we can't catch the Err.
+    // Skip the load entirely and let the app run BM25-only.
+    #[cfg(target_arch = "arm")]
+    {
+        let _ = super::splade_trace(b"load_encoder: skipped (armv7 unsupported)\n");
+        if let Ok(mut s) = status.lock() {
+            s.splade.fallback_reason = Some("armv7_unsupported".to_string());
+        }
+        let snap = status.lock().map(|s| s.clone()).unwrap_or_default();
+        emit_status(app, &snap);
+        return None;
     }
     let (model, variant) = match crate::core::locate_splade_model_file(app) {
         Some(p) => p,
