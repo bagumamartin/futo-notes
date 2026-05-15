@@ -84,15 +84,23 @@ futo-notes-inference = { path = "../../../crates/futo-notes-inference", default-
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Android: ORT ships as a separate .so in gen/android/.../jniLibs/<abi>/,
-# fetched by `node scripts/fetch-ort-android.mjs`. XNNPACK EP for SIMD CPU
-# inference on ARM. Opting out of ort's build-time download here because
-# cross-compiling through pyke's CDN isn't set up and load-dynamic is simpler
-# to reason about.
-futo-notes-inference = { path = "../../../crates/futo-notes-inference", default-features = false, features = ["load-dynamic", "xnnpack"] }
-# JNI for the soft-keyboard helper (InputMethodManager.showSoftInput). Pinned
-# to the same major as tauri-runtime-wry's transitive jni so the JNIEnv types
-# match across crates.
+# fetched by `node scripts/fetch-ort-android.mjs`. We rely on the default CPU
+# EP — MLAS picks the ARM `udot`/`i8mm` GEMM kernels at runtime, which is
+# what ORT's own docs recommend for INT8-quantized models. XNNPACK was a
+# previous feature here but never registered as an EP, and per
+# https://onnxruntime.ai/docs/execution-providers/Xnnpack-ExecutionProvider.html
+# it's the wrong fit for quantized models anyway. Opting out of ort's build-
+# time download because cross-compiling through pyke's CDN isn't set up and
+# load-dynamic is simpler to reason about.
+futo-notes-inference = { path = "../../../crates/futo-notes-inference", default-features = false, features = ["load-dynamic"] }
+# JNI for the soft-keyboard helper (InputMethodManager.showSoftInput) and the
+# SPLADE asset extractor (AssetManager.open). Pinned to the same major as
+# tauri-runtime-wry's transitive jni so the JNIEnv types match across crates.
 jni = "0.21"
+# Hands us the current JavaVM + Context pointer (set up by android_activity's
+# main glue), so JNI calls from background threads don't need a Tauri Webview
+# round-trip. Used by `extract_splade_assets_for_android` in core.rs.
+ndk-context = "0.1"
 
 [lints.clippy]
 too_many_lines = "warn"

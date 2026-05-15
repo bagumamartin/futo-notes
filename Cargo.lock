@@ -1479,6 +1479,7 @@ dependencies = [
  "glib",
  "jni",
  "libc",
+ "ndk-context",
  "notify",
  "objc2 0.6.4",
  "png 0.17.16",

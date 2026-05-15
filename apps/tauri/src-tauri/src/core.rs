@@ -1287,7 +1287,22 @@ pub(crate) fn locate_splade_model_file(app: &AppHandle) -> Option<(PathBuf, Spla
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     let prefer_fp16 = false;
 
+    // Android: APK assets aren't reachable as filesystem paths. Extract
+    // splade-model.onnx + splade-tokenizer.json to internal storage on first
+    // call; subsequent calls just probe the same dir. See
+    // `extract_splade_assets_for_android` for the JNI mechanics.
+    #[cfg(target_os = "android")]
+    let android_dir: Option<PathBuf> = ensure_splade_assets_for_android(app).ok();
+    #[cfg(not(target_os = "android"))]
+    let android_dir: Option<PathBuf> = None;
+
     let try_variant = |name: &str| -> Option<PathBuf> {
+        if let Some(ref dir) = android_dir {
+            let p = dir.join(name);
+            if p.exists() {
+                return Some(p);
+            }
+        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
                 let sibling = parent.join(name);
@@ -1337,6 +1352,15 @@ pub(crate) fn locate_splade_tokenizer_file(app: &AppHandle) -> Option<PathBuf> {
             return Some(path);
         }
     }
+    #[cfg(target_os = "android")]
+    {
+        if let Ok(dir) = ensure_splade_assets_for_android(app) {
+            let p = dir.join("splade-tokenizer.json");
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             let sibling = parent.join("splade-tokenizer.json");
@@ -1362,6 +1386,146 @@ pub(crate) fn locate_splade_tokenizer_file(app: &AppHandle) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Extract the SPLADE model + tokenizer from the APK's `assets/` into the
+/// app's internal data dir on first call.
+///
+/// Android packages assets inside the APK (a zip), so paths like
+/// `app.path().resource_dir()` aren't readable as a filesystem — `Path::exists`
+/// returns false for entries inside `base.apk`. The standard workaround:
+/// stream the asset bytes out via `AssetManager.open()` and persist them to a
+/// writable location once at app first-run. Repeat runs short-circuit on the
+/// existence check.
+///
+/// Returns the directory containing the staged files
+/// (`<app_data_dir>/splade/`), suitable for prepending to the path probes in
+/// `locate_splade_*`.
+#[cfg(target_os = "android")]
+pub(crate) fn ensure_splade_assets_for_android(app: &AppHandle) -> Result<PathBuf, String> {
+    use jni::objects::{JByteArray, JObject, JValue};
+    use jni::JavaVM;
+    use std::io::Write;
+    use std::sync::OnceLock;
+
+    // Memoize the result so we only pay JNI overhead + asset I/O once per
+    // process. The cached value is the staging directory; callers re-probe
+    // it on every load_encoder call, but that's a cheap `Path::exists`.
+    static CACHED: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let base = app
+                .path()
+                .app_data_dir()
+                .map_err(|e| format!("app_data_dir: {e}"))?;
+            let target_dir = base.join("splade");
+            std::fs::create_dir_all(&target_dir)
+                .map_err(|e| format!("mkdir {target_dir:?}: {e}"))?;
+
+            let assets = ["splade-model.onnx", "splade-tokenizer.json"];
+            let needed: Vec<&str> = assets
+                .iter()
+                .filter(|a| {
+                    let dst = target_dir.join(a);
+                    // Treat zero-byte files as missing — a previous crash mid-copy
+                    // might have left an empty placeholder.
+                    !dst.exists()
+                        || std::fs::metadata(&dst).map(|m| m.len() == 0).unwrap_or(true)
+                })
+                .copied()
+                .collect();
+            if needed.is_empty() {
+                return Ok(target_dir);
+            }
+
+            let ctx = ndk_context::android_context();
+            let vm = unsafe { JavaVM::from_raw(ctx.vm() as *mut _) }
+                .map_err(|e| format!("JavaVM::from_raw: {e}"))?;
+            let activity = unsafe { JObject::from_raw(ctx.context() as *mut _) };
+            let mut env = vm
+                .attach_current_thread()
+                .map_err(|e| format!("attach_current_thread: {e}"))?;
+
+            let assets_mgr = env
+                .call_method(
+                    &activity,
+                    "getAssets",
+                    "()Landroid/content/res/AssetManager;",
+                    &[],
+                )
+                .and_then(|r| r.l())
+                .map_err(|e| format!("getAssets: {e}"))?;
+
+            // 256 KiB chunks — big enough to amortize the JNI cross-boundary
+            // call cost on each read, small enough to not blow stack/heap when
+            // copying an ~80 MiB model file.
+            const BUF_SIZE: i32 = 256 * 1024;
+            let java_buf: JByteArray = env
+                .new_byte_array(BUF_SIZE)
+                .map_err(|e| format!("new_byte_array: {e}"))?;
+
+            for name in &needed {
+                let name_jstr = env
+                    .new_string(name)
+                    .map_err(|e| format!("new_string {name}: {e}"))?;
+                let input = env
+                    .call_method(
+                        &assets_mgr,
+                        "open",
+                        "(Ljava/lang/String;)Ljava/io/InputStream;",
+                        &[JValue::Object(&name_jstr)],
+                    )
+                    .and_then(|r| r.l())
+                    .map_err(|e| format!("AssetManager.open({name}): {e}"))?;
+
+                let tmp_path = target_dir.join(format!("{name}.part"));
+                let dst_path = target_dir.join(name);
+                let mut tmp_file = std::fs::File::create(&tmp_path)
+                    .map_err(|e| format!("create {tmp_path:?}: {e}"))?;
+
+                loop {
+                    let n = env
+                        .call_method(&input, "read", "([B)I", &[JValue::Object(&java_buf)])
+                        .and_then(|r| r.i())
+                        .map_err(|e| format!("InputStream.read: {e}"))?;
+                    if n <= 0 {
+                        break;
+                    }
+                    let mut rust_buf = vec![0i8; n as usize];
+                    env.get_byte_array_region(&java_buf, 0, &mut rust_buf)
+                        .map_err(|e| format!("get_byte_array_region: {e}"))?;
+                    // Vec<i8> ↔ &[u8] reinterpret: same memory layout per
+                    // C-ABI, and we're only treating the bytes as opaque
+                    // payload for File::write_all.
+                    let bytes_u8: &[u8] = unsafe {
+                        std::slice::from_raw_parts(
+                            rust_buf.as_ptr() as *const u8,
+                            rust_buf.len(),
+                        )
+                    };
+                    tmp_file
+                        .write_all(bytes_u8)
+                        .map_err(|e| format!("write {tmp_path:?}: {e}"))?;
+                }
+                tmp_file
+                    .sync_all()
+                    .map_err(|e| format!("fsync {tmp_path:?}: {e}"))?;
+                drop(tmp_file);
+
+                let _ = env.call_method(&input, "close", "()V", &[]);
+
+                std::fs::rename(&tmp_path, &dst_path)
+                    .map_err(|e| format!("rename {tmp_path:?} -> {dst_path:?}: {e}"))?;
+                eprintln!(
+                    "[splade] extracted {} ({} bytes) to {}",
+                    name,
+                    std::fs::metadata(&dst_path).map(|m| m.len()).unwrap_or(0),
+                    dst_path.display()
+                );
+            }
+            Ok(target_dir)
+        })
+        .clone()
 }
 
 

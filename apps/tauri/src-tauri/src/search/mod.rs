@@ -170,14 +170,29 @@ pub fn emit_status(app: &AppHandle, status: &SearchStatus) {
 /// Append a line to the SPLADE trace log. Used for offline debugging
 /// when stderr is being eaten by launchd. Cheap: opens-appends-closes per
 /// call. Never panics — failure is silently ignored.
+///
+/// `/tmp/...` is unreachable for an Android app process (the dir exists but
+/// the app uid lacks write perms), so on Android we route the trace to
+/// stderr — Tauri's RustStdoutStderr shim then surfaces it in
+/// `adb logcat`. Desktop keeps the file path; that's the form launchd
+/// debugging actually needs.
 pub(crate) fn splade_trace<S: AsRef<[u8]>>(msg: S) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/tmp/futo-splade-trace.log")
+    let bytes = msg.as_ref();
+    #[cfg(target_os = "android")]
     {
-        let _ = f.write_all(msg.as_ref());
+        let _ = std::io::stderr().write_all(bytes);
+        return;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/tmp/futo-splade-trace.log")
+        {
+            let _ = f.write_all(bytes);
+        }
     }
 }
 

@@ -1,2 +1,3 @@
 splade-model.onnx
 splade-tokenizer.json
+splade-model-fp16.onnx
