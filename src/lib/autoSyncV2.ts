@@ -6,10 +6,13 @@ export type { SyncSummary } from './syncServiceE2ee';
 // Pull-only interval — local edits push via notifySavedV2, so this only
 // covers cross-device propagation.
 const POLL_INTERVAL_MS = 15_000;
-const INITIAL_SYNC_DELAY_MS = 8_000;
+// Fire the first sync on the next event-loop tick so the sidebar paints
+// from the local FS scan before we kick the network. A non-zero failure
+// path is still covered by INITIAL_RETRY_DELAYS below.
+const INITIAL_SYNC_DELAY_MS = 0;
 const RESUME_COOLDOWN = 10_000;
 const BACKGROUND_SYNC_RETRY_DELAY = 1_000;
-const INITIAL_RETRY_DELAYS = [4_000, 8_000, 16_000, 30_000, 30_000];
+const INITIAL_RETRY_DELAYS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000];
 
 export interface AutoSyncCallbacks {
   onSyncComplete: (summary: SyncSummary) => void;
