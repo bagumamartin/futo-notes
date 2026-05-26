@@ -26,6 +26,8 @@
   import { sendAllPendingReports, discardAllPendingReports, loadPendingReports, getLastSendError } from '$lib/crashReporter';
   import { installTestSync } from '$lib/testSync';
   import { installTestInference } from '$lib/testInference';
+  import { initPluginRegistry } from '$lib/obsidian-shim/registry.svelte';
+  import { initThemeRegistry } from '$lib/obsidian-shim/themes.svelte';
 
   let initialized = $state(false);
   let error: string | null = $state(null);
@@ -153,6 +155,16 @@
             installTestSync();
             installTestInference();
           }
+          // Plugin registry: load and enable persisted plugins after the vault
+          // is ready. Plugins rely on vault state, so we defer until initNotes
+          // completes. Never block UI on this.
+          void initPluginRegistry().catch((e) => {
+            console.warn('[obsidian-shim] plugin registry init failed:', e);
+          });
+          // Theme registry: load the active theme's CSS. Cheap, runs in parallel.
+          void initThemeRegistry().catch((e) => {
+            console.warn('[obsidian-shim] theme registry init failed:', e);
+          });
         }).catch((e) => {
           console.warn('initNotes failed:', e);
         });

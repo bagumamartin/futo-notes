@@ -97,6 +97,17 @@
     searchOpen = true;
   }
 
+  // Command palette (Cmd/Ctrl+Shift+P) — invokes registered Obsidian plugin commands.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let CommandPalette: any = $state(null);
+  let paletteOpen = $state(false);
+  async function openCommandPalette(): Promise<void> {
+    if (!CommandPalette) {
+      CommandPalette = (await import('./CommandPalette.svelte')).default;
+    }
+    paletteOpen = true;
+  }
+
   // Resolve the click's intent: on desktop honor modifier/middle-click for
   // tab semantics; on mobile a click always replaces the current view.
   function openFromEvent(id: string | null, event?: MouseEvent): OpenMode {
@@ -681,6 +692,13 @@
       }
 
       if (!mod) return;
+      // Cmd/Ctrl+Shift+P opens the Obsidian-style command palette (plugin
+      // commands). Plain Cmd/Ctrl+P stays bound to FUTO's search popup.
+      if (e.shiftKey && (e.key === 'P' || e.key === 'p')) {
+        e.preventDefault();
+        void openCommandPalette();
+        return;
+      }
       if (e.key === 'p') {
         e.preventDefault();
         void openSearch();
@@ -995,6 +1013,10 @@
       </div>
     </div>
   </div>
+{/if}
+
+{#if paletteOpen && CommandPalette}
+  <CommandPalette bind:open={paletteOpen} onclose={() => { paletteOpen = false; }} />
 {/if}
 
 {#if searchOpen && SearchPopup}

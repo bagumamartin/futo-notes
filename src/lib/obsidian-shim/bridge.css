@@ -1,0 +1,22 @@
+/* Bridge between Obsidian's CSS variables and FUTO's.
+ *
+ * Only applied when the theme registry has activated a theme — at which point
+ * the body carries an `obsidian-theme-active` class. The theme guarantees
+ * the Obsidian variables are defined inside `body.theme-light` / `body.theme-dark`,
+ * so we map them onto FUTO's variable names with no fallback (the theme
+ * always wins, which is what the user picking a theme implies).
+ */
+body.obsidian-theme-active.theme-light,
+body.obsidian-theme-active.theme-dark {
+  --color-bg: var(--background-primary);
+  --color-surface: var(--background-secondary);
+  --color-sidebar: var(--background-secondary);
+  --color-border: var(--background-modifier-border);
+  --color-text: var(--text-normal);
+  --color-muted: var(--text-muted);
+  --color-active-line: var(--background-modifier-hover);
+  --color-selection: var(--text-selection);
+  --color-primary: var(--interactive-accent);
+  --color-primary-hover: var(--interactive-accent-hover);
+  --color-text-inverse: var(--text-on-accent);
+}

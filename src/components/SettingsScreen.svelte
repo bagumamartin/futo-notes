@@ -11,6 +11,8 @@
   import { formatRelativeTime } from '$lib/utils';
   import { invoke } from '@tauri-apps/api/core';
   import type { InferenceTestResult } from '$lib/testInference';
+  import PluginManager from './PluginManager.svelte';
+  import ThemeManager from './ThemeManager.svelte';
 
   interface Props {
     onclose: () => void;
@@ -499,6 +501,16 @@
             <p class="settings-btn-desc settings-hint">Output: {benchResults[0].dims}-dim vectors. The real indexer holds one session — load cost is paid once.</p>
           {/if}
         </div>
+      </section>
+
+      <section class="settings-section">
+        <h3 class="settings-section-title">Themes</h3>
+        <ThemeManager />
+      </section>
+
+      <section class="settings-section">
+        <h3 class="settings-section-title">Plugins</h3>
+        <PluginManager />
       </section>
 
       <section class="settings-section">

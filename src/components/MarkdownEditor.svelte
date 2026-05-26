@@ -7,7 +7,10 @@
     ViewPlugin
   } from '@codemirror/view';
   import type { DecorationSet, ViewUpdate } from '@codemirror/view';
-  import { EditorState, EditorSelection, Transaction } from '@codemirror/state';
+  import { EditorState, EditorSelection, Transaction, Compartment } from '@codemirror/state';
+  import { getAllPluginEditorExtensions, getPluginEditorExtensionsVersion } from '$lib/obsidian-shim/editorExtensions.svelte';
+  import { setActiveEditorView } from '$lib/obsidian-shim/editor';
+  import { editorInfoField } from '$lib/obsidian-shim/editorInfo';
   import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands';
   import { syntaxTree } from '@codemirror/language';
   import { onMount } from 'svelte';
@@ -55,6 +58,11 @@
 
   let container: HTMLDivElement;
   let view: EditorView | null = $state(null);
+
+  // CM6 Compartment hosting Obsidian-plugin extensions. The compartment is
+  // recomputed whenever a plugin (un)registers an extension. We do not include
+  // any built-in FUTO extensions here — those stay statically composed below.
+  const pluginCompartment = new Compartment();
 
   // When true, the next $effect trigger for `content` is from our own
   // onchange callback — the editor already has this content, skip the
@@ -764,7 +772,15 @@
             oncursorcontext?.({ onListLine: onList });
           }
         };
-      })())
+      })()),
+      // Obsidian-compat: editor metadata field plugins read via
+      // `state.field(obsidian.editorInfoField)` (Outliner, Templater, etc.).
+      // Must be in the base extensions so it's present from EditorState
+      // creation — adding it via a Compartment crashes plugin extenders.
+      editorInfoField,
+      // Compartment for Obsidian plugin-registered editor extensions.
+      // Reconfigured by an effect below when a plugin enables / disables.
+      pluginCompartment.of(getAllPluginEditorExtensions())
     ];
 
     const v = new EditorView({
@@ -776,6 +792,9 @@
     });
 
     view = v;
+    // Expose the live view to the Obsidian shim so plugin code can access
+    // it via `app.workspace.getActiveViewOfType(MarkdownView).editor`.
+    setActiveEditorView(v);
 
     // Focus the editor on mount so .cm-cursor renders immediately on
     // desktop. Skip on mobile: programmatic contenteditable focus pops
@@ -872,9 +891,20 @@
       window.removeEventListener('blur', onGlobalBlur);
       clearSelectionRevealFreeze();
       setPointerSelectionRevealSuppressed(v, false);
+      setActiveEditorView(null);
       view?.destroy();
       view = null;
     };
+  });
+
+  // Reconfigure the plugin compartment when any plugin (un)registers an
+  // editor extension. Reading the version triggers reactivity. Plugins that
+  // bundle a StateField (Outliner, Templater) rely on editorInfoField being
+  // present at base — it is, see the extensions array above.
+  $effect(() => {
+    getPluginEditorExtensionsVersion();
+    if (!view) return;
+    view.dispatch({ effects: pluginCompartment.reconfigure(getAllPluginEditorExtensions()) });
   });
 
   $effect(() => {
