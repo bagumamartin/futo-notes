@@ -1,30 +1,46 @@
 <script lang="ts">
   import { searchSubsystem } from '$lib/search.svelte';
 
+  // armv7_unsupported is a permanent device limitation — show nothing in the
+  // corner so users on capable devices don't see a permanent error glyph.
+  // The in-popup SearchStatusBadge banner still explains the situation when
+  // they open the search popup.
+  const ACTIONABLE_ERROR_REASONS = ['model_file_missing', 'encoder_load_failed', 'indexer_crashed'] as const;
+
   // Hidden when SPLADE is ready or there are no notes yet. Visible during
   // backfill (showing N / total). Also visible — as a static info icon —
-  // when the model file is missing so users know smart search is off.
+  // when one of the *actionable* error reasons applies so users know smart
+  // search is off and what to do about it.
   let visible = $derived.by(() => {
     if (searchSubsystem.splade.ready) return false;
-    if (searchSubsystem.splade.fallbackReason === 'model_file_missing') return true;
-    if (searchSubsystem.splade.fallbackReason === 'encoder_load_failed') return true;
+    const reason = searchSubsystem.splade.fallbackReason;
+    if (reason && (ACTIONABLE_ERROR_REASONS as readonly string[]).includes(reason)) return true;
+    if (reason === 'armv7_unsupported') return false;
     return searchSubsystem.splade.total > 0;
   });
 
   let tooltipText = $derived.by(() => {
-    if (searchSubsystem.splade.fallbackReason === 'model_file_missing') {
-      return 'Smart search files missing — reinstall to enable';
+    switch (searchSubsystem.splade.fallbackReason) {
+      case 'model_file_missing':
+        return 'Smart search files missing — reinstall to enable';
+      case 'encoder_load_failed':
+        return 'Smart search engine failed to start — falling back to keyword search';
+      case 'indexer_crashed':
+        return 'Smart search stopped unexpectedly — restart the app to retry';
+      case 'armv7_unsupported':
+        return 'Smart search unavailable on this device';
+      default: {
+        const { indexed, total } = searchSubsystem.splade;
+        return `Smart search: ${indexed} / ${total}`;
+      }
     }
-    if (searchSubsystem.splade.fallbackReason === 'encoder_load_failed') {
-      return 'Smart search engine failed to start — falling back to keyword search';
-    }
-    const { indexed, total } = searchSubsystem.splade;
-    return `Smart search: ${indexed} / ${total}`;
   });
 
   let isError = $derived(
-    searchSubsystem.splade.fallbackReason === 'model_file_missing' ||
-      searchSubsystem.splade.fallbackReason === 'encoder_load_failed',
+    !!searchSubsystem.splade.fallbackReason &&
+      (ACTIONABLE_ERROR_REASONS as readonly string[]).includes(
+        searchSubsystem.splade.fallbackReason,
+      ),
   );
 </script>
 

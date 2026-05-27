@@ -47,6 +47,14 @@ const PLATFORM_DIRS = {
   // (gen/apple/project.yml line 36-38), so files placed under gen/apple/assets/
   // are copied into the .ipa bundle.
   apple: join(REPO_ROOT, 'apps/tauri/src-tauri/gen/apple/assets'),
+  // Windows: `tauri.windows.conf.json` declares a Windows-only
+  // `bundle.resources` map that copies these files into the install dir
+  // next to the .exe. We use an overlay file rather than top-level
+  // `bundle.resources` because top-level resources also affect the iOS
+  // pipeline (where Tauri's CLI used to truncate them in place — see
+  // docs/splade-search.md "Tauri bundle.resources truncates source files
+  // on iOS").
+  windows: join(REPO_ROOT, 'apps/tauri/src-tauri/gen/windows'),
 };
 
 // Also mirror into target/{debug,release}/ so cargo-run-style invocations can
@@ -64,7 +72,7 @@ function parseArgs() {
     if (t === '--target') args.target = tokens[++i];
     else if (t === '--force') args.force = true;
     else if (t === '--help' || t === '-h') {
-      console.log('Usage: node scripts/fetch-splade-model.mjs [--target linux|android|apple|all] [--force]');
+      console.log('Usage: node scripts/fetch-splade-model.mjs [--target linux|android|apple|windows|all] [--force]');
       process.exit(0);
     } else {
       console.error(`Unknown arg: ${t}`);

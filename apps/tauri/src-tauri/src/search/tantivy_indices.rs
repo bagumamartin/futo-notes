@@ -124,6 +124,26 @@ pub struct TantivyIndices {
 /// mismatches, forcing a clean reindex.
 pub const SPLADE_INDEX_VERSION: &str = "v2-scale32";
 
+/// Tmp + fsync + rename for the splade.version marker. A bare `fs::write`
+/// would skip fsync on the data and on the directory, so a crash between
+/// the kernel acknowledging the write and the data hitting disk could
+/// leave the marker truncated. The rename is atomic at the directory-entry
+/// level, so readers see either the old marker or the new — never garbage.
+fn write_version_atomically(path: &Path, version: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("version.tmp");
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(version.as_bytes())?;
+        f.sync_all()?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 impl TantivyIndices {
     pub fn open(index_root: &Path) -> Result<Self, String> {
         std::fs::create_dir_all(index_root).map_err(|e| format!("mkdir search root: {e}"))?;
@@ -131,12 +151,29 @@ impl TantivyIndices {
         // Discard the splade dir if the on-disk version marker doesn't match
         // the running build. Old SCALE=100 docs read back with garbled scores
         // under SCALE=32, so silent mismatch is worse than a one-time rebuild.
+        //
+        // Atomicity matters: a torn write to splade.version would leave a
+        // partial string that mismatches SPLADE_INDEX_VERSION and triggers a
+        // perpetual rebuild on every launch. tmp + fsync + rename avoids that.
+        // Removal failures are fatal (better to bail than reuse stale data
+        // that scores wrong under the new schema).
         let version_file = index_root.join("splade.version");
         let existing = std::fs::read_to_string(&version_file).ok();
         if existing.as_deref() != Some(SPLADE_INDEX_VERSION) {
-            let _ = std::fs::remove_dir_all(index_root.join("splade"));
-            let _ = std::fs::remove_file(index_root.join("splade-progress.json"));
-            let _ = std::fs::write(&version_file, SPLADE_INDEX_VERSION);
+            // Remove progress sidecar first — if anything below fails, the
+            // next launch re-encodes (safe), it doesn't think it's done.
+            if let Err(e) = std::fs::remove_file(index_root.join("splade-progress.json")) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("remove stale splade-progress.json: {e}"));
+                }
+            }
+            if let Err(e) = std::fs::remove_dir_all(index_root.join("splade")) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("remove stale splade dir: {e}"));
+                }
+            }
+            write_version_atomically(&version_file, SPLADE_INDEX_VERSION)
+                .map_err(|e| format!("persist splade.version: {e}"))?;
         }
 
         let bm25_dir = index_root.join("bm25");
@@ -237,6 +274,29 @@ impl TantivyIndices {
         let _ = self.bm25_writer.delete_term(bm25_term);
         let splade_term = Term::from_field_text(self.splade_schema.note_id, note_id);
         let _ = self.splade_writer.delete_term(splade_term);
+    }
+
+    /// All note_ids currently visible in the committed BM25 index. Reads the
+    /// `note_id` stored field on every doc — one doc per note, so cost is
+    /// proportional to corpus size. Used for startup deletion reconciliation:
+    /// compare against the on-disk filesystem set and delete the difference.
+    pub fn list_bm25_note_ids(&self) -> Result<Vec<String>, String> {
+        use tantivy::collector::DocSetCollector;
+        use tantivy::query::AllQuery;
+        let searcher = self.bm25_reader.searcher();
+        let doc_addrs = searcher
+            .search(&AllQuery, &DocSetCollector)
+            .map_err(|e| format!("list bm25 docs: {e}"))?;
+        let mut out = Vec::with_capacity(doc_addrs.len());
+        for addr in doc_addrs {
+            let doc: TantivyDocument = searcher
+                .doc(addr)
+                .map_err(|e| format!("bm25 doc fetch: {e}"))?;
+            if let Some(note_id) = read_stored_text(&doc, self.bm25_schema.note_id) {
+                out.push(note_id);
+            }
+        }
+        Ok(out)
     }
 
     pub fn commit_bm25(&mut self) -> Result<(), String> {
@@ -370,4 +430,96 @@ pub struct IndicesReader {
     pub splade: Index,
     pub splade_schema: Arc<SpladeSchema>,
     pub splade_reader: IndexReader,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Auto-cleanup wrapper around a one-shot temp dir under
+    /// `std::env::temp_dir()`. Mirrors `core::tests::temp_notes_dir` so we
+    /// don't pull tempfile in just for tests.
+    struct ScopedTempDir(PathBuf);
+    impl ScopedTempDir {
+        fn new() -> Self {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("futo-search-test-{ms}-{n}"));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn open_indices_in_tempdir() -> (ScopedTempDir, TantivyIndices) {
+        let dir = ScopedTempDir::new();
+        let idx = TantivyIndices::open(dir.path()).expect("open");
+        (dir, idx)
+    }
+
+    #[test]
+    fn write_version_atomically_persists_content_and_leaves_no_tmp() {
+        let dir = ScopedTempDir::new();
+        let path = dir.path().join("splade.version");
+        write_version_atomically(&path, "v9-test").unwrap();
+        let read = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(read, "v9-test");
+        let tmp = path.with_extension("version.tmp");
+        assert!(!tmp.exists(), "tmp file should be removed on success");
+    }
+
+    #[test]
+    fn version_marker_triggers_rebuild_on_mismatch() {
+        let dir = ScopedTempDir::new();
+        std::fs::create_dir_all(dir.path().join("splade")).unwrap();
+        std::fs::write(dir.path().join("splade-progress.json"), b"{}").unwrap();
+        std::fs::write(dir.path().join("splade.version"), b"v1-old").unwrap();
+        // Sanity: stale files present before open.
+        assert!(dir.path().join("splade-progress.json").exists());
+        let _idx = TantivyIndices::open(dir.path()).expect("open should succeed");
+        // After open, the stale progress file is gone (rebuild was forced)
+        // and the version file matches the current SPLADE_INDEX_VERSION.
+        assert!(!dir.path().join("splade-progress.json").exists());
+        let v = std::fs::read_to_string(dir.path().join("splade.version")).unwrap();
+        assert_eq!(v, SPLADE_INDEX_VERSION);
+    }
+
+    #[test]
+    fn list_bm25_note_ids_returns_committed_notes_only() {
+        let (_dir, mut idx) = open_indices_in_tempdir();
+        idx.upsert_note_bm25("alpha", "Alpha", "body", "", "", 0);
+        idx.upsert_note_bm25("beta", "Beta", "body", "", "", 0);
+        // Uncommitted: should not appear yet.
+        let before = idx.list_bm25_note_ids().unwrap();
+        assert!(before.is_empty(), "uncommitted upserts are invisible to the reader");
+        idx.commit_bm25().unwrap();
+        let mut after = idx.list_bm25_note_ids().unwrap();
+        after.sort();
+        assert_eq!(after, vec!["alpha".to_string(), "beta".to_string()]);
+    }
+
+    #[test]
+    fn delete_note_removes_from_subsequent_list() {
+        let (_dir, mut idx) = open_indices_in_tempdir();
+        idx.upsert_note_bm25("keep", "K", "x", "", "", 0);
+        idx.upsert_note_bm25("drop", "D", "x", "", "", 0);
+        idx.commit_bm25().unwrap();
+        idx.delete_note("drop");
+        idx.commit_bm25().unwrap();
+        let ids = idx.list_bm25_note_ids().unwrap();
+        assert_eq!(ids, vec!["keep".to_string()]);
+    }
 }

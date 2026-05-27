@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "resources": {
+      "gen/windows/splade-model.onnx": "splade-model.onnx",
+      "gen/windows/splade-tokenizer.json": "splade-tokenizer.json"
+    }
+  }
+}

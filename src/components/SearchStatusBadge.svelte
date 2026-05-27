@@ -26,6 +26,16 @@
           title: 'Smart search failed to load',
           body: 'The semantic search model is present but the encoder could not start. Restart the app, or check the terminal logs for an error. Search is using keyword-only matching in the meantime.',
         };
+      case 'armv7_unsupported':
+        return {
+          title: 'Smart search unavailable on this device',
+          body: 'Semantic search requires a 64-bit processor. Keyword search will still work normally.',
+        };
+      case 'indexer_crashed':
+        return {
+          title: 'Smart search stopped',
+          body: 'The search indexer hit an unexpected error and stopped. Restart the app to try again. Keyword search continues to work.',
+        };
       default:
         return {
           title: 'Search limited',

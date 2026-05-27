@@ -19,7 +19,17 @@ export interface SearchHit {
   source: 'bm25' | 'hybrid';
 }
 
-export type SpladeFallbackReason = 'model_file_missing' | 'encoder_load_failed';
+export type SpladeFallbackReason =
+  | 'model_file_missing'
+  | 'encoder_load_failed'
+  // 32-bit ARM Android (Cortex-A53 class chips on cheap phones): ORT's INT8
+  // GEMM kernels SIGBUS below the Rust boundary. We gate `load_encoder` to
+  // return None on `target_arch = "arm"` and surface this so the UI can
+  // explain the situation instead of looping "Preparing model…".
+  | 'armv7_unsupported'
+  // The indexer task panicked or returned an error. Status surface ensures
+  // the UI doesn't stay stuck in a partial-progress state.
+  | 'indexer_crashed';
 
 export interface SearchSubsystemStatus {
   keyword: { ready: boolean };

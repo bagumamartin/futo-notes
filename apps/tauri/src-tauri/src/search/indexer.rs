@@ -289,13 +289,46 @@ pub fn spawn(
     cleanup_legacy(&notes_root);
 
     let _ = super::splade_trace(b"indexer::spawn: spawning task\n");
+    // Supervised launch: a panic or unexpected Err inside run_loop used to
+    // exit the task silently while leaving SearchState installed. Subsequent
+    // sends would no-op (the receiver is dropped) and the UI would sit on a
+    // partial "indexing" state forever. Now we surface the crash via
+    // fallback_reason so the indicator switches to an error state.
+    let status_for_supervisor = status.clone();
+    let app_for_supervisor = app.clone();
     tauri::async_runtime::spawn(async move {
         let _ = super::splade_trace(b"indexer::spawn: task started\n");
-        if let Err(e) = run_loop(app, notes_root, indices, progress, status, rx).await {
-            let _ = super::splade_trace(format!("indexer::spawn: run_loop ERR: {e}\n"));
-            eprintln!("[search/indexer] loop ended: {e}");
-        } else {
-            let _ = super::splade_trace(b"indexer::spawn: run_loop returned Ok\n");
+        let inner = tokio::task::spawn(run_loop(app, notes_root, indices, progress, status, rx));
+        let crashed_reason: Option<&str> = match inner.await {
+            Ok(Ok(())) => {
+                let _ = super::splade_trace(b"indexer::spawn: run_loop returned Ok\n");
+                None
+            }
+            Ok(Err(e)) => {
+                let _ = super::splade_trace(format!("indexer::spawn: run_loop ERR: {e}\n"));
+                eprintln!("[search/indexer] run_loop returned error: {e}");
+                Some("indexer_crashed")
+            }
+            Err(je) => {
+                let _ = super::splade_trace(format!(
+                    "indexer::spawn: run_loop join error (panic={}): {je}\n",
+                    je.is_panic()
+                ));
+                eprintln!("[search/indexer] run_loop panicked: {je}");
+                Some("indexer_crashed")
+            }
+        };
+        if let Some(reason) = crashed_reason {
+            if let Ok(mut s) = status_for_supervisor.lock() {
+                s.splade.fallback_reason = Some(reason.to_string());
+                s.splade.ready = false;
+                s.splade.compiling = false;
+            }
+            let snap = status_for_supervisor
+                .lock()
+                .map(|s| s.clone())
+                .unwrap_or_default();
+            super::emit_status(&app_for_supervisor, &snap);
         }
     });
 
@@ -316,11 +349,12 @@ async fn run_loop(
     {
         let notes_root = notes_root.clone();
         let indices = indices.clone();
+        let progress_arc = progress.clone();
         let status_arc = status.clone();
         let app2 = app.clone();
         tauri::async_runtime::spawn_blocking(move || {
             let _ = super::splade_trace(b"run_loop: phase 1 spawn_blocking started\n");
-            reconcile_bm25(&app2, &notes_root, &indices, &status_arc);
+            reconcile_bm25(&app2, &notes_root, &indices, &progress_arc, &status_arc);
             let _ = super::splade_trace(b"run_loop: reconcile_bm25 returned\n");
         })
         .await
@@ -387,7 +421,7 @@ async fn run_loop(
                 let status_arc = status.clone();
                 let app2 = app.clone();
                 tauri::async_runtime::spawn_blocking(move || {
-                    reconcile_bm25(&app2, &notes_root, &indices, &status_arc);
+                    reconcile_bm25(&app2, &notes_root, &indices, &progress, &status_arc);
                     backfill_splade(&app2, &notes_root, &indices, &progress, &status_arc);
                 })
                 .await
@@ -535,19 +569,44 @@ fn apply_pending(
     }
 }
 
+/// Phase-1 reconciliation against the filesystem. Despite the name, this
+/// also reconciles deletions for the SPLADE index because `delete_note`
+/// affects both writers — without this pass, notes deleted while the app
+/// was closed would leave stale rows in both indices and ghost nodes in
+/// any downstream graph view.
 fn reconcile_bm25(
     app: &AppHandle,
     notes_root: &Path,
     indices: &Arc<Mutex<TantivyIndices>>,
+    progress: &Arc<Mutex<Progress>>,
     status: &Arc<Mutex<SearchStatus>>,
 ) {
+    use std::collections::HashSet;
     let files = walk_md_files(notes_root);
     let total = files.len() as u32;
+    let on_disk: HashSet<String> = files.iter().map(|(rel, _, _)| rel_to_note_id(rel)).collect();
+    let mut deleted: Vec<String> = Vec::new();
     {
         let mut idx = match indices.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
+        // Enumerate the *currently-committed* index before any writes from
+        // this run land. Anything in the index but not on disk was deleted
+        // while we were offline; tombstone it in both BM25 and SPLADE.
+        match idx.list_bm25_note_ids() {
+            Ok(indexed) => {
+                for note_id in indexed {
+                    if !on_disk.contains(&note_id) {
+                        idx.delete_note(&note_id);
+                        deleted.push(note_id);
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("[search/indexer] list_bm25_note_ids failed (continuing): {e}");
+            }
+        }
         for (rel, abs, mtime_ms) in &files {
             let Ok(body) = fs::read_to_string(abs) else {
                 continue;
@@ -561,6 +620,29 @@ fn reconcile_bm25(
         if let Err(e) = idx.commit_bm25() {
             eprintln!("[search/indexer] bm25 commit failed: {e}");
         }
+        // Also commit SPLADE: `delete_note` buffered tombstones in the SPLADE
+        // writer too. If backfill_splade later returns early (e.g. encoder
+        // failed to load) we'd lose them. Adds zero adds, only flushes the
+        // tombstones — fast.
+        if !deleted.is_empty() {
+            if let Err(e) = idx.commit_splade() {
+                eprintln!(
+                    "[search/indexer] splade commit (deletion reconcile) failed: {e}"
+                );
+            }
+        }
+    }
+    if !deleted.is_empty() {
+        if let Ok(mut p) = progress.lock() {
+            for note_id in &deleted {
+                p.forget(note_id);
+            }
+            p.save();
+        }
+        eprintln!(
+            "[search/indexer] reconciled {} deletion(s) detected at startup",
+            deleted.len()
+        );
     }
     if let Ok(mut s) = status.lock() {
         s.keyword = KeywordStatus { ready: true };
@@ -651,9 +733,14 @@ fn backfill_splade(
     let mut indexed: u32 = already_indexed;
     let mut last_emit = Instant::now();
     let mut last_commit = Instant::now();
-    let mut since_save: u32 = 0;
     let backfill_started = Instant::now();
     let mut chunks_encoded: u32 = 0;
+    // Notes whose docs have been *written* via `upsert_note_splade` but not yet
+    // *committed* to a Tantivy segment. We only persist their mtimes to
+    // `splade-progress.json` after a successful `commit_splade()` — otherwise
+    // a crash between progress save and the next 5-second commit would leave
+    // the sidecar claiming "indexed" for notes the index has never seen.
+    let mut pending_progress: Vec<(String, i64)> = Vec::new();
 
     for batch in pending.chunks(SPLADE_BATCH_SIZE) {
         let batch_started = Instant::now();
@@ -692,7 +779,7 @@ fn backfill_splade(
         };
         // Re-slice the flat output back per-note.
         let mut cursor = 0;
-        {
+        let commit_result = {
             let mut idx = match indices.lock() {
                 Ok(g) => g,
                 Err(_) => return,
@@ -705,23 +792,34 @@ fn backfill_splade(
                 cursor += *cnt;
                 idx.upsert_note_splade(note_id, slice);
             }
-            if last_commit.elapsed() > Duration::from_secs(5) {
-                let _ = idx.commit_splade();
-                last_commit = Instant::now();
-            }
-        }
-        // Record progress so a kill mid-backfill doesn't waste this batch.
-        if let Ok(mut p) = progress.lock() {
+            // Stage every note (including cnt==0 — keeps us from retrying
+            // failed reads forever) for progress recording. Don't persist yet.
             for (note_id, _cnt, mtime) in &owners {
-                p.record(note_id.clone(), *mtime);
+                pending_progress.push((note_id.clone(), *mtime));
             }
-            since_save += batch.len() as u32;
-            // Flush the sidecar every ~50 notes so a hard kill loses at most
-            // ~50 encodes' worth of work.
-            if since_save >= 50 {
+            // Commit on the 5-second cadence. Holding off lets Tantivy amortize
+            // segment merges across batches.
+            if last_commit.elapsed() > Duration::from_secs(5) {
+                Some(idx.commit_splade())
+            } else {
+                None
+            }
+        };
+        // Only persist progress for notes whose data is now durable. A
+        // failed commit leaves pending_progress in memory; we'll retry on
+        // the next batch's commit attempt or at end-of-loop.
+        if let Some(Ok(())) = commit_result {
+            if let Ok(mut p) = progress.lock() {
+                for (note_id, mtime) in pending_progress.drain(..) {
+                    p.record(note_id, mtime);
+                }
                 p.save();
-                since_save = 0;
             }
+            last_commit = Instant::now();
+        } else if let Some(Err(e)) = commit_result {
+            eprintln!("[search/indexer] commit_splade failed mid-backfill: {e}");
+            // Back off so we don't hammer commit on every following batch.
+            last_commit = Instant::now();
         }
         indexed += batch.len() as u32;
         chunks_encoded += flat.len() as u32;
@@ -763,15 +861,31 @@ fn backfill_splade(
         pending.len() as f64 / total_secs.max(0.001)
     );
 
-    {
+    // Final commit + drain. Same ordering rule as in-loop: progress only
+    // records what the index actually holds.
+    let final_commit = {
         let mut idx = match indices.lock() {
             Ok(g) => g,
             Err(_) => return,
         };
-        let _ = idx.commit_splade();
-    }
-    if let Ok(mut p) = progress.lock() {
-        p.save();
+        idx.commit_splade()
+    };
+    match final_commit {
+        Ok(()) => {
+            if let Ok(mut p) = progress.lock() {
+                for (note_id, mtime) in pending_progress.drain(..) {
+                    p.record(note_id, mtime);
+                }
+                p.save();
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "[search/indexer] final commit_splade failed: {e}. \
+                 Dropping {} unpersisted progress entries — next launch will re-encode.",
+                pending_progress.len()
+            );
+        }
     }
     if let Ok(mut s) = status.lock() {
         s.splade.indexed = total;

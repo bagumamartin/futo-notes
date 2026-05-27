@@ -206,6 +206,18 @@ ios-offline:
 ios-build:
   cd apps/tauri && cargo tauri ios build
 
+# Windows release build. Uses `tauri.windows.conf.json` to opt into a
+# Windows-only `bundle.resources` map — top-level bundle.resources would
+# also affect the iOS pipeline, where Tauri's CLI used to truncate the
+# model file in place (see docs/splade-search.md). ORT is statically
+# linked on Windows (via the ort crate's default download + link
+# behavior), so no dylib fetch is needed; only the SPLADE model +
+# tokenizer have to be staged into gen/windows/.
+windows-build:
+  pnpm run build
+  node scripts/fetch-splade-model.mjs --target windows
+  cd apps/tauri && cargo tauri build --config src-tauri/tauri.windows.conf.json
+
 build:
   pnpm exec tsc --noEmit | head -30
   pnpm run build | tail -20
