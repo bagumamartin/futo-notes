@@ -37,7 +37,7 @@
   import { sendAllPendingReports, discardAllPendingReports, loadPendingReports, getLastSendError } from '$lib/crashReporter';
   import { installTestSync } from '$lib/testSync';
   import { installTestInference } from '$lib/testInference';
-  import { searchNotes, isSearchIndexPopulated } from '$lib/searchIndex';
+  import { searchQuery, searchSubsystem, type SearchHit } from '$lib/search.svelte';
 
   let initialized = $state(false);
   let error: string | null = $state(null);
@@ -164,9 +164,24 @@
             };
             installTestSync();
             installTestInference();
+            // The search backend is async now (Rust-side Tantivy + SPLADE,
+            // queries are tokenize-only but still cross an IPC boundary).
+            // The cross-platform test harness's waitFor polls a sync
+            // expression every 100ms, so we cache the latest hits per
+            // query — the second poll sees the result.
+            let lastTestSearchQuery = '';
+            let lastTestSearchHits: SearchHit[] = [];
             (window as any).__testSearch = {
-              search: (query: string) => searchNotes(query),
-              isPopulated: () => isSearchIndexPopulated(),
+              search: (query: string) => {
+                if (query !== lastTestSearchQuery) {
+                  lastTestSearchQuery = query;
+                  void searchQuery(query).then((hits) => {
+                    if (lastTestSearchQuery === query) lastTestSearchHits = hits;
+                  });
+                }
+                return lastTestSearchHits;
+              },
+              isPopulated: () => searchSubsystem.keyword.ready,
             };
           }
         }).catch((e) => {
