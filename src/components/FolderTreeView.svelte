@@ -7,6 +7,7 @@
     isFolderOpen,
     toggleFolderOpen,
     setDragHoverExpanded,
+    clearDragHoverExpanded,
     type TreeNode,
     type FolderNode,
   } from '$lib/folders.svelte';
@@ -23,7 +24,7 @@
     items: NotePreview[];
     selectedId?: string | null;
     isDragging?: boolean;
-    onselect?: (id: string) => void;
+    onselect?: (id: string, event?: MouseEvent) => void;
     onfoldercontextmenu?: (path: string, x: number, y: number) => void;
     onnotecontextmenu?: (id: string, x: number, y: number) => void;
     onnotedragstart?: (id: string, e: DragEvent) => void;
@@ -136,6 +137,13 @@
     sourceParent = null;
     sourceFolderPath = null;
     sourceNoteId = null;
+    // Per the dragHoverExpanded spec: the drag must NOT persist this
+    // expand state once the drag ends — including cancels, drops on
+    // invalid targets, and self-drops where no drop handler runs.
+    // Drop handlers in DrawerSidebar also call clearDragHoverExpanded(),
+    // but they only fire on successful drops; this is the unconditional
+    // teardown path.
+    clearDragHoverExpanded();
   }
 
   function isValidFolderTarget(targetPath: string): boolean {
@@ -589,9 +597,9 @@
     // Active drags are torn down by the document-level cancel path.
   }
 
-  function handleNoteClick(id: string): void {
+  function handleNoteClick(id: string, event?: MouseEvent): void {
     if (suppressNextClick) return;
-    onselect?.(id);
+    onselect?.(id, event);
   }
 
   // WebKitGTK rasterizes the OS-supplied drag image at logical pixels and
@@ -962,7 +970,8 @@
             class:touch-grabbed={touchDragKind === 'note' && touchDragId === node.note.id}
             class:touch-pressed={pressedRowId === node.note.id && touchDragKind === null && pressTimer !== null}
             style="top: {index * ROW_HEIGHT}px; left: {node.depth * DEPTH_INDENT_PX}px"
-            onclick={() => handleNoteClick(node.note.id)}
+            onclick={(e) => handleNoteClick(node.note.id, e)}
+            onauxclick={(e) => { if (e.button === 1) { e.preventDefault(); handleNoteClick(node.note.id, e); } }}
             oncontextmenu={(e) => handleNoteContextMenu(e, node.note.id)}
             ontouchstart={(e) => handleNoteTouchStart(e, node.note.id)}
             ontouchend={handleRowTouchEnd}

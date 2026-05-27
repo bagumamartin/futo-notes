@@ -1,5 +1,10 @@
 pub mod core;
 pub mod search;
+mod android_logcat;
+mod e2ee_client;
+mod panic_reporter;
+mod sync;
+mod sync_state;
 
 use core::*;
 use tauri::Manager;
@@ -131,13 +136,35 @@ pub fn run() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_fs::init())
-        .manage(CoreState::default());
+        .manage(CoreState::default())
+        .manage(sync_state::SyncState::default());
 
     #[cfg(debug_assertions)]
     let builder = builder.plugin(tauri_plugin_mcp_bridge::init());
 
     builder
         .setup(|_app| {
+            // Install the Rust panic reporter as early as possible so a panic
+            // inside the rest of setup still leaves a report on disk.
+            if let Ok(root) = core::notes_root(_app.handle()) {
+                let crashlogs = root.join(".crashlogs");
+                panic_reporter::install(crashlogs.clone());
+                // On Android, also tail the system logcat for evidence of a
+                // native crash from the previous session and queue it as a
+                // CrashReport. Catches what window.onerror and panic::set_hook
+                // miss: Java FATAL EXCEPTIONs and visible-to-UID native crashes.
+                #[cfg(target_os = "android")]
+                {
+                    let _ = std::thread::Builder::new()
+                        .name("logcat-crash-scan".into())
+                        .spawn(move || {
+                            android_logcat::capture_previous_native_crash(
+                                &crashlogs,
+                                "com.futo.notes",
+                            );
+                        });
+                }
+            }
             #[cfg(desktop)]
             {
                 if std::env::var("FUTO_NOTES_MULTI_INSTANCE").is_err() {
@@ -218,6 +245,11 @@ pub fn run() {
             notes_dir_override_save,
             resolve_default_notes_root,
             core_apply_sync_delta_v2,
+            sync::e2ee_connect,
+            sync::e2ee_resume,
+            sync::e2ee_disconnect,
+            sync::e2ee_status,
+            sync::e2ee_sync_run,
             show_soft_keyboard,
             haptic_impact,
             // Phase 2 dev-only smoke test for on-device embedding. Gated at

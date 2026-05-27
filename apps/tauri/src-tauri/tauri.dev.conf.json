@@ -4,7 +4,9 @@
   "app": {
     "windows": [
       {
-        "title": "FUTO Notes (Dev)"
+        "title": "FUTO Notes (Dev)",
+        "titleBarStyle": "Overlay",
+        "trafficLightPosition": { "x": 19, "y": 14 }
       }
     ],
     "security": {

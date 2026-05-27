@@ -2,21 +2,43 @@
   import NotesShell from './components/NotesShell.svelte';
   import TitleBar from './components/TitleBar.svelte';
   import CrashReportDialog from './components/CrashReportDialog.svelte';
-  import { hasFileSystem, getFS, getPlatformFS, isDesktop, isLinux } from '$lib/platform';
+  import { hasFileSystem, getFS, getPlatformFS, isDesktop, isLinux, isMac } from '$lib/platform';
+  import { tabsStore } from '$lib/tabsStore.svelte';
+  import { noteIdFromHash } from './router';
 
   const showTitlebar = isDesktop && isLinux;
   if (showTitlebar) {
     document.documentElement.style.setProperty('--titlebar-height', '36px');
   }
+  // macOS uses the system traffic lights over a transparent titlebar
+  // (configured in tauri.conf.json via "titleBarStyle": "Overlay" with
+  // `trafficLightPosition` set to vertically center the lights inside
+  // the tabs strip — Obsidian-style top-of-window tab bar).
+  //
+  // `--macos-titlebar-inset` pushes the sidebar header's content below
+  // where the traffic lights sit so they don't overlap.
+  //
+  // `--macos-traffic-lights-width` is the leading clearance the tabs
+  // strip / sidebar-expand-button need when the sidebar is COLLAPSED:
+  // there's no sidebar to host the lights so they overlap the strip's
+  // left edge directly. Three buttons starting at x≈19 with ~20px
+  // spacing land the rightmost light at ~x=80; 96px gives a small gap.
+  if (isDesktop && isMac) {
+    document.documentElement.style.setProperty('--macos-titlebar-inset', '28px');
+    document.documentElement.style.setProperty('--macos-traffic-lights-width', '96px');
+  } else {
+    document.documentElement.style.setProperty('--macos-titlebar-inset', '0px');
+    document.documentElement.style.setProperty('--macos-traffic-lights-width', '0px');
+  }
   import { initNotes, createNote, getAllNotes, _injectTestNote, moveNote as moveNoteWithCollisionHandling } from '$lib/notes.svelte';
   import { loadPreferences, getCachedPreferences, savePreferences } from '$lib/appState';
   import { applyThemePreference, watchSystemThemeTauri } from '$lib/theme';
   import { flushCrashQueue, setAppVersion, type CrashReport } from '$lib/crashHandler';
-  import { sendAllPendingReports, discardAllPendingReports, loadPendingReports } from '$lib/crashReporter';
+  import { sendAllPendingReports, discardAllPendingReports, loadPendingReports, getLastSendError } from '$lib/crashReporter';
   import { installTestSync } from '$lib/testSync';
   import { installTestInference } from '$lib/testInference';
+  import { searchNotes, isSearchIndexPopulated } from '$lib/searchIndex';
 
-  let hash = $state(window.location.hash.slice(1) || '/');
   let initialized = $state(false);
   let error: string | null = $state(null);
   // Visible step-by-step trace for diagnosing init hangs on real devices
@@ -36,19 +58,32 @@
     toastTimer = window.setTimeout(() => { toastMessage = ''; toastTimer = null; }, 3000);
   }
 
-  const noteId = $derived.by(() => {
-    if (hash === '/' || hash === '') return null;
-    const match = hash.match(/^\/note\/(.+)$/);
-    if (match) {
-      const id = match[1];
-      return id === 'new' ? 'new' : decodeURIComponent(id);
+  // The initial URL hash is applied to the store inside `tabsStore.hydrate()`
+  // (called from NotesShell once persisted tabs have loaded). Mutating the
+  // store synchronously here would mark it non-pristine and silently drop
+  // the persisted snapshot on every deep-linked reload.
+
+  const noteId = $derived(tabsStore.activeNoteId);
+
+  // Mirror active tab → URL hash. Uses replaceState so we don't refire
+  // the hashchange listener (which would loop back into openNote).
+  // Gated on `hydrated`: pre-hydrate, the URL still carries the boot
+  // target we need hydrate() to read, so we mustn't overwrite it.
+  $effect(() => {
+    if (!tabsStore.hydrated) return;
+    const id = tabsStore.activeNoteId;
+    const target = id === null ? '#/' : `#/note/${encodeURIComponent(id)}`;
+    if (window.location.hash !== target) {
+      history.replaceState(history.state, '', target);
     }
-    return null;
   });
 
   $effect(() => {
     function onHashChange(): void {
-      hash = window.location.hash.slice(1) || '/';
+      const parsed = noteIdFromHash(window.location.hash);
+      if (parsed !== tabsStore.activeNoteId) {
+        tabsStore.openNote(parsed, 'current');
+      }
     }
     window.addEventListener('hashchange', onHashChange);
 
@@ -129,6 +164,10 @@
             };
             installTestSync();
             installTestInference();
+            (window as any).__testSearch = {
+              search: (query: string) => searchNotes(query),
+              isPopulated: () => isSearchIndexPopulated(),
+            };
           }
         }).catch((e) => {
           console.warn('initNotes failed:', e);
@@ -174,6 +213,14 @@
     // Flush any crashes queued in localStorage to files
     await flushCrashQueue();
 
+    // In dev mode, the crash dialog is mostly noise — force-quits, MCP
+    // kills, and frequent rebuilds produce spurious reports that get in
+    // the way. Discard anything pending and skip the dialog/auto-send.
+    if (import.meta.env.DEV) {
+      await discardAllPendingReports().catch(() => {});
+      return;
+    }
+
     if (!prefs.crashReporting.enabled) return;
 
     // Load pending crash reports
@@ -185,6 +232,11 @@
       const result = await sendAllPendingReports();
       if (result.sent > 0) {
         showToast(`Sent ${result.sent} crash report${result.sent > 1 ? 's' : ''}`);
+      } else if (result.failed > 0) {
+        const reason = getLastSendError();
+        showToast(reason
+          ? `Auto-send failed: ${reason}`
+          : 'Auto-send failed — reports saved locally');
       }
     } else {
       // Show dialog — dismiss keyboard so toolbar hides
@@ -208,7 +260,10 @@
       if (sendResult.sent > 0) {
         showToast(`Sent ${sendResult.sent} crash report${sendResult.sent > 1 ? 's' : ''}`);
       } else if (sendResult.failed > 0 && sendResult.sent === 0) {
-        showToast('Failed to send — reports saved locally');
+        const reason = getLastSendError();
+        showToast(reason
+          ? `Failed to send: ${reason}`
+          : 'Failed to send — reports saved locally');
       }
     } else {
       // User chose "Don't Send" — permanent opt-out
@@ -232,6 +287,10 @@
   {#if showTitlebar}
     <TitleBar />
   {/if}
+  <!-- macOS window drag is provided by the tabs strip itself
+       (data-tauri-drag-region on the strip background). Traffic lights
+       are positioned by Tauri via `trafficLightPosition` in
+       tauri.conf.json so they vertically center inside the strip. -->
   <NotesShell {noteId} />
 {:else}
   <div class="loading-screen">
@@ -282,4 +341,5 @@
   @keyframes loading-spin {
     to { transform: rotate(360deg); }
   }
+
 </style>

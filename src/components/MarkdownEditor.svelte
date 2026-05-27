@@ -13,6 +13,7 @@
   import { onMount } from 'svelte';
   import { markdownEditorLanguageExtensions } from '$lib/codeMirrorMarkdown';
   import { listContinuationKeymap, orderedListRenumber } from '$lib/listContinuation';
+  import { imeShieldPlugin } from '$lib/imeShield';
   import { cursorMotionKeymap } from '$lib/cursorMotion';
   import { interactiveTableEditor } from '$lib/editorUX/tableEditor';
   import { selectionToolbar } from '$lib/editorUX/selectionToolbar';
@@ -27,11 +28,12 @@
   } from '$lib/liveMarkdownTransform';
   import { getImageWebPath } from '$lib/fileSystem';
   import { buildSetContentTransaction, type SetEditorContentOptions, type SetContentResult } from '$lib/editorContentSync';
-  import { hasFileSystem, isMobile, isTauri } from '$lib/platform';
+  import { hasFileSystem, isIOS, isMobile } from '$lib/platform';
   import { toggleBold, toggleItalic, toggleStrikethrough, isListLine } from '$lib/markdownToolbar';
   import { imagePasteHandler } from '$lib/imagePaste';
   import { openUrl } from '$lib/openUrl';
   import { wikilinkAutocomplete } from '$lib/wikilinkAutocomplete';
+  import { iosTapFocus } from '$lib/iosTapFocus';
   import { acceptCompletion, completionKeymap } from '@codemirror/autocomplete';
   import { navigate } from '../router';
 
@@ -41,9 +43,15 @@
     onfocuschange?: (focused: boolean) => void;
     oncursorcontext?: (ctx: { onListLine: boolean }) => void;
     scrollParent?: HTMLElement | null;
+    /**
+     * Called when the user clicks a wikilink. The shell decides whether
+     * to navigate in-place or open in a new tab based on the event's
+     * modifier / button state. If omitted, falls back to in-place navigation.
+     */
+    onopenlink?: (title: string, event: MouseEvent) => void;
   }
 
-  let { content = '', onchange, onfocuschange, oncursorcontext, scrollParent = null }: Props = $props();
+  let { content = '', onchange, onfocuschange, oncursorcontext, scrollParent = null, onopenlink }: Props = $props();
 
   let container: HTMLDivElement;
   let view: EditorView | null = $state(null);
@@ -256,6 +264,14 @@
     return right;
   }
 
+  function dispatchWikilinkOpen(title: string, event: MouseEvent): void {
+    if (onopenlink) {
+      onopenlink(title, event);
+    } else {
+      navigate('/note/' + encodeURIComponent(title));
+    }
+  }
+
   const wikilinkClickHandler = EditorView.domEventHandlers({
     mousedown: (event) => {
       const target = event.target as HTMLElement | null;
@@ -272,16 +288,28 @@
       if (!title) return false;
       event.preventDefault();
       event.stopPropagation();
-      navigate('/note/' + encodeURIComponent(title));
+      dispatchWikilinkOpen(title, event);
+      return true;
+    },
+    // CodeMirror's `click` event does not fire for middle-click. Catch it
+    // separately so middle-click on a wikilink opens in a new tab.
+    auxclick: (event) => {
+      if (event.button !== 1) return false;
+      const target = event.target as HTMLElement | null;
+      const wikilink = target?.closest('.cm-md-wikilink') as HTMLElement | null;
+      const title = wikilink?.getAttribute('data-wikilink');
+      if (!title) return false;
+      event.preventDefault();
+      event.stopPropagation();
+      dispatchWikilinkOpen(title, event);
       return true;
     }
   });
 
-  function getLineAtMouseEvent(event: MouseEvent, v: EditorView) {
-    const targetNode = event.target as Node | null;
+  function getLineHitAtPoint(clientX: number, clientY: number, v: EditorView, targetNode?: Node | null) {
     const target =
       targetNode instanceof Element ? targetNode : targetNode?.parentElement ?? null;
-    const hit = document.elementFromPoint(event.clientX, event.clientY);
+    const hit = document.elementFromPoint(clientX, clientY);
     const lineCandidate = (hit?.closest('.cm-line') ?? target?.closest('.cm-line')) as HTMLElement | null;
     if (!lineCandidate) return null;
 
@@ -290,14 +318,22 @@
       linePos = v.posAtDOM(lineCandidate, 0);
     } catch {
       try {
-        linePos = v.posAtCoords({ x: event.clientX, y: event.clientY });
+        linePos = v.posAtCoords({ x: clientX, y: clientY });
       } catch {
         linePos = null;
       }
     }
     if (linePos === null) return null;
 
-    return v.state.doc.lineAt(linePos);
+    return { line: v.state.doc.lineAt(linePos), lineEl: lineCandidate };
+  }
+
+  function getLineAtPoint(clientX: number, clientY: number, v: EditorView, targetNode?: Node | null) {
+    return getLineHitAtPoint(clientX, clientY, v, targetNode)?.line ?? null;
+  }
+
+  function getLineAtMouseEvent(event: MouseEvent, v: EditorView) {
+    return getLineAtPoint(event.clientX, event.clientY, v, event.target as Node | null);
   }
 
   function selectLineFromMouseEvent(event: MouseEvent, v: EditorView): boolean {
@@ -397,19 +433,32 @@
   // can still drift to a neighbour when the tap lands in the vertical gap
   // between a tall paragraph and a short empty line. Resolve the .cm-line
   // under the tap explicitly, then map x within that exact line.
-  function resolveTapPosition(event: MouseEvent, v: EditorView): number | null {
-    const line = getLineAtMouseEvent(event, v);
-    if (!line) return v.posAtCoords({ x: event.clientX, y: event.clientY }, false);
+  function resolveTapPositionAt(
+    clientX: number,
+    clientY: number,
+    v: EditorView,
+    targetNode?: Node | null,
+    requireLine = false,
+  ): number | null {
+    const hit = getLineHitAtPoint(clientX, clientY, v, targetNode);
+    if (!hit) return requireLine ? null : v.posAtCoords({ x: clientX, y: clientY }, false);
+    const { line, lineEl } = hit;
     if (line.from === line.to) return line.from;
-    const lineEl =
-      (document.elementFromPoint(event.clientX, event.clientY) as Element | null)
-        ?.closest?.('.cm-line') as HTMLElement | null;
-    if (!lineEl) return line.from;
     const rect = lineEl.getBoundingClientRect();
-    const x = Math.min(Math.max(event.clientX, rect.left + 1), rect.right - 1);
+    const x = Math.min(Math.max(clientX, rect.left + 1), rect.right - 1);
     const y = rect.top + rect.height / 2;
-    return v.posAtCoords({ x, y }, false) ?? line.from;
+    const pos = v.posAtCoords({ x, y }, false);
+    if (pos !== null && pos >= line.from && pos <= line.to) return pos;
+
+    const visibleRight = getRenderedLineRight(lineEl);
+    if (visibleRight !== null && clientX > visibleRight + 1) return line.to;
+    return line.from;
   }
+
+  function resolveTapPosition(event: MouseEvent, v: EditorView): number | null {
+    return resolveTapPositionAt(event.clientX, event.clientY, v, event.target as Node | null);
+  }
+
   const mobileTapCaretCorrection = isMobile
     ? [EditorView.domEventHandlers({
         click: (event, v) => {
@@ -606,6 +655,12 @@
       cursorMotionKeymap,
       listContinuationKeymap,
       orderedListRenumber,
+      // IME Shield — Android-only workaround for the Chromium 147 +
+      // FUTO Keyboard backspace-on-empty renderer crash. Pushes doc
+      // text + selection to a Kotlin shadow that answers
+      // InputConnection queries locally. Removing this re-opens the
+      // crash. See docs/learnings/ime-shield-workaround.md.
+      imeShieldPlugin,
       history(),
       keymap.of([
         { key: 'Mod-b', run: (v) => { toggleBold(v); return true; } },
@@ -627,6 +682,16 @@
       imagePasteHandler,
       tripleClickLineSelectionHandler,
       lineEndClickHandler,
+      ...iosTapFocus({
+        enabled: isIOS,
+        resolveTapPosition: ({ clientX, clientY, target }, v) => resolveTapPositionAt(
+          clientX,
+          clientY,
+          v,
+          target instanceof Node ? target : null,
+          true,
+        ),
+      }),
       ...mobileTapCaretCorrection,
       wikilinkClickHandler,
       linkClickHandler,
@@ -923,6 +988,27 @@
 
   export function getView(): EditorView | null {
     return view;
+  }
+
+  export function getSelection(): { from: number; to: number } | null {
+    if (!view) return null;
+    const sel = view.state.selection.main;
+    return { from: sel.from, to: sel.to };
+  }
+
+  /**
+   * Set the editor's primary selection. Out-of-range positions are
+   * clamped to the document length so a restored selection from a
+   * previous (longer) version of the doc doesn't throw.
+   */
+  export function setSelection(from: number, to: number): void {
+    if (!view) return;
+    const len = view.state.doc.length;
+    const clampedFrom = Math.max(0, Math.min(from, len));
+    const clampedTo = Math.max(0, Math.min(to, len));
+    view.dispatch({
+      selection: { anchor: clampedFrom, head: clampedTo },
+    });
   }
 </script>
 

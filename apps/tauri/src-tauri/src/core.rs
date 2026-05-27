@@ -22,7 +22,7 @@ use crate::search;
 #[derive(Default)]
 pub struct CoreState {
     watcher: Arc<Mutex<Option<RecommendedWatcher>>>,
-    suppressed_watcher_events: Arc<Mutex<HashMap<String, i64>>>,
+    pub(crate) suppressed_watcher_events: Arc<Mutex<HashMap<String, i64>>>,
     /// Pending rename "From" events keyed by the OS-provided tracker cookie.
     /// `notify` emits Name(RenameMode::From) and ::To as a pair sharing one
     /// cookie when an entry is renamed in place. We hold the From for a
@@ -193,7 +193,7 @@ fn safe_relative_md_path(base: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-fn apply_sync_delta_v2_impl(
+pub(crate) fn apply_sync_delta_v2_impl(
     base: &Path,
     suppressed_watcher_events: &Arc<Mutex<HashMap<String, i64>>>,
     input: V2SyncApplyInput,
@@ -374,12 +374,23 @@ fn map_notify_event(event: &Event) -> Option<MappedEvent> {
 
 /// Convert an absolute path inside `base` to the relative-path identifier
 /// the JS layer uses (forward slashes, .md kept). Returns None if the
-/// path is not under `base` or has no `.md` extension.
+/// path is not under `base`, has no `.md` extension, or sits inside any
+/// hidden directory (`.git`, `.obsidian`, etc.) — mirrors the
+/// `filter_entry` skip used by `fs_list_notes_with_meta_impl` so the
+/// watcher doesn't emit events for files the indexer ignored.
 fn relative_md_path(base: &Path, path: &Path) -> Option<String> {
     let stripped = path.strip_prefix(base).ok()?;
     let s = stripped.to_str()?;
     if !s.ends_with(".md") && !s.ends_with(".txt") {
         return None;
+    }
+    // Reject anything under a hidden directory (or a hidden file itself).
+    // Each path component is checked: `.git/HEAD.md` → skip,
+    // `Specs/.draft.md` → skip, `Specs/folder.md` → keep.
+    for component in s.split(|c: char| c == '/' || c == '\\') {
+        if component.starts_with('.') {
+            return None;
+        }
     }
     // Normalize `\` to `/` for cross-platform consistency.
     Some(s.replace('\\', "/"))
@@ -396,7 +407,7 @@ pub struct NoteFileMeta {
     pub size_bytes: u64,
 }
 
-fn fs_list_notes_with_meta_impl(base: &Path) -> Result<Vec<NoteFileMeta>, String> {
+pub(crate) fn fs_list_notes_with_meta_impl(base: &Path) -> Result<Vec<NoteFileMeta>, String> {
     if !base.exists() {
         return Ok(Vec::new());
     }
@@ -643,6 +654,9 @@ fn emit_fs_rename(
     from: &str,
     to: &str,
 ) {
+    // Tell the search indexer about the rename before the suppression check
+    // — sync-applied renames are suppressed for `fs:change` events to avoid
+    // feedback loops, but the index still needs to know.
     {
         let st = app.state::<CoreState>();
         st.search.send(search::indexer::IndexerMsg::Renamed {
@@ -650,17 +664,15 @@ fn emit_fs_rename(
             to: to.to_string(),
         });
     }
-    let suppress_from = if let Ok(mut map) = suppressed.lock() {
+    // Hold the lock across both checks so a concurrent retain/insert
+    // can't make from/to disagree about whether the rename should be
+    // suppressed (TOCTOU between two separate `lock()` calls).
+    let (suppress_from, suppress_to) = if let Ok(mut map) = suppressed.lock() {
         let now = now_ms();
         map.retain(|_, expiry| *expiry > now);
-        map.contains_key(from)
+        (map.contains_key(from), map.contains_key(to))
     } else {
-        false
-    };
-    let suppress_to = if let Ok(map) = suppressed.lock() {
-        map.contains_key(to)
-    } else {
-        false
+        (false, false)
     };
     if suppress_from && suppress_to {
         return;

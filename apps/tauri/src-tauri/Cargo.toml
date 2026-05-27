@@ -29,22 +29,29 @@ rand_chacha = "0.9"
 rayon = "1.11.0"
 sha2 = "0.10.9"
 filetime = "0.2.26"
+time = { version = "0.3", features = ["formatting"] }
 notify = "8.2.0"
 walkdir = "2.5"
-# Used by the search indexer task. `time` for debounce, `sync` for mpsc,
-# `rt` because we spawn long-running tasks via tauri::async_runtime which
-# expects a tokio runtime under the hood.
-tokio = { version = "1", default-features = false, features = ["time", "sync", "rt"] }
 # Search backend. Two indices: BM25 (keyword) and SPLADE (sparse dot-product
 # via custom scorer that interprets term_freq as quantized weight).
 tantivy = "0.26"
 # Query-time WordPiece tokenization for SPLADE. Same version as the inference
 # crate. `fancy-regex` is the smaller backend (no onig).
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
+# `blocking` for the e2ee sync client; main was async-only here.
 reqwest = { version = "0.12.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 png = "0.17"
 libc = "0.2"
 tauri-plugin-mcp-bridge = "0.10.0"
+url = "2.5"
+thiserror = "1"
+# Unified tokio: combines the search indexer needs (time, sync, rt for the
+# long-lived indexer task spawned via tauri::async_runtime) with the rest of
+# the app (macros + rt-multi-thread). rt-multi-thread is a superset of rt.
+tokio = { version = "1", features = ["sync", "macros", "rt-multi-thread", "time"] }
+
+[dev-dependencies]
+wiremock = "0.6"
 
 # Desktop-only: route folder/note deletes through the system trash so users
 # can recover from accidental deletes. iOS / Android have no system trash;

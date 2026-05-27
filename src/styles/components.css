@@ -922,9 +922,26 @@
 .notes-shell.sidebar-resizing .notes-drawer { transition: none; }
 .notes-shell.sidebar-resizing .note-main { pointer-events: none; user-select: none; }
 
-/* Desktop sidebar — no safe-area insets */
+/* Desktop sidebar — no safe-area insets. On macOS the
+   `--macos-titlebar-inset` var (set in App.svelte) reserves room at the
+   top of the sidebar for the system traffic lights; everywhere else the
+   var is 0 so the layout is unchanged. */
 .notes-shell.desktop-layout .sidebar-header {
-  padding: 16px 16px 0;
+  padding: calc(16px + var(--macos-titlebar-inset, 0px)) 16px 0;
+}
+
+/* macOS + sidebar COLLAPSED: the sidebar isn't there to host the traffic
+   lights anymore, so they overlap the tab strip's left edge and the
+   floating expand-sidebar button (which is at left:12px). Reserve the
+   leading clearance for the lights on both. The expanded case is fine
+   without these rules because the sidebar itself occupies the lights'
+   x-range. `--macos-traffic-lights-width` is 0 off Mac, so this is a
+   no-op everywhere else. */
+.notes-shell.desktop-layout.sidebar-collapsed .tabs-strip {
+  padding-left: calc(8px + var(--macos-traffic-lights-width, 0px));
+}
+.notes-shell.desktop-layout.sidebar-collapsed .sidebar-expand-btn {
+  left: calc(12px + var(--macos-traffic-lights-width, 0px));
 }
 
 .notes-shell.desktop-layout .drawer-search-area {
@@ -1189,10 +1206,11 @@
   }
 }
 
-/* Desktop: position note menu relative to note-main, not viewport */
+/* Desktop: position note menu relative to note-main, not viewport.
+   Bumped down by the tabs strip height so it doesn't sit on top of tabs. */
 .notes-shell.desktop-layout .note-menu-anchor {
   position: absolute;
-  top: 12px;
+  top: 46px;
   right: 12px;
   transform: none;
   transition: none;
@@ -1335,12 +1353,14 @@
 }
 
 .sidebar-view-toggle button {
+  flex: 1;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   background: none;
   border: none;
-  padding: 4px 8px;
+  padding: 8px;
+  min-height: 36px;
   border-radius: 6px;
   cursor: pointer;
   color: var(--color-muted);
@@ -1396,6 +1416,13 @@
   .search-index-text {
     display: none;
   }
+}
+
+.sync-indicator.sync-error {
+  color: var(--color-muted);
+  opacity: 0.7;
+  pointer-events: auto;
+  cursor: help;
 }
 
 /* ===========================
