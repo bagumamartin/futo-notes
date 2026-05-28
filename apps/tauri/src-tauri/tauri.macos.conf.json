@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "resources": {
+      "gen/apple/assets/splade-model.onnx": "splade-model.onnx",
+      "gen/apple/assets/splade-model-fp16.onnx": "splade-model-fp16.onnx",
+      "gen/apple/assets/splade-tokenizer.json": "splade-tokenizer.json"
+    }
+  }
+}

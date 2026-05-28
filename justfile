@@ -38,18 +38,30 @@ tauri-prod:
   cd apps/tauri && WINIT_UNIX_BACKEND=wayland GDK_BACKEND=wayland WEBKIT_DISABLE_DMABUF_RENDERER=1 cargo tauri dev --config src-tauri/tauri.prod.conf.json
 
 tauri-build:
+  #!/usr/bin/env bash
+  set -euo pipefail
   pnpm run build
   node scripts/fetch-ort-linux.mjs
   # Populate per-platform SPLADE artifact dirs. Linux uses gen/linux/, macOS
-  # uses gen/apple/assets/ (Tauri's bundle.resources mapping pulls it into
-  # FUTO Notes.app/Contents/Resources/). Cheap thanks to the model cache.
+  # uses gen/apple/assets/. Cheap thanks to the model cache.
   node scripts/fetch-splade-model.mjs --target linux
   node scripts/fetch-splade-model.mjs --target apple
+  # On macOS we layer in tauri.macos.conf.json so the bundle.resources map
+  # copies the SPLADE model + tokenizer into FUTO Notes.app/Contents/Resources/.
+  # The base tauri.conf.json keeps bundle.resources unset because the iOS
+  # pipeline (cargo tauri ios build) used to truncate source files when the
+  # map's source and dest paths overlapped — see docs/splade-search.md.
+  # Linux builds don't need the overlay (bundle.linux.{deb,rpm,appimage}.files
+  # already maps the model into the install layout).
+  EXTRA_CONFIG=""
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    EXTRA_CONFIG="--config src-tauri/tauri.macos.conf.json"
+  fi
   # NO_STRIP=true: linuxdeploy ships an old `strip` that can't read
   # .relr.dyn sections emitted by newer binutils (Fedora 39+, Arch, etc.),
   # which breaks AppImage bundling. CI runs on ubuntu:22.04 where stock
   # strip matches, so this is local-only noise.
-  cd apps/tauri && NO_STRIP=true cargo tauri build
+  cd apps/tauri && NO_STRIP=true cargo tauri build $EXTRA_CONFIG
 
 # Guard for the IME shield workaround. Fails fast if anyone has
 # stripped the wrapper plumbing. See docs/learnings/ime-shield-workaround.md.
