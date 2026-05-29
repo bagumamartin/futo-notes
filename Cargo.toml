@@ -3,6 +3,7 @@ resolver = "2"
 members = [
   "crates/futo-notes-core",
   "crates/futo-notes-inference",
+  "crates/futo-notes-sync",
   "apps/tauri/src-tauri",
 ]
 
