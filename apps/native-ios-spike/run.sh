@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# Build & run the FUTO Notes NATIVE iOS spike on a booted simulator.
+#
+# This is a from-scratch native SwiftUI app that reuses the existing web
+# markdown editor as an embedded WKWebView. It does NOT use Tauri.
+#
+# Usage:
+#   apps/native-ios-spike/run.sh            # use the booted simulator
+#   SIM=<udid> apps/native-ios-spike/run.sh # target a specific simulator
+set -euo pipefail
+
+# repo root (two levels up from apps/native-ios-spike/)
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$ROOT"
+
+SIM="${SIM:-}"
+if [ -z "$SIM" ]; then
+  SIM=$(xcrun simctl list devices booted | sed -n 's/.*(\([0-9A-Fa-f-]\{36\}\)).*Booted.*/\1/p' | head -1)
+fi
+if [ -z "$SIM" ]; then
+  echo "No booted simulator found." >&2
+  echo "Boot one, e.g.:  xcrun simctl boot 'iPhone 17 Pro' && open -a Simulator" >&2
+  echo "Or pass one:     SIM=<udid> $0" >&2
+  exit 1
+fi
+echo "==> Simulator: $SIM"
+
+echo "==> JS deps"
+[ -d node_modules ] || pnpm install
+
+echo "==> Building Rust sync core (UniFFI) -> FutoNotesSync.xcframework + Swift bindings"
+bash apps/native-ios-spike/build-rust-ios.sh
+
+echo "==> Building embedded editor web bundle (single self-contained editor.html)"
+node_modules/.bin/vite build --config vite.editor.config.ts
+
+echo "==> Generating Xcode project (xcodegen)"
+( cd apps/native-ios-spike && xcodegen generate )
+
+echo "==> Building app"
+xcodebuild -project apps/native-ios-spike/FutoNotesNative.xcodeproj \
+  -scheme FutoNotesNative -configuration Debug \
+  -destination "id=$SIM" \
+  -derivedDataPath apps/native-ios-spike/.build \
+  CODE_SIGNING_ALLOWED=NO build | tail -3
+
+APP=$(find apps/native-ios-spike/.build/Build/Products/Debug-iphonesimulator \
+  -maxdepth 1 -name "*.app" | head -1)
+echo "==> Installing $APP"
+xcrun simctl install "$SIM" "$APP"
+xcrun simctl launch "$SIM" com.futo.notes.native
+echo "==> Launched com.futo.notes.native"
