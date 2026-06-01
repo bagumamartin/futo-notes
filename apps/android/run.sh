@@ -22,7 +22,7 @@ echo "==> Building the SAME embedded editor bundle (single self-contained editor
 node_modules/.bin/vite build --config vite.editor.config.ts
 # Stage editor.html into the app's assets (same artifact iOS bundles).
 mkdir -p apps/android/app/src/main/assets
-cp apps/native-ios-spike/Resources/editor.html apps/android/app/src/main/assets/editor.html
+cp apps/ios/Resources/editor.html apps/android/app/src/main/assets/editor.html
 
 echo "==> Building + installing the app"
 cd apps/android
@@ -30,5 +30,5 @@ if [ -x ./gradlew ]; then GRADLE=./gradlew; else GRADLE=gradle; fi
 "$GRADLE" :app:installDebug
 
 echo "==> Launching"
-adb shell monkey -p com.futo.notes -c android.intent.category.LAUNCHER 1
+adb shell monkey -p com.futo.notes.native -c android.intent.category.LAUNCHER 1
 echo "==> Done."

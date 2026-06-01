@@ -9,7 +9,9 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.futo.notes"
+        // Distinct from the Tauri Android app (com.futo.notes) so both can
+        // coexist on a device; matches the iOS native spike's com.futo.notes.native.
+        applicationId = "com.futo.notes.native"
         minSdk = 24
         targetSdk = 34
         versionCode = 1
