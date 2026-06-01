@@ -160,6 +160,32 @@ android-build: verify-ime-shield
   cd apps/tauri && cargo tauri android build
   just verify-ime-shield-in-generated
 
+# ── Native shells (Compose / SwiftUI, NOT Tauri — same Rust core + editor) ──
+
+# Build futo-notes-ffi for all Android ABIs + generate Kotlin bindings.
+# Requires ANDROID_NDK_HOME + `cargo install cargo-ndk`.
+build-rust-android:
+  bash scripts/build-rust-android.sh
+
+# Build the SAME Rust ffi xcframework for the native iOS spike.
+build-rust-ios:
+  bash scripts/build-rust-ios.sh
+
+# Build + run the native Android Compose app (Rust core + WebView editor).
+# Requires Android SDK + NDK + cargo-ndk + a device/emulator.
+android-native:
+  apps/android/run.sh
+
+# Build + run the native iOS spike (Compose-equivalent SwiftUI) on the booted
+# SIMULATOR (no signing).
+ios-native:
+  apps/native-ios-spike/run.sh
+
+# Build + run the native iOS spike on a CONNECTED PHYSICAL iPhone (signed).
+# Reuses the Tauri app's dev team; override with FUTO_DEV_TEAM=<team id>.
+ios-native-device:
+  apps/native-ios-spike/run-device.sh
+
 ios-dev:
   #!/usr/bin/env bash
   set -euo pipefail
