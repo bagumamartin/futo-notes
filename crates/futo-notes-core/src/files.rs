@@ -23,6 +23,30 @@ pub enum FilenameIssueKind {
     TrailingDots,
     TooLong,
     Empty,
+    /// Folder-name only: a Windows reserved device name (CON, PRN, …).
+    ReservedName,
+    /// A case-insensitive sibling collision (used by folder ops, not by the
+    /// single-name validators).
+    CaseCollision,
+    /// Folder-path only: nesting exceeds `MAX_FOLDER_DEPTH`.
+    DepthExceeded,
+}
+
+impl FilenameIssueKind {
+    /// Stable snake_case identifier — matches the TS `FilenameIssueKind`
+    /// string union and the conformance fixtures.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FilenameIssueKind::ForbiddenChars => "forbidden_chars",
+            FilenameIssueKind::LeadingDots => "leading_dots",
+            FilenameIssueKind::TrailingDots => "trailing_dots",
+            FilenameIssueKind::TooLong => "too_long",
+            FilenameIssueKind::Empty => "empty",
+            FilenameIssueKind::ReservedName => "reserved_name",
+            FilenameIssueKind::CaseCollision => "case_collision",
+            FilenameIssueKind::DepthExceeded => "depth_exceeded",
+        }
+    }
 }
 
 /// A single validation issue found in a title.
@@ -97,7 +121,10 @@ pub fn validate_title(title: &str) -> Vec<FilenameIssue> {
         });
     }
 
-    if title.len() > MAX_TITLE_LENGTH {
+    // Count UTF-16 code units to match the TS reference's `title.length`
+    // (JS strings are UTF-16). Using `.len()` (UTF-8 bytes) would diverge for
+    // non-ASCII titles near the limit and break cross-language conformance.
+    if title.encode_utf16().count() > MAX_TITLE_LENGTH {
         issues.push(FilenameIssue {
             kind: FilenameIssueKind::TooLong,
             message: format!("Title cannot exceed {MAX_TITLE_LENGTH} characters"),

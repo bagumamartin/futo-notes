@@ -1,0 +1,18 @@
+[package]
+name = "futo-notes-app"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "futo_notes_app"
+
+# Composition root: wires model + index + sync + inference and owns sync
+# orchestration (pull→merge→write→push→checkpoint). Consumed by the Tauri
+# backend (#[tauri::command] wrappers) and by `futo-notes-ffi` (UniFFI) for
+# iOS + Android. Skeleton for now; CRUD composition lands in Phase 2 and the
+# orchestrator relocates here in Phase 5.
+[dependencies]
+futo-notes-core = { path = "../futo-notes-core" }
+futo-notes-model = { path = "../futo-notes-model" }
+futo-notes-index = { path = "../futo-notes-index" }
+futo-notes-sync = { path = "../futo-notes-sync" }

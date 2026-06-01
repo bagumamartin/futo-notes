@@ -1,0 +1,13 @@
+[package]
+name = "futo-notes-index"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "futo_notes_index"
+
+# Full-text + preview index, search chunking/RRF, graph layout. One search
+# backend shared by desktop + both native apps (plan D4). Skeleton for now;
+# search lands in Phase 3.
+[dependencies]
+futo-notes-core = { path = "../futo-notes-core" }

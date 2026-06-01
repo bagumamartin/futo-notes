@@ -1,0 +1,306 @@
+//! Note + folder CRUD and scanning. The canonical implementation of the note
+//! domain that the iOS `NotesStore`, Android, and Tauri shells all delegate to.
+//!
+//! Reuses `core::files` for path safety, atomic writes, mtime handling, and
+//! unique-id collision — this module does not re-port those. It ports the
+//! spike's `NotesStore.swift` behavior (scan/sort/preview/folders/CRUD) so the
+//! Swift becomes a thin reactive shell.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use futo_notes_core::files::{
+    file_mtime_ms, get_unique_note_id, safe_note_path, sanitize_title, write_atomic_text,
+};
+
+use crate::tags::extract_tags;
+
+/// One note's list-level metadata. Mirrors the Swift `NoteItem`:
+/// `id` is the path relative to the notes root WITHOUT `.md`; `title` is the
+/// filename leaf verbatim; `tags` are canonical lowercase names WITHOUT the
+/// leading `#` (display/search only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteMetadata {
+    pub id: String,
+    pub title: String,
+    pub folder: String,
+    /// File modification time, ms since Unix epoch.
+    pub modified_ms: i64,
+    pub preview: String,
+    pub tags: Vec<String>,
+}
+
+// ── Rules layered on the deterministic primitives ────────────────────────
+
+/// Split a note id into `(folder, title-leaf)`. Mirrors `NotesStore.split`.
+pub fn split_id(id: &str) -> (String, String) {
+    match id.rfind('/') {
+        Some(idx) => (id[..idx].to_string(), id[idx + 1..].to_string()),
+        None => (String::new(), id.to_string()),
+    }
+}
+
+/// Sanitize a folder path component-by-component, dropping empty segments.
+/// `"Specs//Drafts "` → `"Specs/Drafts"`. Mirrors `NotesStore.sanitizeFolderPath`.
+pub fn sanitize_folder_path(raw: &str) -> String {
+    raw.split('/')
+        .filter(|c| !c.is_empty())
+        .map(sanitize_title)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Compose a note id from a folder + title, sanitizing both. Mirrors
+/// `NotesStore.makeId`. Note: unlike the old Swift `sanitizeTitle`, the
+/// canonical `sanitize_title` does NOT truncate to 200 chars.
+pub fn make_id(folder: &str, title: &str) -> String {
+    let clean_title = sanitize_title(title);
+    let folder_clean = sanitize_folder_path(folder);
+    if folder_clean.is_empty() {
+        clean_title
+    } else {
+        format!("{folder_clean}/{clean_title}")
+    }
+}
+
+/// Canonical tag names for a note's content, WITHOUT the leading `#`
+/// (display/search form used by `NoteMetadata.tags`). Built from the canonical
+/// `extract_tags` (which returns `#tag`) by stripping the prefix.
+pub fn note_tags(content: &str) -> Vec<String> {
+    extract_tags(content)
+        .into_iter()
+        .map(|t| t.trim_start_matches('#').to_string())
+        .collect()
+}
+
+/// ~100-char preview with CR/LF/TAB collapsed to single spaces, trimmed.
+/// Mirrors `NotesStore.makePreview` (no multi-space collapse).
+pub fn make_preview(content: &str) -> String {
+    let collapsed = content
+        .replace("\r\n", " ")
+        .replace('\n', " ")
+        .replace('\t', " ");
+    let trimmed = collapsed.trim();
+    trimmed.chars().take(100).collect()
+}
+
+// ── Scanning ─────────────────────────────────────────────────────────────
+
+/// Recursively scan `.md` files under `base`, skipping hidden entries, and
+/// return list metadata sorted by mtime descending (ties broken by id ascending
+/// for determinism — the Swift sort was unstable on ties). Mirrors
+/// `NotesStore.reload`'s note half.
+pub fn scan_notes(base: &Path) -> Vec<NoteMetadata> {
+    let mut files = Vec::new();
+    if base.exists() {
+        collect_md_files(base, base, &mut files);
+    }
+    let mut out: Vec<NoteMetadata> = files
+        .into_iter()
+        .filter_map(|(rel_id, path)| {
+            let meta = std::fs::metadata(&path).ok()?;
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            let (folder, title) = split_id(&rel_id);
+            Some(NoteMetadata {
+                id: rel_id,
+                title,
+                folder,
+                modified_ms: file_mtime_ms(&meta),
+                preview: make_preview(&content),
+                tags: note_tags(&content),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then(a.id.cmp(&b.id)));
+    out
+}
+
+/// All folder paths relative to `base`: every folder implied by a note id
+/// (plus ancestors) and every empty folder that exists on disk (plus
+/// ancestors). Sorted lexicographically; `""` (root) excluded. Mirrors
+/// `NotesStore.reload`'s folder half (`registerAncestors` + `scanDirs`).
+pub fn scan_folders(base: &Path) -> Vec<String> {
+    let mut set: BTreeSet<String> = BTreeSet::new();
+    if base.exists() {
+        let mut files = Vec::new();
+        collect_md_files(base, base, &mut files);
+        for (rel_id, _) in &files {
+            let (folder, _) = split_id(rel_id);
+            register_ancestors(&folder, &mut set);
+        }
+        let mut dirs = Vec::new();
+        collect_dirs(base, base, &mut dirs);
+        for rel in dirs {
+            register_ancestors(&rel, &mut set);
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Insert `path` and every ancestor folder into `set` (`""` ignored).
+fn register_ancestors(path: &str, set: &mut BTreeSet<String>) {
+    if path.is_empty() {
+        return;
+    }
+    let mut acc = String::new();
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        if acc.is_empty() {
+            acc = part.to_string();
+        } else {
+            acc.push('/');
+            acc.push_str(part);
+        }
+        set.insert(acc.clone());
+    }
+}
+
+/// Recursively collect `(rel_id, abs_path)` for `.md` files, skipping hidden
+/// entries (names starting with `.`).
+fn collect_md_files(base: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let ft = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => continue,
+        };
+        if ft.is_dir() {
+            collect_md_files(base, &path, out);
+        } else if ft.is_file() && name.ends_with(".md") {
+            if let Ok(rel) = path.strip_prefix(base) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if let Some(id) = rel_str.strip_suffix(".md") {
+                    if !id.is_empty() {
+                        out.push((id.to_string(), path.clone()));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Recursively collect relative paths of all directories under `base`,
+/// skipping hidden ones.
+fn collect_dirs(base: &Path, dir: &Path, out: &mut Vec<String>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            if let Ok(rel) = path.strip_prefix(base) {
+                out.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+            collect_dirs(base, &path, out);
+        }
+    }
+}
+
+// ── CRUD ─────────────────────────────────────────────────────────────────
+
+/// Read a note's content. Returns `""` for a missing/unreadable note
+/// (matches the Swift `?? ""`).
+pub fn read_note(base: &Path, id: &str) -> String {
+    match safe_note_path(base, id) {
+        Ok(path) => std::fs::read_to_string(path).unwrap_or_default(),
+        Err(_) => String::new(),
+    }
+}
+
+/// Whether a note file currently exists on disk.
+pub fn note_exists(base: &Path, id: &str) -> bool {
+    match safe_note_path(base, id) {
+        Ok(path) => path.exists(),
+        Err(_) => false,
+    }
+}
+
+/// Atomically write `content` to the note at `id`, creating parent folders.
+pub fn write_note(base: &Path, id: &str, content: &str) -> Result<(), String> {
+    let path = safe_note_path(base, id)?;
+    write_atomic_text(&path, content)
+}
+
+/// Create a new note from a title (+ optional folder). Returns the final,
+/// collision-resolved id. Mirrors `NotesStore.createNote`.
+pub fn create_note(base: &Path, folder: &str, title: &str) -> Result<String, String> {
+    let wanted = make_id(folder, title);
+    let id = get_unique_note_id(base, &wanted, None)?;
+    write_note(base, &id, "")?;
+    Ok(id)
+}
+
+/// Delete a note. Missing file is not an error. Empty parent folders are NOT
+/// pruned (they surface as empty folders, matching the Swift behavior).
+pub fn delete_note(base: &Path, id: &str) -> Result<(), String> {
+    let path = safe_note_path(base, id)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Rename/move a note from `old_id` to `new_id` (collision-resolved). Returns
+/// the final id. No-op (returns `old_id`) when they're equal. Mirrors
+/// `NotesStore.rename`.
+pub fn rename_note(base: &Path, old_id: &str, new_id: &str) -> Result<String, String> {
+    if old_id == new_id {
+        return Ok(old_id.to_string());
+    }
+    let final_id = get_unique_note_id(base, new_id, None)?;
+    let src = safe_note_path(base, old_id)?;
+    let dst = safe_note_path(base, &final_id)?;
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&src, &dst).map_err(|e| e.to_string())?;
+    Ok(final_id)
+}
+
+/// Move a note into `folder` (`""` = root), keeping its title leaf. Returns
+/// the final id. Mirrors `NotesStore.moveNote`.
+pub fn move_note(base: &Path, id: &str, folder: &str) -> Result<String, String> {
+    let (_, leaf) = split_id(id);
+    let clean_folder = sanitize_folder_path(folder);
+    let new_id = if clean_folder.is_empty() {
+        leaf
+    } else {
+        format!("{clean_folder}/{leaf}")
+    };
+    if new_id == id {
+        return Ok(id.to_string());
+    }
+    rename_note(base, id, &new_id)
+}
+
+/// Create a folder (and missing intermediates) on disk. Returns the sanitized
+/// path actually created, or `""` for an effectively-empty input (no-op).
+/// Mirrors `NotesStore.createFolder`.
+pub fn create_folder(base: &Path, path: &str) -> Result<String, String> {
+    let clean = sanitize_folder_path(path);
+    if clean.is_empty() {
+        return Ok(String::new());
+    }
+    // Each component is already sanitized; build the path safely.
+    let mut abs = base.to_path_buf();
+    for component in clean.split('/') {
+        abs.push(component);
+    }
+    std::fs::create_dir_all(&abs).map_err(|e| e.to_string())?;
+    Ok(clean)
+}

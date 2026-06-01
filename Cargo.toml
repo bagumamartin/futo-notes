@@ -4,6 +4,10 @@ members = [
   "crates/futo-notes-core",
   "crates/futo-notes-inference",
   "crates/futo-notes-sync",
+  "crates/futo-notes-model",
+  "crates/futo-notes-index",
+  "crates/futo-notes-app",
+  "crates/futo-notes-ffi",
   "apps/tauri/src-tauri",
 ]
 
