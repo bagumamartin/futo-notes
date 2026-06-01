@@ -3,7 +3,7 @@
 // Builds editor.html as a SINGLE self-contained HTML file (all JS inlined as
 // <script>, all CSS as <style>, fonts/assets inlined) so the Swift host can
 // `loadHTMLString` it without hitting WKWebView file:// / module-loading
-// restrictions. Output lands in apps/native-ios-spike/Resources/editor.html.
+// restrictions. Output lands in apps/ios/Resources/editor.html.
 //
 // Mirrors vite.config.ts but adds viteSingleFile() and points the single
 // rollup input at editor.html with a non-emptying outDir.
@@ -20,7 +20,7 @@ export default defineConfig({
   base: './',
   build: {
     target: 'ES2020',
-    outDir: 'apps/native-ios-spike/Resources',
+    outDir: 'apps/ios/Resources',
     // Resources dir holds other (native) files — never wipe it.
     emptyOutDir: false,
     sourcemap: false,

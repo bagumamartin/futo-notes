@@ -12,7 +12,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-APP="apps/native-ios-spike"
+APP="apps/ios"
 GEN="$APP/Sources/Generated"
 XCF="$APP/FutoNotesFfi.xcframework"
 HEADERS="$ROOT/target/uniffi-headers"

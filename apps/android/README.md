@@ -1,7 +1,7 @@
 # FUTO Notes — native Android shell
 
 A from-scratch **native Jetpack Compose** app that is the Android sibling of
-`apps/native-ios-spike`. It reuses, unchanged:
+`apps/ios`. It reuses, unchanged:
 
 - **The same Rust core** — `futo-notes-ffi` (note CRUD + rules + E2EE sync),
   built per-ABI into `jniLibs/<abi>/libfuto_notes_ffi.so` with UniFFI **Kotlin**

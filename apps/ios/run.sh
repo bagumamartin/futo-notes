@@ -5,11 +5,11 @@
 # markdown editor as an embedded WKWebView. It does NOT use Tauri.
 #
 # Usage:
-#   apps/native-ios-spike/run.sh            # use the booted simulator
-#   SIM=<udid> apps/native-ios-spike/run.sh # target a specific simulator
+#   apps/ios/run.sh            # use the booted simulator
+#   SIM=<udid> apps/ios/run.sh # target a specific simulator
 set -euo pipefail
 
-# repo root (two levels up from apps/native-ios-spike/)
+# repo root (two levels up from apps/ios/)
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
@@ -29,22 +29,22 @@ echo "==> JS deps"
 [ -d node_modules ] || pnpm install
 
 echo "==> Building Rust note + sync core (UniFFI) -> FutoNotesFfi.xcframework + Swift bindings"
-bash apps/native-ios-spike/build-rust-ios.sh
+bash apps/ios/build-rust-ios.sh
 
 echo "==> Building embedded editor web bundle (single self-contained editor.html)"
 node_modules/.bin/vite build --config vite.editor.config.ts
 
 echo "==> Generating Xcode project (xcodegen)"
-( cd apps/native-ios-spike && xcodegen generate )
+( cd apps/ios && xcodegen generate )
 
 echo "==> Building app"
-xcodebuild -project apps/native-ios-spike/FutoNotesNative.xcodeproj \
+xcodebuild -project apps/ios/FutoNotesNative.xcodeproj \
   -scheme FutoNotesNative -configuration Debug \
   -destination "id=$SIM" \
-  -derivedDataPath apps/native-ios-spike/.build \
+  -derivedDataPath apps/ios/.build \
   CODE_SIGNING_ALLOWED=NO build | tail -3
 
-APP=$(find apps/native-ios-spike/.build/Build/Products/Debug-iphonesimulator \
+APP=$(find apps/ios/.build/Build/Products/Debug-iphonesimulator \
   -maxdepth 1 -name "*.app" | head -1)
 echo "==> Installing $APP"
 xcrun simctl install "$SIM" "$APP"

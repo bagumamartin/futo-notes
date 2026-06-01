@@ -19,7 +19,7 @@ Path alias: `@futo-notes/editor` → `packages/editor/src`.
   it so a host can refuse a bundle it doesn't understand.
 
 The editor entry point (`src/editor-embed/main.ts`) implements this contract;
-the iOS host wires it in `apps/native-ios-spike/Sources/EditorWebView.swift`.
+the iOS host wires it in `apps/ios/Sources/EditorWebView.swift`.
 Android (Phase 4) and Tauri reuse the identical contract.
 
 ## The bundle — `editor.html`
@@ -31,7 +31,7 @@ inlined) so a WKWebView / Android WebView can load it without module-loading or
 ```bash
 # From the repo root:
 pnpm exec vite build --config vite.editor.config.ts
-# → apps/native-ios-spike/Resources/editor.html
+# → apps/ios/Resources/editor.html
 ```
 
 `vite.editor.config.ts` still lives at the repo root (it shares the root

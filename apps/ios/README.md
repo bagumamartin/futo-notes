@@ -29,7 +29,7 @@ This app does **not** use Tauri. It is a separate, standalone Xcode target.
 
 ```bash
 xcrun simctl boot 'iPhone 17 Pro' && open -a Simulator   # if nothing is booted
-apps/native-ios-spike/run.sh
+apps/ios/run.sh
 ```
 
 `run.sh` builds the editor web bundle, generates the Xcode project with
@@ -58,7 +58,7 @@ The web page posts to the native handler named **`futoBridge`**:
 
 ## Pieces
 
-**Native app** — `apps/native-ios-spike/`
+**Native app** — `apps/ios/`
 - `Sources/FutoNotesApp.swift` — `@main`, injects `NotesStore`.
 - `Sources/NotesStore.swift` — `FileManager`-backed store. Notes live as
   `.md` files under `Documents/futo-notes/`. Ports the FUTO data rules: the
@@ -80,7 +80,7 @@ The web page posts to the native handler named **`futoBridge`**:
 - `src/editor-embed/main.ts` — mounts the real `src/components/MarkdownEditor.svelte`
   and wires `window.FutoEditor` + `futoBridge`.
 - `vite.editor.config.ts` — builds with `vite-plugin-singlefile` into one
-  self-contained `apps/native-ios-spike/Resources/editor.html` (~2.5 MB, all
+  self-contained `apps/ios/Resources/editor.html` (~2.5 MB, all
   JS/CSS/fonts inlined, no network needed).
 
 ## Verified working
@@ -112,7 +112,7 @@ SwiftUI (SyncView/SyncManager)
 Build the Rust side (device + simulator libs, bindings, xcframework):
 
 ```bash
-apps/native-ios-spike/build-rust-ios.sh   # run.sh calls this automatically
+apps/ios/build-rust-ios.sh   # run.sh calls this automatically
 ```
 
 `SyncClient` API: `connect(password) async -> ConnectInfo`,

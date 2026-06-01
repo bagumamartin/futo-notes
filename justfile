@@ -179,12 +179,12 @@ android-native:
 # Build + run the native iOS spike (Compose-equivalent SwiftUI) on the booted
 # SIMULATOR (no signing).
 ios-native:
-  apps/native-ios-spike/run.sh
+  apps/ios/run.sh
 
 # Build + run the native iOS spike on a CONNECTED PHYSICAL iPhone (signed).
 # Reuses the Tauri app's dev team; override with FUTO_DEV_TEAM=<team id>.
 ios-native-device:
-  apps/native-ios-spike/run-device.sh
+  apps/ios/run-device.sh
 
 ios-dev:
   #!/usr/bin/env bash

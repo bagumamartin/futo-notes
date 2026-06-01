@@ -75,7 +75,7 @@ UI code (Swift / Kotlin / TS-Svelte) is presentation only.
 
 Today the rules (filename sanitization, tag parsing, title semantics, CRUD) exist in
 **three** places — TS (`packages/shared`), Rust (`crates/futo-notes-core/src/files.rs`),
-and the iOS spike's Swift (`apps/native-ios-spike/Sources/NotesStore.swift`). Adding
+and the iOS spike's Swift (`apps/ios/Sources/NotesStore.swift`). Adding
 Kotlin would make four. This drift surface is exactly what `AGENTS.md` is paranoid
 about ("the filename IS the title"). The fix is to collapse the rules + CRUD into Rust
 and bind them three ways.
@@ -231,7 +231,7 @@ output vs the TS reference. **Save this run as `/conformance-check`** in
   unique-id collision, folder ops, wikilink parsing. Define
   `struct NoteMetadata { id, title, folder, modified, preview, tags }`.
 - Compose in `app`; expose through `ffi` (UniFFI) alongside the existing `SyncClient`.
-- Rewrite `apps/native-ios-spike/Sources/NotesStore.swift` (439 lines) call-by-call to
+- Rewrite `apps/ios/Sources/NotesStore.swift` (439 lines) call-by-call to
   FFI: `sanitizeTitle` (`:32`), `extractTags` (`:57`), `makeId/split` (`:90`),
   `uniqueId` (`:117`), `scanFiles/reload` (`:194`–`254`), `read/write` (`:303`–`347`),
   `createNote/delete/rename/moveNote` (`:350`–`421`).
@@ -279,7 +279,7 @@ TS-first/avoid-the-round-trip principle.
   aarch64-linux-android,armv7-linux-android,x86_64-linux-android build -p futo-notes-ffi`
   → `uniffi-bindgen --language kotlin` → copy `.so` into `jniLibs/<abi>/`. The per-ABI
   `.so` layout has precedent in `scripts/fetch-ort-android.mjs`. Generalize
-  `apps/native-ios-spike/build-rust-ios.sh` → `scripts/build-rust-ios.sh` while here.
+  `apps/ios/build-rust-ios.sh` → `scripts/build-rust-ios.sh` while here.
 - `apps/android`: Compose chrome + `WebView` hosting the **same** `editor.html` (single
   artifact, copied to `assets/`, checksum-verified in CI) + the identical `futoBridge`
   contract.

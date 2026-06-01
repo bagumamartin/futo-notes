@@ -6,14 +6,14 @@
 # apps/tauri/src-tauri/gen/apple/project.yml); override with FUTO_DEV_TEAM.
 #
 # Usage:
-#   apps/native-ios-spike/run-device.sh              # auto-detect device + team
-#   FUTO_DEV_TEAM=XXXXXXXXXX apps/native-ios-spike/run-device.sh
+#   apps/ios/run-device.sh              # auto-detect device + team
+#   FUTO_DEV_TEAM=XXXXXXXXXX apps/ios/run-device.sh
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
-APP_DIR="apps/native-ios-spike"
+APP_DIR="apps/ios"
 DERIVED="$APP_DIR/.build-device"
 BUNDLE_ID="com.futo.notes.native"
 
