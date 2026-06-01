@@ -29,8 +29,7 @@ struct NoteEditorView: View {
 
     init(noteId: String, autoFocus: Bool = false) {
         _noteId = State(initialValue: noteId)
-        let (_, title) = NotesStore.split(id: noteId)
-        _titleField = State(initialValue: title)
+        _titleField = State(initialValue: splitId(id: noteId).title)
         _content = State(initialValue: "")
         self.autoFocus = autoFocus
     }
@@ -60,7 +59,7 @@ struct NoteEditorView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
-                        renameField = NotesStore.split(id: noteId).title
+                        renameField = splitId(id: noteId).title
                         showRename = true
                     } label: {
                         Label("Rename", systemImage: "pencil")
@@ -109,16 +108,16 @@ struct NoteEditorView: View {
     }
 
     private func commitRename() {
-        let (folder, currentLeaf) = NotesStore.split(id: noteId)
+        let parts = splitId(id: noteId)
         let trimmed = renameField.trimmingCharacters(in: .whitespacesAndNewlines)
         // Reject empty (sanitizeTitle would coerce to "Untitled" and lose the
         // note's identity).
         guard !trimmed.isEmpty else { return }
-        let sanitized = NotesStore.sanitizeTitle(trimmed)
-        guard sanitized != currentLeaf else { return }
-        let targetId = NotesStore.makeId(folder: folder, title: sanitized)
+        let sanitized = sanitizeTitle(title: trimmed)
+        guard sanitized != parts.title else { return }
+        let targetId = makeId(folder: parts.folder, title: sanitized)
         let finalId = store.rename(oldId: noteId, newId: targetId)
         noteId = finalId
-        titleField = NotesStore.split(id: finalId).title
+        titleField = splitId(id: finalId).title
     }
 }

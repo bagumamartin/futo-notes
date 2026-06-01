@@ -28,7 +28,7 @@ echo "==> Simulator: $SIM"
 echo "==> JS deps"
 [ -d node_modules ] || pnpm install
 
-echo "==> Building Rust sync core (UniFFI) -> FutoNotesSync.xcframework + Swift bindings"
+echo "==> Building Rust note + sync core (UniFFI) -> FutoNotesFfi.xcframework + Swift bindings"
 bash apps/native-ios-spike/build-rust-ios.sh
 
 echo "==> Building embedded editor web bundle (single self-contained editor.html)"

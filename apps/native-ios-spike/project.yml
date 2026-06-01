@@ -23,8 +23,9 @@ targets:
       - path: Resources
         buildPhase: resources
     dependencies:
-      # Rust sync/auth/E2EE core (UniFFI). Static lib xcframework — don't embed.
-      - framework: FutoNotesSync.xcframework
+      # Rust note-domain + sync/auth/E2EE facade (UniFFI). Static lib
+      # xcframework — don't embed. Exposes NoteStore + rules + SyncClient.
+      - framework: FutoNotesFfi.xcframework
         embed: false
       # System frameworks the Rust networking stack (reqwest/rustls/ring/tokio)
       # may reference when linked into the app.
