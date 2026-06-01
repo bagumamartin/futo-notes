@@ -10,10 +10,11 @@
 //! vault can round-trip between the native-iOS spike client and the Tauri
 //! client.
 //!
-//! TODO(spike): the Tauri port also imports a legacy `.app-state.json`
-//! `e2eeObjectMap` field on first run (the pre-port migration path). That
-//! migration is dropped here — the spike starts from `.e2ee-state.json` or
-//! an empty map.
+//! Legacy migration (Phase 5): on first load, if `.e2ee-state.json` is absent
+//! but a pre-port `.app-state.json` carries an `e2eeObjectMap`, we import it so
+//! the first sync does NOT treat every local file as new and re-upload
+//! duplicates of what's already on the server. Mirrors the Tauri
+//! `import_legacy_state`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ use futo_notes_core::files::write_atomic_text;
 use serde::{Deserialize, Serialize};
 
 const STATE_FILENAME: &str = ".e2ee-state.json";
+const LEGACY_APP_STATE_FILENAME: &str = ".app-state.json";
 const STATE_FORMAT_VERSION: u8 = 1;
 
 // ── Object map entry ─────────────────────────────────────────────────────
@@ -104,26 +106,75 @@ pub fn state_file_path(notes_root: &Path) -> PathBuf {
 pub struct Loaded {
     pub object_map: HashMap<String, E2eeObjectMapEntry>,
     pub max_version: u64,
+    /// True when the map came from a legacy `.app-state.json` migration rather
+    /// than `.e2ee-state.json` (the caller persists it forward on connect).
+    pub migrated_legacy: bool,
 }
 
-/// Load the persisted object map + max version. Returns an empty state if
-/// the file is missing or unparseable.
+/// Load the persisted object map + max version. Prefers `.e2ee-state.json`;
+/// falls back to a one-time legacy `.app-state.json` import; otherwise empty.
 pub fn load(notes_root: &Path) -> Loaded {
-    match load_persisted_state(notes_root) {
-        Some(state) => Loaded {
+    if let Some(state) = load_persisted_state(notes_root) {
+        return Loaded {
             object_map: state.object_map,
             max_version: state.max_version,
-        },
-        None => Loaded {
-            object_map: HashMap::new(),
-            max_version: 0,
-        },
+            migrated_legacy: false,
+        };
+    }
+    if let Some(state) = import_legacy_state(notes_root) {
+        return Loaded {
+            object_map: state.object_map,
+            max_version: state.max_version,
+            migrated_legacy: true,
+        };
+    }
+    Loaded {
+        object_map: HashMap::new(),
+        max_version: 0,
+        migrated_legacy: false,
     }
 }
 
 fn load_persisted_state(notes_root: &Path) -> Option<PersistedState> {
     let raw = std::fs::read_to_string(state_file_path(notes_root)).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+fn legacy_app_state_path(notes_root: &Path) -> PathBuf {
+    notes_root.join(LEGACY_APP_STATE_FILENAME)
+}
+
+/// Read the legacy `.app-state.json`, extract just `e2eeObjectMap` +
+/// `e2eeMaxVersion`. Per-entry resilient: a single malformed entry is dropped
+/// rather than aborting the whole migration (an empty map would make the next
+/// sync re-upload everything). Mirrors the Tauri `import_legacy_state`.
+fn import_legacy_state(notes_root: &Path) -> Option<PersistedState> {
+    let raw = std::fs::read_to_string(legacy_app_state_path(notes_root)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let map_v = v.get("e2eeObjectMap")?;
+    if map_v.is_null() {
+        return None;
+    }
+    let raw_map: HashMap<String, serde_json::Value> = serde_json::from_value(map_v.clone()).ok()?;
+    let mut object_map = HashMap::with_capacity(raw_map.len());
+    let mut dropped = 0usize;
+    for (filename, entry_v) in raw_map {
+        match serde_json::from_value::<E2eeObjectMapEntry>(entry_v) {
+            Ok(entry) => {
+                object_map.insert(filename, entry);
+            }
+            Err(_) => dropped += 1,
+        }
+    }
+    if dropped > 0 {
+        eprintln!("[sync] legacy import: dropped {dropped} object_map entries with missing/invalid fields");
+    }
+    let max_version = v.get("e2eeMaxVersion").and_then(|x| x.as_u64()).unwrap_or(0);
+    Some(PersistedState {
+        version: STATE_FORMAT_VERSION,
+        object_map,
+        max_version,
+    })
 }
 
 /// Persist the given object map + max version to `.e2ee-state.json` in
@@ -229,6 +280,49 @@ mod tests {
         assert!(!j.contains("null"));
         let round: E2eeObjectMapEntry = serde_json::from_str(&j).unwrap();
         assert_eq!(round, e);
+    }
+
+    #[test]
+    fn migrates_legacy_app_state_when_no_e2ee_state() {
+        let root = temp_root();
+        // A pre-port .app-state.json with an e2eeObjectMap (+ one malformed
+        // entry that must be dropped, not abort the whole migration).
+        let legacy = r#"{
+            "someOtherField": 1,
+            "e2eeMaxVersion": 7,
+            "e2eeObjectMap": {
+                "good.md": {"objectId":"o9","version":4,"blobKey":"bk9","hash":"h","mtimeMs":1700000000000,"sizeBytes":12},
+                "broken.md": {"version":1}
+            }
+        }"#;
+        std::fs::write(root.join(".app-state.json"), legacy).unwrap();
+
+        let loaded = load(&root);
+        assert!(loaded.migrated_legacy);
+        assert_eq!(loaded.max_version, 7);
+        assert_eq!(loaded.object_map.len(), 1); // broken.md dropped
+        assert_eq!(loaded.object_map.get("good.md").unwrap().object_id, "o9");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn prefers_e2ee_state_over_legacy() {
+        let root = temp_root();
+        let mut map = HashMap::new();
+        map.insert("canonical.md".to_owned(), entry("oc", 1, "bkc"));
+        persist(&root, &map, 3).unwrap();
+        std::fs::write(
+            root.join(".app-state.json"),
+            r#"{"e2eeMaxVersion":99,"e2eeObjectMap":{"legacy.md":{"objectId":"ol","version":1,"blobKey":"bl"}}}"#,
+        )
+        .unwrap();
+
+        let loaded = load(&root);
+        assert!(!loaded.migrated_legacy);
+        assert_eq!(loaded.max_version, 3);
+        assert!(loaded.object_map.contains_key("canonical.md"));
+        assert!(!loaded.object_map.contains_key("legacy.md"));
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

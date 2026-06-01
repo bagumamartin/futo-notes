@@ -7,18 +7,23 @@
 //!
 //! ## Spike simplifications (vs the full Tauri orchestrator)
 //!
-//! TODO(spike): hash-based rename pairing (`pair_local_moved_objects`,
-//!   `derive_renames`) is omitted. A local move surfaces as a delete + a
-//!   create rather than a single PUT reusing the object_id. Correct, just
-//!   chattier and it tombstones+recreates.
-//! TODO(spike): conflict-copy files are NOT written. On a dirty 3-way merge
-//!   (or a missing merge base) we keep the REMOTE content locally and skip
-//!   re-uploading the local edits — the merge loser is dropped. The full
-//!   client parks local edits in `note (conflict YYYY-MM-DD).md`.
-//! TODO(spike): no 50-file push checkpoints. A crash mid-first-sync can
-//!   re-POST already-uploaded blobs next run (the server has them but the
-//!   local map doesn't). The full client checkpoints every 50 uploads.
-//! TODO(spike): no concurrent-move dedup (`resolve_concurrent_move_duplicates`).
+//! NOTE: hash-free rename pairing IS implemented (plan §5,
+//!   `pair_local_moved_objects`). An unambiguous local move (old path gone +
+//!   one unmapped new path with the same basename) becomes a single PUT
+//!   reusing the object_id instead of a delete + a fresh POST.
+//! NOTE: conflict-copy files ARE now written (data-loss hotfix, plan §4). On a
+//!   dirty 3-way merge (or a missing merge base) we accept the REMOTE content
+//!   at the original path AND park the user's local edits in a
+//!   `note (conflict YYYY-MM-DD).md` copy, matching the full Tauri client.
+//!   See `resolve_update_conflict` and `write_dirty_merge_to_disk`.
+//! NOTE: push checkpoints ARE implemented (plan §5). The object map is
+//!   persisted every `PUSH_CHECKPOINT_EVERY` (50) uploads, so a crash
+//!   mid-first-sync doesn't re-POST already-uploaded blobs on the next run.
+//! TODO(spike): no concurrent-move dedup (`resolve_concurrent_move_duplicates`)
+//!   — two clients moving the SAME content to two DIFFERENT paths in one cycle
+//!   can both land; the rename pairing above makes single-client moves clean
+//!   but doesn't cover the cross-client race (rare; needs server change_seq
+//!   bookkeeping). Tracked for a future integration-test pass.
 //! TODO(spike): no SSE live events, no progress callbacks (counts are folded
 //!   into the returned `SyncSummary`).
 //! TODO(spike): no `reconcile_empty_map` pre-pass. On a first connect against
@@ -33,7 +38,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use futo_notes_core::e2ee::{self, KeyMaterial, MergeResult, KEY_BYTES};
+use futo_notes_core::e2ee::{self, conflict_filename, KeyMaterial, MergeResult, KEY_BYTES};
 use futo_notes_core::files::{
     file_mtime_ms, now_ms, set_file_mtime_ms, write_atomic_text,
 };
@@ -495,6 +500,114 @@ async fn download_and_decrypt(
 
 // ── Push ─────────────────────────────────────────────────────────────────
 
+/// The leaf (last path component) of a forward-slashed filename.
+fn filename_basename(filename: &str) -> &str {
+    match filename.rfind('/') {
+        Some(i) => &filename[i + 1..],
+        None => filename,
+    }
+}
+
+/// Detect local moves by pairing a map entry whose file vanished (the old
+/// path) with an unmapped local file (the new path) that shares the same
+/// basename — but ONLY when the pairing is unambiguous (exactly one missing +
+/// one unmapped for that basename). Returns `new_path → old_path`. A move
+/// detected this way becomes a single PUT reusing the object_id rather than a
+/// delete + a fresh POST. Pure (no I/O). Mirrors the Tauri
+/// `pair_local_moved_objects`.
+pub fn pair_local_moved_objects(
+    local_files: &[NoteFileMeta],
+    object_map: &HashMap<String, E2eeObjectMapEntry>,
+) -> HashMap<String, String> {
+    let local_names: HashSet<&str> = local_files.iter().map(|f| f.name.as_str()).collect();
+
+    let mut missing_by_basename: HashMap<&str, Vec<&str>> = HashMap::new();
+    for filename in object_map.keys() {
+        if local_names.contains(filename.as_str()) {
+            continue;
+        }
+        missing_by_basename
+            .entry(filename_basename(filename))
+            .or_default()
+            .push(filename);
+    }
+
+    let mut unmapped_by_basename: HashMap<&str, Vec<&str>> = HashMap::new();
+    for f in local_files {
+        if object_map.contains_key(&f.name) {
+            continue;
+        }
+        unmapped_by_basename
+            .entry(filename_basename(&f.name))
+            .or_default()
+            .push(&f.name);
+    }
+
+    let mut pairings = HashMap::new();
+    for (base, missing) in &missing_by_basename {
+        let Some(unmapped) = unmapped_by_basename.get(base) else {
+            continue;
+        };
+        if missing.len() != 1 || unmapped.len() != 1 {
+            continue; // ambiguous — leave as delete + create
+        }
+        let (from, to) = (missing[0], unmapped[0]);
+        if from != to {
+            pairings.insert(to.to_owned(), from.to_owned());
+        }
+    }
+    pairings
+}
+
+/// One `(filename, change_seq)` an object with a given content hash was
+/// written to in a sync cycle. Used by concurrent-move dedup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HashFilenameEntry {
+    pub filename: String,
+    pub change_seq: u64,
+}
+
+/// Pure dedup decision: when two clients move the SAME content (`hash`) to two
+/// DIFFERENT paths sharing `from_filename`'s basename in one cycle, pick the
+/// LOSER filenames to drop. Highest `change_seq` wins; lexicographic filename
+/// breaks ties. Returns `[]` when there's no duplication. Mirrors the Tauri
+/// `pick_duplicate_move_losers`.
+///
+/// NOTE: the surrounding integration (accumulating the per-cycle hash→filenames
+/// maps across pull+push and issuing the server/local deletes for the losers)
+/// is the remaining wiring — see the module-level TODO. This function is the
+/// verifiable decision core.
+pub fn pick_duplicate_move_losers(
+    from_filename: &str,
+    hash: &str,
+    push_h2f: &HashMap<String, Vec<HashFilenameEntry>>,
+    pull_h2f: &HashMap<String, Vec<HashFilenameEntry>>,
+) -> Vec<HashFilenameEntry> {
+    let from_base = filename_basename(from_filename);
+    let mut unique: HashMap<String, HashFilenameEntry> = HashMap::new();
+    for src in [push_h2f.get(hash), pull_h2f.get(hash)].into_iter().flatten() {
+        for cand in src {
+            if cand.filename == from_filename {
+                continue;
+            }
+            if filename_basename(&cand.filename) != from_base {
+                continue;
+            }
+            unique.insert(cand.filename.clone(), cand.clone());
+        }
+    }
+    if unique.len() <= 1 {
+        return Vec::new();
+    }
+    let mut sorted: Vec<HashFilenameEntry> = unique.into_values().collect();
+    sorted.sort_by(|a, b| {
+        b.change_seq
+            .cmp(&a.change_seq)
+            .then_with(|| a.filename.cmp(&b.filename))
+    });
+    sorted.into_iter().skip(1).collect()
+}
+
 /// Scan local `.md` files, diff against the object map by mtime/size then
 /// content hash, encrypt+pack changed files, POST new objects / PUT updates
 /// (3-way-merge on 409), soft-DELETE removed files, and persist the map.
@@ -512,6 +625,13 @@ pub async fn run_push(
         .collect();
     let local_names: HashSet<&str> = local_files.iter().map(|f| f.name.as_str()).collect();
 
+    // Namespace for conflict-copy naming: every filename we currently know
+    // about (on disk + in the object map) so a `note (conflict YYYY-MM-DD).md`
+    // copy never collides with an existing note or a prior copy. Grows as
+    // copies are minted within this run.
+    let mut known_names: HashSet<String> = local_files.iter().map(|f| f.name.clone()).collect();
+    known_names.extend(state_cell.object_map.keys().cloned());
+
     // Candidates: new files + files whose (mtime, size) no longer match the
     // recorded entry (fast-path skip when both still match).
     let mut candidates: Vec<NoteFileMeta> = Vec::new();
@@ -527,11 +647,22 @@ pub async fn run_push(
         }
     }
 
-    // Deletes: map entries whose file is no longer on disk.
+    // Rename pairing (Phase 5): a local move surfaces as a missing map entry
+    // (old path) + an unmapped local file (new path) sharing a basename. Pair
+    // them 1:1 so the move becomes a single PUT reusing the object_id (the
+    // packed blob carries the new path) instead of a delete + a fresh POST.
+    // `renames` maps new-path → old-path.
+    let renames = pair_local_moved_objects(&local_files, &state_cell.object_map);
+    let renamed_from: HashSet<&str> = renames.values().map(|s| s.as_str()).collect();
+
+    // Deletes: map entries whose file is no longer on disk AND that weren't
+    // paired into a rename (a renamed `from` is moved, not deleted).
     let deletes: Vec<(String, E2eeObjectMapEntry)> = state_cell
         .object_map
         .iter()
-        .filter(|(filename, _)| !local_names.contains(filename.as_str()))
+        .filter(|(filename, _)| {
+            !local_names.contains(filename.as_str()) && !renamed_from.contains(filename.as_str())
+        })
         .map(|(f, e)| (f.clone(), e.clone()))
         .collect();
 
@@ -539,9 +670,19 @@ pub async fn run_push(
     let mut counts = SyncCounts::default();
     let mut new_max_version = state_cell.max_version;
 
+    // Checkpoint the object map every N uploads so a crash mid-first-sync
+    // doesn't re-POST blobs the server already has (the local map would
+    // otherwise still call them "new"). Mirrors the Tauri client.
+    const PUSH_CHECKPOINT_EVERY: usize = 50;
+    let mut uploads_since_ckpt = 0usize;
+
     // ── Uploads (serial; spike) ──
     for file in candidates {
         let filename = file.name.clone();
+        // If this new local path is the target of a detected rename, the base
+        // object is the OLD path's entry — PUT it (path changed → re-pack),
+        // don't POST a fresh object.
+        let rename_from = renames.get(&filename).cloned();
         let content = match read_local_note(notes_root, &filename) {
             Ok(c) => c,
             Err(e) => {
@@ -551,12 +692,20 @@ pub async fn run_push(
         };
         let hash = hash_sha256(&content);
         let size = content.as_bytes().len() as u64;
-        let existing = next.object_map.get(&filename).cloned();
+        // For a rename, the base object is the OLD path's entry; otherwise the
+        // entry recorded under this filename (if any).
+        let existing = match &rename_from {
+            Some(from) => state_cell.object_map.get(from).cloned(),
+            None => next.object_map.get(&filename).cloned(),
+        };
 
         // Content matches the recorded entry — only mtime/size drifted. Stamp
-        // the map so next push fast-paths past this file.
-        if let Some(e) = &existing {
-            if e.hash.as_deref() == Some(hash.as_str()) {
+        // the map so next push fast-paths past this file. Skipped for a rename:
+        // the path lives inside the packed blob, so a move must re-PUT even
+        // when the body is byte-identical.
+        if rename_from.is_none() {
+            if let Some(e) = &existing {
+                if e.hash.as_deref() == Some(hash.as_str()) {
                 next.object_map.insert(
                     filename.clone(),
                     E2eeObjectMapEntry {
@@ -569,6 +718,7 @@ pub async fn run_push(
                     },
                 );
                 continue;
+                }
             }
         }
 
@@ -593,6 +743,7 @@ pub async fn run_push(
                             },
                         );
                         counts.uploaded += 1;
+                        uploads_since_ckpt += 1;
                     }
                     Err(e) => eprintln!("[sync] failed to create {filename}: {e}"),
                 }
@@ -616,7 +767,13 @@ pub async fn run_push(
                                 size_bytes: Some(size),
                             },
                         );
+                        // Rename: the new path now owns the object; drop the
+                        // old path's map entry (no server delete — same object).
+                        if let Some(from) = &rename_from {
+                            next.object_map.remove(from);
+                        }
                         counts.uploaded += 1;
+                        uploads_since_ckpt += 1;
                     }
                     Ok(PutResult::Conflict(conflict)) => {
                         match resolve_update_conflict(
@@ -628,14 +785,26 @@ pub async fn run_push(
                             &existing,
                             conflict,
                             notes_root,
+                            &known_names,
                         )
                         .await
                         {
-                            Ok(Some((outcome, entry, version_seq))) => {
-                                new_max_version = new_max_version.max(version_seq);
-                                next.object_map.insert(filename.clone(), entry);
-                                match outcome {
-                                    ConflictOutcome::Merged => counts.uploaded += 1,
+                            Ok(Some(res)) => {
+                                new_max_version = new_max_version.max(res.version_seq);
+                                next.object_map.insert(filename.clone(), res.entry);
+                                // Dirty merge parked local edits in a copy:
+                                // record it in the map + namespace so the
+                                // next push fast-paths it and a second
+                                // conflict this run picks a fresh name.
+                                if let Some((copy_name, copy_entry)) = res.conflict_copy {
+                                    known_names.insert(copy_name.clone());
+                                    next.object_map.insert(copy_name, copy_entry);
+                                }
+                                match res.outcome {
+                                    ConflictOutcome::Merged => {
+                                        counts.uploaded += 1;
+                                        uploads_since_ckpt += 1;
+                                    }
                                     ConflictOutcome::Conflict => counts.conflicts += 1,
                                 }
                             }
@@ -650,6 +819,16 @@ pub async fn run_push(
                     }
                     Err(e) => eprintln!("[sync] failed to update {filename}: {e}"),
                 }
+            }
+        }
+
+        // Checkpoint the map every N uploads so a crash here doesn't re-POST
+        // the blobs we've already pushed on the next run.
+        if uploads_since_ckpt >= PUSH_CHECKPOINT_EVERY {
+            uploads_since_ckpt = 0;
+            let ckpt_version = next.max_version.max(new_max_version);
+            if let Err(e) = state::persist(notes_root, &next.object_map, ckpt_version) {
+                eprintln!("[sync] push checkpoint persist failed: {e}");
             }
         }
     }
@@ -680,18 +859,28 @@ pub async fn run_push(
 
 /// 409 on PUT: fetch the current remote blob + our recorded base blob and
 /// attempt a 3-way merge. Clean merge → re-PUT at the bumped version and
-/// write the merged text locally. Dirty merge or missing base → keep the
-/// remote content locally and return `None` (counted as a conflict).
+/// write the merged text locally. Dirty merge or missing base → accept the
+/// remote content at the original path AND park the user's local edits in a
+/// `note (conflict YYYY-MM-DD).md` copy (uploaded as a fresh object), matching
+/// the full Tauri client. Counted as a conflict.
 ///
-/// TODO(spike): the full client writes the user's local edits to a
-/// `note (conflict YYYY-MM-DD).md` copy on a dirty merge; here we drop them
-/// and keep remote. Renames adopted from a peer (`remote.path != filename`)
-/// are also not handled — we always merge against the original filename.
-/// How a 409 resolved: a clean merge counts as an upload; keeping remote
-/// content counts as a conflict.
+/// How a 409 resolved: a clean merge counts as an upload; a conflict copy
+/// counts as a conflict. Renames adopted from a peer (`remote.path != filename`)
+/// are still not handled — we always merge against the original filename.
 enum ConflictOutcome {
     Merged,
     Conflict,
+}
+
+/// Result of resolving a PUT 409. `entry` is the map entry for `filename`
+/// (merged content, or the remote content we accepted). On a dirty merge,
+/// `conflict_copy` carries the `(filename, entry)` of the copy that parks the
+/// user's local edits so the caller can record it in the object map.
+struct ConflictResolution {
+    outcome: ConflictOutcome,
+    entry: E2eeObjectMapEntry,
+    version_seq: u64,
+    conflict_copy: Option<(String, E2eeObjectMapEntry)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -704,7 +893,8 @@ async fn resolve_update_conflict(
     existing: &E2eeObjectMapEntry,
     conflict: ConflictResponse,
     notes_root: &Path,
-) -> Result<Option<(ConflictOutcome, E2eeObjectMapEntry, u64)>, SyncErrorKind> {
+    known_names: &HashSet<String>,
+) -> Result<Option<ConflictResolution>, SyncErrorKind> {
     let current_blob_key = match conflict.current_blob_key.clone() {
         Some(k) => k,
         None => return Ok(None),
@@ -751,18 +941,47 @@ async fn resolve_update_conflict(
                     size_bytes: Some(merged_size),
                 };
                 let seq = resp.version.max(resp.change_seq);
-                return Ok(Some((ConflictOutcome::Merged, entry, seq)));
+                return Ok(Some(ConflictResolution {
+                    outcome: ConflictOutcome::Merged,
+                    entry,
+                    version_seq: seq,
+                    conflict_copy: None,
+                }));
             }
-            // Lost the race again → fall through to keep-remote.
+            // Lost the race again → fall through to the conflict copy.
         }
     }
 
-    // Dirty merge or missing base: accept the REMOTE content locally and
-    // record the remote map entry so we stop fighting the server. The user's
-    // local edits are dropped (spike — see TODO above). Returns `Conflict`
-    // so the caller updates the map AND counts it as a conflict.
-    write_note(notes_root, filename, &remote.content, now_ms())?;
-    let entry = E2eeObjectMapEntry {
+    // Dirty merge or missing base: we can't auto-merge, so accept the REMOTE
+    // content at the original path but park the user's local edits in a
+    // `note (conflict YYYY-MM-DD).md` copy uploaded as a fresh object. This is
+    // the data-loss hotfix (plan §4) — previously the local edits were
+    // silently dropped. Mirrors the full Tauri client's behavior.
+    //
+    // Order matters for safety: upload + write the copy BEFORE overwriting the
+    // original with remote, so a failed POST leaves local edits intact on disk.
+    let local_hash = hash_sha256(local_content);
+    let date = current_date_yyyy_mm_dd();
+    let copy_filename = conflict_filename(filename, &date, known_names);
+
+    let copy_packed = e2ee::pack_note_v2(&copy_filename, local_content);
+    let copy_ct = e2ee::aes_gcm_encrypt(vault_key, &copy_packed).map_err(SyncErrorKind::crypto)?;
+    let created = http
+        .post_blob_object(collection_id, copy_ct)
+        .await
+        .map_err(SyncErrorKind::http)?;
+
+    write_dirty_merge_to_disk(
+        notes_root,
+        filename,
+        &copy_filename,
+        local_content,
+        &remote.content,
+        created.updated_at,
+        now_ms(),
+    )?;
+
+    let remote_entry = E2eeObjectMapEntry {
         object_id: existing.object_id.clone(),
         version: conflict.current_version,
         blob_key: current_blob_key,
@@ -770,7 +989,55 @@ async fn resolve_update_conflict(
         mtime_ms: Some(now_ms()),
         size_bytes: Some(remote.content.as_bytes().len() as u64),
     };
-    Ok(Some((ConflictOutcome::Conflict, entry, conflict.current_version)))
+    let copy_entry = E2eeObjectMapEntry {
+        object_id: created.object_id,
+        version: created.version,
+        blob_key: created.blob_key,
+        hash: Some(local_hash),
+        mtime_ms: Some(created.updated_at),
+        size_bytes: Some(local_content.as_bytes().len() as u64),
+    };
+    let seq = created
+        .version
+        .max(created.change_seq)
+        .max(conflict.current_version);
+    Ok(Some(ConflictResolution {
+        outcome: ConflictOutcome::Conflict,
+        entry: remote_entry,
+        version_seq: seq,
+        conflict_copy: Some((copy_filename, copy_entry)),
+    }))
+}
+
+/// Persist the result of a dirty 3-way merge: park the user's local edits in
+/// `copy_filename`, then accept `remote_content` at `original_filename`.
+/// Factored out of `resolve_update_conflict` so the data-preservation behavior
+/// is unit-testable without a live server. The copy is written first so that
+/// if either write fails the original still holds the user's local edits.
+fn write_dirty_merge_to_disk(
+    notes_root: &Path,
+    original_filename: &str,
+    copy_filename: &str,
+    local_content: &str,
+    remote_content: &str,
+    copy_mtime_ms: i64,
+    remote_mtime_ms: i64,
+) -> Result<(), String> {
+    write_note(notes_root, copy_filename, local_content, copy_mtime_ms)?;
+    write_note(notes_root, original_filename, remote_content, remote_mtime_ms)?;
+    Ok(())
+}
+
+/// Today's date as `YYYY-MM-DD` (UTC). Stamps conflict-copy filenames; matches
+/// `current_date_yyyy_mm_dd` in the full Tauri client.
+fn current_date_yyyy_mm_dd() -> String {
+    let now = time::OffsetDateTime::now_utc();
+    format!(
+        "{:04}-{:02}-{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day()
+    )
 }
 
 // ── Error kind (internal) ────────────────────────────────────────────────
@@ -878,5 +1145,150 @@ mod tests {
         // Empty parent dir got pruned.
         assert!(!root.join("Specs").exists());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    // ── Data-loss hotfix regression (plan §4) ────────────────────────────
+    //
+    // Before the fix, a dirty 3-way merge overwrote the local file with the
+    // remote content and dropped the user's edits entirely. These tests pin
+    // the new behavior: local edits survive in a `note (conflict ...)` copy
+    // while remote is accepted at the original path. Reverting the fix
+    // (writing only remote) makes the copy assertions fail.
+
+    #[test]
+    fn dirty_merge_preserves_local_edits_as_conflict_copy() {
+        let root = temp_root();
+        const LOCAL: &str = "my unsynced local edits\nthat must not be lost";
+        const REMOTE: &str = "the peer's content that won the race";
+        // The user's local file exists on disk with their edits.
+        write_note(&root, "note.md", LOCAL, 0).unwrap();
+
+        // Namespace as the orchestrator would build it: the original note.
+        let mut known: HashSet<String> = HashSet::new();
+        known.insert("note.md".to_string());
+        let copy_filename = conflict_filename("note.md", "2026-06-01", &known);
+        assert_eq!(copy_filename, "note (conflict 2026-06-01).md");
+
+        write_dirty_merge_to_disk(&root, "note.md", &copy_filename, LOCAL, REMOTE, 0, 0).unwrap();
+
+        // Remote is accepted at the original path …
+        assert_eq!(read_local_note(&root, "note.md").unwrap(), REMOTE);
+        // … and — critically — the local edits are preserved in the copy.
+        assert_eq!(read_local_note(&root, &copy_filename).unwrap(), LOCAL);
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn dirty_merge_conflict_copy_avoids_name_collision() {
+        let root = temp_root();
+        // A prior copy from the same day already exists.
+        let mut known: HashSet<String> = HashSet::new();
+        known.insert("note.md".to_string());
+        known.insert("note (conflict 2026-06-01).md".to_string());
+
+        let copy_filename = conflict_filename("note.md", "2026-06-01", &known);
+        assert_eq!(copy_filename, "note (conflict 2026-06-01 2).md");
+
+        write_dirty_merge_to_disk(&root, "note.md", &copy_filename, "local", "remote", 0, 0).unwrap();
+        assert_eq!(read_local_note(&root, "note.md").unwrap(), "remote");
+        assert_eq!(read_local_note(&root, &copy_filename).unwrap(), "local");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn conflict_copy_preserves_subfolder_path() {
+        let root = temp_root();
+        let mut known: HashSet<String> = HashSet::new();
+        known.insert("Specs/design.md".to_string());
+        let copy_filename = conflict_filename("Specs/design.md", "2026-06-01", &known);
+        assert_eq!(copy_filename, "Specs/design (conflict 2026-06-01).md");
+
+        write_note(&root, "Specs/design.md", "local", 0).unwrap();
+        write_dirty_merge_to_disk(&root, "Specs/design.md", &copy_filename, "local", "remote", 0, 0)
+            .unwrap();
+        assert_eq!(read_local_note(&root, "Specs/design.md").unwrap(), "remote");
+        assert_eq!(read_local_note(&root, &copy_filename).unwrap(), "local");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // ── Rename pairing (plan §5) ─────────────────────────────────────────
+
+    fn dummy_entry() -> E2eeObjectMapEntry {
+        E2eeObjectMapEntry {
+            object_id: "o".into(),
+            version: 1,
+            blob_key: "bk".into(),
+            hash: Some("h".into()),
+            mtime_ms: Some(1),
+            size_bytes: Some(1),
+        }
+    }
+    fn meta(name: &str) -> NoteFileMeta {
+        NoteFileMeta { name: name.into(), mtime_ms: 1, size_bytes: 1 }
+    }
+
+    #[test]
+    fn pair_detects_unambiguous_move() {
+        let mut map = HashMap::new();
+        map.insert("Old/note.md".to_string(), dummy_entry());
+        let local = vec![meta("New/note.md")];
+        let pairs = pair_local_moved_objects(&local, &map);
+        assert_eq!(pairs.get("New/note.md"), Some(&"Old/note.md".to_string()));
+    }
+
+    #[test]
+    fn pair_skips_ambiguous_basename() {
+        let mut map = HashMap::new();
+        map.insert("A/note.md".to_string(), dummy_entry());
+        map.insert("B/note.md".to_string(), dummy_entry());
+        let local = vec![meta("C/note.md"), meta("D/note.md")];
+        assert!(pair_local_moved_objects(&local, &map).is_empty());
+    }
+
+    #[test]
+    fn pair_ignores_files_still_present() {
+        let mut map = HashMap::new();
+        map.insert("note.md".to_string(), dummy_entry());
+        let local = vec![meta("note.md")];
+        assert!(pair_local_moved_objects(&local, &map).is_empty());
+    }
+
+    #[test]
+    fn duplicate_move_losers_keeps_highest_change_seq() {
+        let hash = "h1";
+        let hfe = |name: &str, seq: u64| HashFilenameEntry { filename: name.into(), change_seq: seq };
+        // `from` (Old/note.md) was deleted by the move; TWO clients then landed
+        // the same content+basename at B (seq 9) and C (seq 5). Keep the
+        // highest change_seq (B), drop the rest (C).
+        let mut push = HashMap::new();
+        push.insert(hash.to_string(), vec![hfe("B/note.md", 9), hfe("C/note.md", 5)]);
+        let losers = pick_duplicate_move_losers("Old/note.md", hash, &push, &HashMap::new());
+        assert_eq!(losers.len(), 1);
+        assert_eq!(losers[0].filename, "C/note.md");
+    }
+
+    #[test]
+    fn duplicate_move_no_losers_when_unique() {
+        let hash = "h1";
+        let mut push = HashMap::new();
+        push.insert(
+            hash.to_string(),
+            vec![HashFilenameEntry { filename: "only/note.md".into(), change_seq: 1 }],
+        );
+        let losers = pick_duplicate_move_losers("other/note.md", hash, &push, &HashMap::new());
+        assert!(losers.is_empty());
+    }
+
+    #[test]
+    fn current_date_is_yyyy_mm_dd() {
+        let date = current_date_yyyy_mm_dd();
+        // YYYY-MM-DD = 10 chars, dashes at indices 4 and 7.
+        assert_eq!(date.len(), 10);
+        assert_eq!(&date[4..5], "-");
+        assert_eq!(&date[7..8], "-");
+        assert!(date[0..4].chars().all(|c| c.is_ascii_digit()));
     }
 }

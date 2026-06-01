@@ -5,18 +5,9 @@ edition = "2021"
 
 [lib]
 name = "futo_notes_sync"
-crate-type = ["staticlib", "cdylib", "lib"]
-
-[[bin]]
-name = "uniffi-bindgen"
-path = "src/bin/uniffi-bindgen.rs"
 
 [dependencies]
-# `tokio` enables `#[uniffi::export(async_runtime = "tokio")]`; `cli` provides
-# `uniffi::uniffi_bindgen_main()` for the bundled bindgen binary. Pure
-# proc-macro scaffolding via `uniffi::setup_scaffolding!()` in lib.rs — no
-# build.rs and no .udl file are needed.
-uniffi = { version = "0.28", features = ["tokio", "cli"] }
+# Plain library now — the UniFFI surface moved to `futo-notes-ffi`.
 futo-notes-core = { path = "../futo-notes-core" }
 reqwest = { version = "0.12.12", default-features = false, features = ["json", "rustls-tls"] }
 tokio = { version = "1", features = ["sync", "macros", "rt-multi-thread", "time"] }
