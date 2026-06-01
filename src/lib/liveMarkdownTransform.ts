@@ -9,7 +9,7 @@ import {
 } from '@codemirror/view';
 import { StateEffect, type Text } from '@codemirror/state';
 import { syntaxTree, ensureSyntaxTree } from '@codemirror/language';
-import { TAG_REGEX } from '@futo-notes/shared';
+import { TAG_REGEX } from '$lib/rules';
 import { shortestUniqueSuffix, resolveWikilink, WIKILINK_RE } from './wikilinks';
 import { getAllNotes } from './notes.svelte';
 

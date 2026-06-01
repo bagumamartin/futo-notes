@@ -1,6 +1,6 @@
 import type { NotePreview } from "../types";
 import type { FileSystem } from "./platform/types";
-import { extractTags } from "@futo-notes/shared";
+import { extractTags } from '$lib/rules';
 import { extractHeadings } from "./searchIndex";
 import { runPool } from "./util/pool";
 

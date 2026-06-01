@@ -11,7 +11,7 @@ import {
 import { ensureNotesFolder, getFS, getPlatformFS } from './platform';
 import { idLeaf } from './platform/pathSafety';
 import { pauseSyncV2, resumeSyncV2, waitForSyncIdleV2 } from './autoSyncV2';
-import { extractTags } from '@futo-notes/shared';
+import { extractTags } from '$lib/rules';
 import { scanNotePreviewsWithBodies, makePreview } from './notesIndex';
 import {
   searchNotes,

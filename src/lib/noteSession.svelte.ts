@@ -13,7 +13,7 @@ import {
   getNoteById,
 } from '$lib/notes.svelte';
 import { sanitizeFilename } from '$lib/utils';
-import { FORBIDDEN_CHARS_RE, validateTitle } from '@futo-notes/shared';
+import { FORBIDDEN_CHARS_RE, validateTitle } from '$lib/rules';
 import { navigate } from '../router';
 import type { NotePreview } from '../types';
 

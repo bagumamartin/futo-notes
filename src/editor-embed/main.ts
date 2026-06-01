@@ -14,6 +14,16 @@ import { mount } from 'svelte';
 // the real app loads for the editor.
 import '../styles/app.css';
 import MarkdownEditor from '../components/MarkdownEditor.svelte';
+// The versioned editor↔host contract shared by the iOS, Android, and Tauri
+// hosts. This file IMPLEMENTS that contract; the types are the source of truth.
+import {
+  BRIDGE_VERSION,
+  postToHost,
+  type AndroidFutoBridgeHost,
+  type EditorTheme,
+  type IosFutoBridgeHost,
+  type FutoEditorApi,
+} from '@futo-notes/editor';
 
 // ---------------------------------------------------------------------------
 // Native bridge
@@ -21,23 +31,21 @@ import MarkdownEditor from '../components/MarkdownEditor.svelte';
 
 declare global {
   interface Window {
+    // iOS: WKScriptMessageHandler.
     webkit?: {
       messageHandlers?: {
-        futoBridge?: { postMessage: (msg: unknown) => void };
+        futoBridge?: IosFutoBridgeHost;
       };
     };
-    FutoEditor?: {
-      setContent: (markdown: string) => void;
-      getContent: () => string;
-      focus: () => void;
-      setTheme: (theme: 'light' | 'dark') => void;
-    };
+    // Android: injected @JavascriptInterface (JSON-string payload).
+    futoBridge?: AndroidFutoBridgeHost;
+    FutoEditor?: FutoEditorApi;
   }
 }
 
-// Guarded so the page still runs in a normal browser (no WKWebView host).
-const post = (m: unknown) =>
-  window.webkit?.messageHandlers?.futoBridge?.postMessage(m);
+// Routes to whichever host transport is present (iOS object / Android JSON
+// string); a no-op in a plain browser (Playwright / factory-judge).
+const post = postToHost;
 
 // Initial theme.
 document.documentElement.dataset.theme = 'light';
@@ -85,7 +93,7 @@ const editor = mount(MarkdownEditor, {
 // window.FutoEditor — the surface Swift calls via evaluateJavaScript
 // ---------------------------------------------------------------------------
 
-window.FutoEditor = {
+const futoEditor: FutoEditorApi = {
   setContent(markdown: string): void {
     const current = editor.getContent();
     // Only suppress the echo when the content actually changes — an identical
@@ -102,7 +110,7 @@ window.FutoEditor = {
   focus(): void {
     editor.focus();
   },
-  setTheme(theme: 'light' | 'dark'): void {
+  setTheme(theme: EditorTheme): void {
     document.documentElement.dataset.theme = theme;
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) {
@@ -110,6 +118,7 @@ window.FutoEditor = {
     }
   },
 };
+window.FutoEditor = futoEditor;
 
 // NOTE: the empty-note keyboard (WKWebView refuses to raise the keyboard for an
 // empty contenteditable) is handled NATIVELY in EditorWebView.swift by forcing
@@ -118,7 +127,7 @@ window.FutoEditor = {
 // Signal readiness after the editor is mounted. requestAnimationFrame gives
 // the CodeMirror view a frame to attach before native pushes initial content.
 requestAnimationFrame(() => {
-  post({ type: 'ready' });
+  post({ type: 'ready', version: BRIDGE_VERSION });
 });
 
 export {};
