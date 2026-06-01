@@ -130,7 +130,7 @@ pub(crate) fn notes_root(app: &AppHandle) -> Result<PathBuf, String> {
 
 // ── V2 Sync apply (write path for E2EE sync) ───────────────────────────
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct V2SyncApplyInput {
     pub update: Vec<V2IncomingUpdate>,
@@ -140,7 +140,7 @@ pub struct V2SyncApplyInput {
     pub timestamps: HashMap<String, i64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, specta::Type)]
 pub struct V2IncomingUpdate {
     pub filename: String,
     pub content: String,
@@ -148,19 +148,21 @@ pub struct V2IncomingUpdate {
     pub modified_at: i64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, specta::Type)]
 pub struct V2IncomingConflict {
     pub filename: String,
     pub content: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct V2SyncApplyOutput {
     pub updated_filenames: Vec<String>,
     pub deleted_filenames: Vec<String>,
     pub conflict_filenames: Vec<String>,
-    pub elapsed_ms: u128,
+    // u64 (not u128): specta-typescript has no u128 mapping, and elapsed
+    // milliseconds never approach u64::MAX.
+    pub elapsed_ms: u64,
 }
 
 /// Validate that `rel` is a safe relative path under the notes root: no
@@ -264,7 +266,7 @@ pub(crate) fn apply_sync_delta_v2_impl(
         updated_filenames,
         deleted_filenames,
         conflict_filenames,
-        elapsed_ms: started.elapsed().as_millis(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
     })
 }
 
@@ -302,6 +304,7 @@ fn prune_empty_parent_dirs(base: &Path, path: &Path) {
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn core_apply_sync_delta_v2(
     app: AppHandle,
     state: State<'_, CoreState>,
@@ -371,7 +374,7 @@ fn relative_md_path(base: &Path, path: &Path) -> Option<String> {
 /// One-shot recursive readdir+stat for `.md` files, sorted by mtime desc.
 /// `name` is the relative path from the notes root (e.g. `Specs/foo.md`)
 /// using forward slashes on every platform.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct NoteFileMeta {
     pub name: String,
@@ -426,6 +429,7 @@ pub(crate) fn fs_list_notes_with_meta_impl(base: &Path) -> Result<Vec<NoteFileMe
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn fs_list_notes_with_meta(app: AppHandle) -> Result<Vec<NoteFileMeta>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = notes_root(&app)?;
@@ -454,6 +458,7 @@ fn fs_write_note_atomic_impl(
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn fs_write_note_atomic(
     app: AppHandle,
     id: String,
@@ -471,6 +476,7 @@ pub async fn fs_write_note_atomic(
 /// Thin command to set file mtime — plugin-fs does not support setting mtime,
 /// so this remains a Rust command used by writeNote and sync.
 #[tauri::command]
+#[specta::specta]
 pub async fn fs_set_mtime(app: AppHandle, path: String, mtime_ms: i64) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = notes_root(&app)?;
@@ -515,6 +521,7 @@ fn write_image_to_notes(base: &Path, data: &[u8], ext: &str) -> Result<String, S
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn fs_save_image(app: AppHandle, source_path: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = notes_root(&app)?;
@@ -531,6 +538,7 @@ pub async fn fs_save_image(app: AppHandle, source_path: String) -> Result<String
 /// Read an image from the native clipboard and save as PNG.
 /// Used on Linux/Wayland where WebKitGTK gives empty clipboardData to JS.
 #[tauri::command]
+#[specta::specta]
 pub async fn fs_paste_clipboard_image(app: AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         use tauri_plugin_clipboard_manager::ClipboardExt;
@@ -623,6 +631,7 @@ fn emit_fs_rename(
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn fs_start_watcher(app: AppHandle, state: State<'_, CoreState>) -> Result<(), String> {
     let watcher_state = state.watcher.clone();
     let suppressed_watcher_events = state.suppressed_watcher_events.clone();
@@ -827,6 +836,7 @@ pub async fn fs_start_watcher(app: AppHandle, state: State<'_, CoreState>) -> Re
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn notes_dir_override_load(app: AppHandle) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         Ok(load_notes_dir_override(&app).map(|p| p.to_string_lossy().to_string()))
@@ -836,6 +846,7 @@ pub async fn notes_dir_override_load(app: AppHandle) -> Result<Option<String>, S
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn notes_dir_override_save(app: AppHandle, dir: Option<String>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         save_notes_dir_override(&app, dir.as_deref())
@@ -848,6 +859,7 @@ pub async fn notes_dir_override_save(app: AppHandle, dir: Option<String>) -> Res
 /// used to isolate per-worktree dev and cross-platform test runs. The webview
 /// cannot read process env, so the TypeScript path layer delegates here.
 #[tauri::command]
+#[specta::specta]
 pub async fn resolve_default_notes_root(app: AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = default_notes_root(&app)?;
@@ -884,7 +896,7 @@ fn safe_folder_path(base: &Path, rel: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderEntry {
     pub path: String,
@@ -922,6 +934,7 @@ fn list_folders_impl(base: &Path) -> Result<Vec<FolderEntry>, String> {
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn fs_list_folders(app: AppHandle) -> Result<Vec<FolderEntry>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = notes_root(&app)?;
@@ -932,6 +945,7 @@ pub async fn fs_list_folders(app: AppHandle) -> Result<Vec<FolderEntry>, String>
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn fs_create_folder(app: AppHandle, path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = notes_root(&app)?;
@@ -963,6 +977,7 @@ pub async fn fs_create_folder(app: AppHandle, path: String) -> Result<(), String
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn fs_rename_folder(
     app: AppHandle,
     from: String,
@@ -986,6 +1001,7 @@ pub async fn fs_rename_folder(
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn fs_delete_folder(app: AppHandle, path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = notes_root(&app)?;
@@ -1015,6 +1031,7 @@ pub async fn fs_delete_folder(app: AppHandle, path: String) -> Result<(), String
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn fs_delete_note_to_trash(app: AppHandle, id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = notes_root(&app)?;
@@ -1041,6 +1058,7 @@ pub async fn fs_delete_note_to_trash(app: AppHandle, id: String) -> Result<(), S
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn fs_move_note(
     app: AppHandle,
     from_id: String,
@@ -1099,7 +1117,7 @@ mod inference_dev {
         NOMIC_V15_TOKENIZER_URL,
     };
 
-    #[derive(Debug, Clone, Serialize)]
+    #[derive(Debug, Clone, Serialize, specta::Type)]
     #[serde(rename_all = "camelCase")]
     pub struct InferenceTestResult {
         pub load_ms: u64,
@@ -1127,6 +1145,7 @@ mod inference_dev {
     /// Embedder, embed `text`, and return timing + first-8 dims. Blocks the
     /// caller — that's fine for a dev-only smoke test.
     #[tauri::command]
+    #[specta::specta]
     pub async fn inference_test_embed(
         app: AppHandle,
         text: String,
@@ -1201,6 +1220,7 @@ pub use inference_dev::inference_test_embed;
 /// - **Desktop**: no-op — physical keyboards don't need a hint.
 #[cfg(target_os = "android")]
 #[tauri::command]
+#[specta::specta]
 pub fn show_soft_keyboard(window: tauri::WebviewWindow) -> Result<(), String> {
     use jni::objects::JValue;
 
@@ -1240,6 +1260,7 @@ pub fn show_soft_keyboard(window: tauri::WebviewWindow) -> Result<(), String> {
 
 #[cfg(target_os = "ios")]
 #[tauri::command]
+#[specta::specta]
 pub fn show_soft_keyboard(window: tauri::WebviewWindow) -> Result<(), String> {
     window
         .with_webview(|wv| {
@@ -1262,6 +1283,7 @@ pub fn show_soft_keyboard(window: tauri::WebviewWindow) -> Result<(), String> {
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 #[tauri::command]
+#[specta::specta]
 pub fn show_soft_keyboard() -> Result<(), String> {
     Ok(())
 }
@@ -1272,6 +1294,7 @@ pub fn show_soft_keyboard() -> Result<(), String> {
 /// callers don't have to platform-fork.
 #[cfg(target_os = "ios")]
 #[tauri::command]
+#[specta::specta]
 pub fn haptic_impact(app: tauri::AppHandle) -> Result<(), String> {
     use objc2::msg_send;
     use objc2::runtime::AnyObject;
@@ -1295,6 +1318,7 @@ pub fn haptic_impact(app: tauri::AppHandle) -> Result<(), String> {
 
 #[cfg(not(target_os = "ios"))]
 #[tauri::command]
+#[specta::specta]
 pub fn haptic_impact() -> Result<(), String> {
     Ok(())
 }

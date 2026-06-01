@@ -82,14 +82,14 @@ impl ProgressEmitter {
 
 // ── Inputs / outputs ─────────────────────────────────────────────────────
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct E2eeConnectInput {
     pub server_url: String,
     pub password: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct E2eeConnectOutput {
     pub user_id: String,
@@ -103,7 +103,7 @@ pub struct E2eeConnectOutput {
     pub auth_mode: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct E2eeResumeInput {
     pub server_url: String,
@@ -113,7 +113,7 @@ pub struct E2eeResumeInput {
     pub password: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct E2eeStatusOutput {
     pub connected: bool,
@@ -178,6 +178,7 @@ fn root_for(app: &AppHandle) -> Result<PathBuf, String> {
 // ── Commands ─────────────────────────────────────────────────────────────
 
 #[tauri::command]
+#[specta::specta]
 pub async fn e2ee_connect(
     app: AppHandle,
     state: State<'_, SyncState>,
@@ -263,6 +264,7 @@ pub async fn e2ee_connect(
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn e2ee_resume(
     app: AppHandle,
     state: State<'_, SyncState>,
@@ -300,6 +302,7 @@ pub async fn e2ee_resume(
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn e2ee_disconnect(
     app: AppHandle,
     state: State<'_, SyncState>,
@@ -320,7 +323,7 @@ pub async fn e2ee_disconnect(
 /// `deleted_hashes` / `created_hashes` are internal-only bookkeeping used
 /// by `derive_renames` after both phases finish; they're `#[serde(skip)]`
 /// so they never reach the JS side.
-#[derive(Debug, Default, Serialize, Clone)]
+#[derive(Debug, Default, Serialize, Clone, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncSummary {
     pub uploaded: usize,
@@ -351,7 +354,7 @@ pub struct HashFilenameEntry {
     pub change_seq: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct RenamePair {
     pub from_id: String,
@@ -2040,6 +2043,7 @@ async fn reconcile_empty_map(
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn e2ee_sync_run(
     app: AppHandle,
     state: State<'_, SyncState>,
@@ -2117,6 +2121,7 @@ fn union_deleted_hashes(
 }
 
 #[tauri::command]
+#[specta::specta]
 pub async fn e2ee_status(state: State<'_, SyncState>) -> Result<E2eeStatusOutput, String> {
     let snapshot = state.snapshot();
     Ok(match snapshot {

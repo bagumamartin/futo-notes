@@ -1,4 +1,6 @@
 pub mod core;
+pub mod rules;
+pub mod search;
 mod android_logcat;
 mod e2ee_client;
 mod panic_reporter;
@@ -141,6 +143,19 @@ pub fn run() {
     #[cfg(debug_assertions)]
     let builder = builder.plugin(tauri_plugin_mcp_bridge::init());
 
+    // tauri-specta: one Builder owns the command set; it both serves the
+    // invoke_handler and (on desktop debug) regenerates the typed
+    // `src/lib/bindings.ts` on startup. `cargo test` regenerates it headlessly
+    // via the `export_bindings` test below.
+    let specta = specta_builder();
+    #[cfg(all(debug_assertions, desktop))]
+    {
+        // Non-fatal: a read-only checkout shouldn't crash dev startup.
+        if let Err(e) = specta.export(ts_exporter(), "../../../src/lib/bindings.ts") {
+            eprintln!("[specta] failed to export bindings.ts: {e}");
+        }
+    }
+
     builder
         .setup(|_app| {
             // Install the Rust panic reporter as early as possible so a panic
@@ -221,42 +236,94 @@ pub fn run() {
             }
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            fs_set_mtime,
-            fs_list_notes_with_meta,
-            fs_write_note_atomic,
-            fs_save_image,
-            fs_paste_clipboard_image,
-            fs_start_watcher,
-            fs_list_folders,
-            fs_create_folder,
-            fs_rename_folder,
-            fs_delete_folder,
-            fs_delete_note_to_trash,
-            fs_move_note,
-            notes_dir_override_load,
-            notes_dir_override_save,
-            resolve_default_notes_root,
-            core_apply_sync_delta_v2,
-            sync::e2ee_connect,
-            sync::e2ee_resume,
-            sync::e2ee_disconnect,
-            sync::e2ee_status,
-            sync::e2ee_sync_run,
-            show_soft_keyboard,
-            haptic_impact,
-            // Phase 2 dev-only smoke test for on-device embedding. Gated at
-            // the module level in core::inference_dev so the command only
-            // exists in debug builds and non-iOS targets.
-            inference_test_embed,
-        ])
+        // The command set lives in `specta_builder()` (tauri-specta) so it is
+        // the single source of truth for both the runtime handler and the
+        // generated `bindings.ts`.
+        .invoke_handler(specta.invoke_handler())
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+/// The tauri-specta command registry — single source of truth for the runtime
+/// invoke handler AND the generated `src/lib/bindings.ts` (plan D8). Mirrors
+/// the prior `generate_handler!` list exactly. `show_soft_keyboard` /
+/// `haptic_impact` resolve to their per-target `#[cfg]` variant;
+/// `inference_test_embed` exists on every target (see `core::inference_dev`).
+/// The TS exporter config. `BigIntExportBehavior::Number` maps Rust
+/// u64/i64/usize (mtimes, versions, sizes, dims) to TS `number` — which is
+/// exactly how they already arrive over `invoke()` (serde_json emits them as
+/// JSON numbers; JS parses them as `number`). The default `Fail` behavior
+/// would reject every such field.
+#[cfg(any(debug_assertions, test))]
+fn ts_exporter() -> specta_typescript::Typescript {
+    // The header suppresses lint/type noise in the generated file itself
+    // (unused events boilerplate trips the project's `noUnusedLocals` +
+    // eslint). Consumers importing the exported types still get full checking.
+    specta_typescript::Typescript::default()
+        .bigint(specta_typescript::BigIntExportBehavior::Number)
+        // eslint-disable FIRST so it covers the @ts-nocheck line itself
+        // (eslint's ban-ts-comment would otherwise flag @ts-nocheck).
+        .header("/* eslint-disable */\n// @ts-nocheck\n")
+}
+
+fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
+    use tauri_specta::collect_commands;
+    tauri_specta::Builder::<tauri::Wry>::new().commands(collect_commands![
+        fs_set_mtime,
+        fs_list_notes_with_meta,
+        fs_write_note_atomic,
+        fs_save_image,
+        fs_paste_clipboard_image,
+        fs_start_watcher,
+        fs_list_folders,
+        fs_create_folder,
+        fs_rename_folder,
+        fs_delete_folder,
+        fs_delete_note_to_trash,
+        fs_move_note,
+        notes_dir_override_load,
+        notes_dir_override_save,
+        resolve_default_notes_root,
+        core_apply_sync_delta_v2,
+        sync::e2ee_connect,
+        sync::e2ee_resume,
+        sync::e2ee_disconnect,
+        sync::e2ee_status,
+        sync::e2ee_sync_run,
+        show_soft_keyboard,
+        haptic_impact,
+        inference_test_embed,
+        // Note rules (futo-notes-model) — desktop consumes the same Rust
+        // rules as native; per-keystroke paths stay in @futo-notes/editor.
+        rules::rules_sanitize_title,
+        rules::rules_validate_title,
+        rules::rules_is_valid_title,
+        rules::rules_make_id,
+        rules::rules_split_id,
+        rules::rules_validate_folder_path,
+        rules::rules_is_valid_folder_path,
+        rules::rules_path_depth,
+        rules::rules_extract_tags,
+        rules::rules_extract_header_tag_block,
+        rules::rules_is_image_filename,
+        // Shared full-text search backend (futo-notes-index, plan D4).
+        search::search_notes,
+    ])
 }
 
 #[cfg(test)]
 mod tests {
     use super::should_suppress_libsoup_http2_warning;
+
+    /// Regenerate `src/lib/bindings.ts` from the command signatures and assert
+    /// the export succeeds. Runs in `just test-rust`, so a command/type whose
+    /// shape can't be represented in TS fails CI rather than silently skipping.
+    #[test]
+    fn export_bindings() {
+        super::specta_builder()
+            .export(super::ts_exporter(), "../../../src/lib/bindings.ts")
+            .expect("tauri-specta should export bindings.ts");
+    }
 
     #[test]
     fn suppresses_only_the_known_libsoup_http2_warning() {

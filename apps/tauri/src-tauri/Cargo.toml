@@ -24,6 +24,12 @@ tauri-plugin-clipboard-manager = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-fs = "2"
 futo-notes-core = { path = "../../../crates/futo-notes-core" }
+# The canonical note rules (filename/tag/title). Exposed as #[tauri::command]
+# wrappers so desktop consumes the SAME Rust rules as native (plan Phase 3).
+futo-notes-model = { path = "../../../crates/futo-notes-model" }
+# Shared full-text search backend (plan D4). Exposed via search_notes;
+# coexists with the TS MiniSearch index until parity is proven.
+futo-notes-index = { path = "../../../crates/futo-notes-index" }
 rand = "0.9"
 rand_chacha = "0.9"
 rayon = "1.11.0"
@@ -39,6 +45,16 @@ tauri-plugin-mcp-bridge = "0.10.0"
 url = "2.5"
 thiserror = "1"
 tokio = { version = "1", features = ["sync", "macros", "rt-multi-thread", "time"] }
+# tauri-specta: generate typed `bindings.ts` from the #[tauri::command]
+# signatures (plan D8). The `derive` feature provides #[specta::specta] +
+# #[derive(specta::Type)]; `typescript` enables the TS exporter.
+# Pinned to the rc.21/rc.22 matched set: specta rc.23+ uses std `fmt::from_fn`
+# (`debug_closure_helpers`), stabilized only in Rust 1.90, but the workspace is
+# pinned to 1.89 via rust-toolchain.toml. specta-typescript is only used by the
+# debug/test exporter but kept as a normal dep to avoid feature-gating churn.
+specta = "=2.0.0-rc.22"
+specta-typescript = "=0.0.9"
+tauri-specta = { version = "=2.0.0-rc.21", features = ["derive", "typescript"] }
 
 [dev-dependencies]
 wiremock = "0.6"
