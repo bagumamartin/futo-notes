@@ -1586,6 +1586,10 @@ pub async fn run_push(
 
     let mut uploaded = 0u32;
     let mut conflicts = 0u32;
+    // Peer content that arrives via the push side (edit-wins delete-conflict
+    // restore). These are genuine peer downloads even though they're
+    // produced while pushing, so they must be counted as `downloaded`.
+    let mut downloaded = 0u32;
     let mut updated_ids: Vec<String> = Vec::new();
     let mut deleted_ids: Vec<String> = Vec::new();
     let mut peer_updated_ids: Vec<String> = Vec::new();
@@ -1757,6 +1761,12 @@ pub async fn run_push(
                 upserts.push((restored.clone(), entry));
                 updated_ids.push(filename_to_id(&restored));
                 peer_updated_ids.push(filename_to_id(&restored));
+                // The peer's content was just written back to disk via the
+                // edit-wins restore. This is a real peer download — count it
+                // so totals are honest. The subsequent run_pull sees this
+                // object already at the restored version and skips it, so
+                // there's no double-counting.
+                downloaded += 1;
             }
         }
     }
@@ -1788,6 +1798,7 @@ pub async fn run_push(
     Ok((
         SyncSummary {
             uploaded,
+            downloaded,
             deleted: removes.len() as u32,
             conflicts,
             updated_ids,
@@ -2082,7 +2093,7 @@ async fn reconcile_empty_map(
     notes_root_path: &Path,
     progress: &ProgFn,
     pre_write: &PreWriteFn,
-) -> Result<(usize, ConnectedState), SyncErrorKind> {
+) -> Result<(SyncSummary, ConnectedState), SyncErrorKind> {
     let http = Arc::new(build_client(state_cell)?);
     let vault_key = Arc::new(state_cell.vault_key);
 
@@ -2097,7 +2108,7 @@ async fn reconcile_empty_map(
         .filter(|o| !o.deleted && o.blob_key.is_some())
         .collect();
     if live.is_empty() {
-        return Ok((0, state_cell.clone()));
+        return Ok((SyncSummary::default(), state_cell.clone()));
     }
 
     // Index local files by name so we can compare without re-walking
@@ -2149,6 +2160,10 @@ async fn reconcile_empty_map(
     // whether to write, skip, or omit mtime/size to flag divergence.
     let mut updates: Vec<V2IncomingUpdate> = Vec::new();
     let mut upserts: Vec<(String, E2eeObjectMapEntry)> = Vec::new();
+    // Filenames adopted from the server (written to disk) — these are
+    // genuine peer-driven downloads and must be surfaced in the summary so
+    // the TS rescan gate fires and the `downloaded` count is honest.
+    let mut adopted: Vec<String> = Vec::new();
     let mut new_max_version: u64 = 0;
     for note in downloaded {
         if note.change_seq > new_max_version {
@@ -2177,6 +2192,7 @@ async fn reconcile_empty_map(
                     note.filename.clone(),
                     entry_common(Some(note.modified_at_ms), Some(remote_size)),
                 ));
+                adopted.push(note.filename.clone());
             }
             Some(&(local_mtime, local_size)) => {
                 // Local file present — read its content to compare.
@@ -2219,6 +2235,7 @@ async fn reconcile_empty_map(
                             note.filename.clone(),
                             entry_common(Some(note.modified_at_ms), Some(remote_size)),
                         ));
+                        adopted.push(note.filename.clone());
                     }
                 }
             }
@@ -2245,7 +2262,19 @@ async fn reconcile_empty_map(
     next.max_version = next.max_version.max(new_max_version);
     state::persist(notes_root_path, &next.object_map, next.max_version)
         .map_err(SyncErrorKind::Io)?;
-    Ok((total, next))
+
+    // Surface adoptions as real downloads. Without this the empty-map
+    // reconcile path writes peer content to disk but contributes nothing
+    // to the SyncSummary, so the TS rescan gate (`hasPeerNoteChanges`)
+    // never fires and the sidebar misses the new note.
+    let adopted_ids: Vec<String> = adopted.iter().map(|f| filename_to_id(f)).collect();
+    let summary = SyncSummary {
+        downloaded: adopted.len() as u32,
+        updated_ids: adopted_ids.clone(),
+        peer_updated_ids: adopted_ids,
+        ..Default::default()
+    };
+    Ok((summary, next))
 }
 
 /// Run one full sync cycle: reconcile-if-empty → push → pull(since =
@@ -2268,9 +2297,16 @@ pub async fn run_sync(
     // of every blob already on the server. See `reconcile_empty_map`.
     let needs_reconcile = state_cell.object_map.is_empty() && state_cell.max_version == 0;
     let mut working = state_cell.clone();
+    // Peer adoptions made by the empty-map reconcile pass. Folded into the
+    // final summary so the reconcile-driven disk writes are counted as real
+    // downloads (the TS rescan gate + test assertions depend on this).
+    let mut reconcile_summary = SyncSummary::default();
     if needs_reconcile {
         match reconcile_empty_map(&working, notes_root_path, progress, pre_write).await {
-            Ok((_n, next)) => working = next,
+            Ok((summary, next)) => {
+                reconcile_summary = summary;
+                working = next;
+            }
             Err(e) => {
                 // Reconcile failure must NOT silently fall through to push
                 // — that's the exact data-duplication path we're guarding
@@ -2316,10 +2352,32 @@ pub async fn run_sync(
         &pull_summary.created_hashes,
     );
 
-    Ok((
-        combine_summaries(push_summary, pull_summary, renamed, dup_resolution),
-        working,
-    ))
+    let combined = combine_summaries(push_summary, pull_summary, renamed, dup_resolution);
+    Ok((fold_reconcile_summary(combined, reconcile_summary), working))
+}
+
+/// Merge the empty-map reconcile pass's peer adoptions into the combined
+/// push+pull summary. Reconcile runs BEFORE push/pull and advances the
+/// cursor, so the objects it adopted are invisible to the subsequent
+/// `run_pull` (it sees them already at the recorded version and skips
+/// them). Without folding these in, the reconcile-driven disk writes are
+/// never counted as downloads — the exact bug behind scenario 1.
+fn fold_reconcile_summary(mut combined: SyncSummary, reconcile: SyncSummary) -> SyncSummary {
+    if reconcile.downloaded == 0 {
+        return combined;
+    }
+    combined.downloaded += reconcile.downloaded;
+    for id in reconcile.updated_ids {
+        if !combined.updated_ids.iter().any(|x| x == &id) {
+            combined.updated_ids.push(id);
+        }
+    }
+    for id in reconcile.peer_updated_ids {
+        if !combined.peer_updated_ids.iter().any(|x| x == &id) {
+            combined.peer_updated_ids.push(id);
+        }
+    }
+    combined
 }
 
 fn union_deleted_hashes(
@@ -2648,6 +2706,79 @@ mod tests {
         assert!(combined.updated_ids.is_empty());
         assert!(combined.peer_updated_ids.is_empty());
         assert_eq!(combined.renamed.len(), 1);
+    }
+
+    #[test]
+    fn fold_reconcile_surfaces_adoptions_as_downloads() {
+        // Scenario 1: B's first sync adopts A's note via the empty-map
+        // reconcile pass. The subsequent push/pull see nothing new, so the
+        // combined summary is empty — folding the reconcile summary in must
+        // make the adoption a real download + peer update so the TS rescan
+        // gate fires.
+        let combined = SyncSummary::default();
+        let reconcile = SyncSummary {
+            downloaded: 1,
+            updated_ids: vec!["editor roundtrip".into()],
+            peer_updated_ids: vec!["editor roundtrip".into()],
+            ..Default::default()
+        };
+        let folded = fold_reconcile_summary(combined, reconcile);
+        assert_eq!(folded.downloaded, 1);
+        assert_eq!(folded.updated_ids, vec!["editor roundtrip".to_string()]);
+        assert_eq!(folded.peer_updated_ids, vec!["editor roundtrip".to_string()]);
+    }
+
+    #[test]
+    fn fold_reconcile_no_op_when_nothing_adopted() {
+        // No adoptions → no change to the combined summary (and no double
+        // counting of objects the pull already reported).
+        let combined = SyncSummary {
+            downloaded: 2,
+            peer_updated_ids: vec!["existing".into()],
+            ..Default::default()
+        };
+        let folded = fold_reconcile_summary(combined.clone(), SyncSummary::default());
+        assert_eq!(folded.downloaded, 2);
+        assert_eq!(folded.peer_updated_ids, vec!["existing".to_string()]);
+    }
+
+    #[test]
+    fn fold_reconcile_dedupes_ids_already_present() {
+        // If both reconcile and pull report the same id, it appears once.
+        let combined = SyncSummary {
+            downloaded: 1,
+            peer_updated_ids: vec!["dup".into()],
+            ..Default::default()
+        };
+        let reconcile = SyncSummary {
+            downloaded: 1,
+            updated_ids: vec!["dup".into()],
+            peer_updated_ids: vec!["dup".into()],
+            ..Default::default()
+        };
+        let folded = fold_reconcile_summary(combined, reconcile);
+        // downloaded counts are additive (each pass counted a real write);
+        // the id list dedupes so the sidebar doesn't see a phantom row.
+        assert_eq!(folded.downloaded, 2);
+        assert_eq!(folded.peer_updated_ids, vec!["dup".to_string()]);
+        assert_eq!(folded.updated_ids, vec!["dup".to_string()]);
+    }
+
+    #[test]
+    fn combine_summaries_carries_push_side_download_from_restore() {
+        // Scenario 2: B's edit-wins delete-conflict restore writes A's
+        // content back on the push side, bumping run_push's `downloaded`.
+        // combine_summaries must preserve that count (push is the base) and
+        // add any pull downloads on top.
+        let push = SyncSummary {
+            downloaded: 1,
+            peer_updated_ids: vec!["during sync".into()],
+            ..Default::default()
+        };
+        let pull = SyncSummary::default();
+        let combined = combine_summaries(push, pull, Vec::new(), DuplicateResolution::default());
+        assert_eq!(combined.downloaded, 1);
+        assert_eq!(combined.peer_updated_ids, vec!["during sync".to_string()]);
     }
 
     #[test]
