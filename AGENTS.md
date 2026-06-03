@@ -35,9 +35,7 @@ packages/
 - **TypeScript layer**: Most file I/O, note indexing, search indexing, app state, and sync coordination are in TypeScript (`src/lib/`) using `@tauri-apps/plugin-fs`. Rust handles the performance-critical paths (sync delta computation, vector math, hashing).
 - **Shared package** (`@futo-notes/shared`): Auth protocol types, filename sanitization (`sanitizeTitle`, `validateTitle`), tag parsing (`extractTags`), image validation. Consumed as TypeScript source (no build step).
 
-## TypeScript First
-
-**Default to TypeScript for new features and functions.** TS eliminates a Tauri IPC round-trip, is easier to read and reason about, and reduces overall complexity. Only use Rust when the work is genuinely compute-heavy (vector math, sync delta over thousands of files, hashing) or requires OS-level access the TS plugin layer can't provide (filesystem watcher, clipboard image extraction). If in doubt, write it in TypeScript.
+## Platform Build & Webview Notes
 
 ### Android emulator — running JS against the webview
 
