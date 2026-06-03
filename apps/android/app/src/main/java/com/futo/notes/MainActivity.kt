@@ -80,6 +80,9 @@ class MainActivity : ComponentActivity() {
         val notesRoot = File(filesDir, "futo-notes")
         val store = NotesStore(notesRoot)
         sync = SyncManager()
+        // Refresh the note list when a live pull brings in remote changes (sync +
+        // note store are separate objects). Mirrors the iOS FutoNotesApp wiring.
+        sync.onLivePull = { store.reload() }
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
         // Pre-warm the editor WebView (Chromium renderer + ~2 MB bundle parse +

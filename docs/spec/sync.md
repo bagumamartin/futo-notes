@@ -29,14 +29,32 @@ client uploads opaque encrypted blobs — note content is encrypted before uploa
   that catches mutations the server emits no event for (collection
   create/delete, key rotation).
 - The live stream is paused when the app is backgrounded and resumed on
-  foreground (re-foregrounding gets a fresh `ready` → catch-up). → MainActivity
-  `onStart`/`onStop`
-> **Gap:** Live sync is wired on native **Android** only. iOS (`apps/ios`, same
-> Rust FFI) can adopt it by implementing the `SyncEventListener` callback —
-> `start_live`/`stop_live` already cross the FFI.
-> **Gap:** The native session is in-memory only (no token persistence), so if
-> the Activity is recreated (rotation / process death) the connection drops and
-> the user must reconnect; a normal background→foreground resume keeps it.
+  foreground (re-foregrounding gets a fresh `ready` → catch-up). → Android
+  MainActivity `onStart`/`onStop`; iOS `FutoNotesApp` `scenePhase`
+  (`SyncManager.pauseLive`/`resumeLiveAsync`).
+- Live sync is wired on native **Android and iOS** — both implement the Rust FFI
+  `SyncEventListener` callback over the same `start_live`/`stop_live`. → SyncScreen.kt
+  (Android), SyncManager.swift + SyncView.swift (iOS)
+- When a live pull (or the cold-launch / manual catch-up sync) brings in remote
+  changes, the note list refreshes automatically so the pulled note appears
+  without any user action — on **both** platforms. → `SyncManager.onLivePull` →
+  `NotesStore.reload()`, wired in iOS `FutoNotesApp` and Android `MainActivity`.
+- **Local edits are not auto-pushed.** The live loop only *pulls*; a note edited
+  on a device reaches the server only on the next "Sync now" (or connect). Once on
+  the server, peers receive it within ~1 s via SSE. So the receive path is live;
+  the send path is manual on the native shells. → futo-notes-sync `live::watch`
+  (pull-only)
+> **Gap:** No auto-push-on-edit on the native shells, so cross-device propagation
+> of a *local* edit waits for a manual "Sync now". A debounced push-after-write
+> would close the loop for fully-automatic bidirectional live sync.
+> **Gap:** The native session (auth token + vault key) is held in memory only.
+> On **iOS** the password is persisted in the Keychain
+> (`kSecAttrAccessibleWhenUnlocked`) and the app auto-reconnects on a cold launch
+> (`SyncManager.restoreSession`), so live sync survives a force-quit — at the cost
+> of storing the password on-device (device compromise → password → vault key).
+> It is cleared on explicit disconnect. On **Android** the session is still
+> in-memory only, so process death / Activity recreation drops it and the user
+> must reconnect; a normal background→foreground resume keeps it.
 
 ## Conflict & data safety
 

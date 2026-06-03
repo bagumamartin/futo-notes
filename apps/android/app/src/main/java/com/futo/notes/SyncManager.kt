@@ -37,6 +37,12 @@ class SyncManager {
     var live by mutableStateOf(false)
         private set
 
+    /** Invoked on the main thread after a sync that changed the vault on disk
+     *  (downloaded/deleted > 0). The note list is a separate [NotesStore], so the
+     *  Activity wires this to [NotesStore.reload] to surface pulled notes without
+     *  a manual sync. Mirrors the iOS `SyncManager.onLivePull`. */
+    var onLivePull: (() -> Unit)? = null
+
     private var client: SyncClient? = null
 
     /** Marshals Rust live-sync callbacks onto the main thread. */
@@ -48,7 +54,12 @@ class SyncManager {
     /** Receives live-sync events from Rust (on a tokio thread → hop to main). */
     private inner class LiveListener : SyncEventListener {
         override fun onSynced(summary: SyncSummary) {
-            scope.launch { status = summarize(summary); lastError = null }
+            scope.launch {
+                status = summarize(summary)
+                lastError = null
+                // A live pull wrote to disk — refresh the list (skip no-op pulls).
+                if (summary.downloaded > 0u || summary.deleted > 0u) onLivePull?.invoke()
+            }
         }
         override fun onConnected() {
             scope.launch { live = true }
@@ -70,7 +81,10 @@ class SyncManager {
             client = c
             connected = true
             status = "Connected (${info.authMode}) · syncing…"
-            status = summarize(c.syncNow())
+            val initial = c.syncNow()
+            status = summarize(initial)
+            // Refresh the list if the initial (catch-up) sync pulled changes.
+            if (initial.downloaded > 0u || initial.deleted > 0u) onLivePull?.invoke()
             c.startLive(LiveListener()) // onConnected flips `live` when the stream is up
         } catch (e: Exception) {
             connected = client != null

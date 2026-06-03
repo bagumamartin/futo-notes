@@ -38,11 +38,15 @@ echo "==> Generating Xcode project (xcodegen)"
 ( cd apps/ios && xcodegen generate )
 
 echo "==> Building app"
+# Ad-hoc sign (CODE_SIGN_IDENTITY=-) so the Keychain works on the simulator
+# (sync-password persistence for force-quit survival). The entitlements file is
+# wired via project.yml (CODE_SIGN_ENTITLEMENTS). Unsigned builds get
+# errSecMissingEntitlement (-34018) from the simulator keychain.
 xcodebuild -project apps/ios/FutoNotesNative.xcodeproj \
   -scheme FutoNotesNative -configuration Debug \
   -destination "id=$SIM" \
   -derivedDataPath apps/ios/.build \
-  CODE_SIGNING_ALLOWED=NO build | tail -3
+  CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="-" build | tail -3
 
 APP=$(find apps/ios/.build/Build/Products/Debug-iphonesimulator \
   -maxdepth 1 -name "*.app" | head -1)
