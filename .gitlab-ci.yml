@@ -744,9 +744,12 @@ build:android-native:
     - yes | sdkmanager "platforms;android-34" "build-tools;34.0.0" >/dev/null 2>&1 || true
     - pnpm install --frozen-lockfile
     - !reference [.setup-rust, script]
-    # Android Rust targets + cargo-ndk for the per-ABI .so build.
+    # Android Rust targets + cargo-ndk for the per-ABI .so build. Build
+    # cargo-ndk FROM SOURCE (not binstall): the prebuilt binstall binary
+    # requires GLIBC_2.39, newer than the ci/android image — binstall
+    # "succeeds" but the binary then can't run.
     - rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
-    - cargo binstall cargo-ndk --no-confirm --locked || cargo install cargo-ndk --locked
+    - cargo install cargo-ndk --locked
     # Shared Rust FFI (.so per ABI) + UniFFI Kotlin bindings.
     - bash scripts/build-rust-android.sh
     # Build the embedded editor bundle and stage it into the app assets

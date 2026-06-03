@@ -269,5 +269,8 @@ build_ios_native_task:
     # Embedded editor bundle (single self-contained editor.html).
     - pnpm exec vite build --config vite.editor.config.ts
     # Generate the Xcode project and build for the simulator (unsigned).
+    # ARCHS=arm64: the FFI xcframework only ships an arm64 simulator slice
+    # (aarch64-apple-ios-sim); a bare 'generic/platform=iOS Simulator' build
+    # also targets x86_64 and fails to link. Build-only, so host arch is moot.
     - (cd apps/ios && xcodegen generate)
-    - xcodebuild -project apps/ios/FutoNotesNative.xcodeproj -scheme FutoNotesNative -configuration Debug -destination 'generic/platform=iOS Simulator' -derivedDataPath apps/ios/.build CODE_SIGNING_ALLOWED=NO build | tail -5
+    - xcodebuild -project apps/ios/FutoNotesNative.xcodeproj -scheme FutoNotesNative -configuration Debug -destination 'generic/platform=iOS Simulator' -derivedDataPath apps/ios/.build ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build | tail -5
