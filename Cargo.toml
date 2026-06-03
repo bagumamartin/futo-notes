@@ -8,6 +8,7 @@ members = [
   "crates/futo-notes-index",
   "crates/futo-notes-app",
   "crates/futo-notes-ffi",
+  "crates/futo-notes-search",
   "apps/tauri/src-tauri",
 ]
 

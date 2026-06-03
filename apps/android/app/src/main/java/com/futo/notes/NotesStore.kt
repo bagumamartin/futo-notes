@@ -32,6 +32,12 @@ class NotesStore(notesRoot: File) {
 
     val rootPath: String = notesRoot.absolutePath
 
+    /** Invoked after every local mutation (write/create/delete/rename/move/
+     *  createFolder) that touches the vault on disk. The Activity wires this to
+     *  [SyncManager.noteChanged] so a connected live session debounces and
+     *  auto-pushes the edit to peers. Mirrors the iOS `NotesStore.onLocalChange`. */
+    var onLocalChange: (() -> Unit)? = null
+
     /** The Rust-owned vault — the single source of truth for the rules. */
     private val core: NoteStore = NoteStore(notesRoot.absolutePath)
 
@@ -67,6 +73,7 @@ class NotesStore(notesRoot: File) {
             } else {
                 reload()
             }
+            onLocalChange?.invoke()
         } catch (e: Exception) {
             android.util.Log.e("NotesStore", "write failed for $id", e)
         }
@@ -75,30 +82,31 @@ class NotesStore(notesRoot: File) {
     fun createNote(title: String, folder: String = ""): String? = try {
         val id = core.createNote(title, folder)
         reload()
+        onLocalChange?.invoke()
         id
     } catch (e: Exception) {
         android.util.Log.e("NotesStore", "createNote failed", e); null
     }
 
     fun delete(id: String) {
-        try { core.delete(id) } catch (e: Exception) { android.util.Log.e("NotesStore", "delete failed", e) }
+        try { core.delete(id); onLocalChange?.invoke() } catch (e: Exception) { android.util.Log.e("NotesStore", "delete failed", e) }
         reload()
     }
 
     fun rename(oldId: String, newId: String): String = try {
-        val finalId = core.rename(oldId, newId); reload(); finalId
+        val finalId = core.rename(oldId, newId); reload(); onLocalChange?.invoke(); finalId
     } catch (e: Exception) {
         android.util.Log.e("NotesStore", "rename failed", e); oldId
     }
 
     fun moveNote(id: String, toFolder: String): String = try {
-        val finalId = core.moveNote(id, toFolder); reload(); finalId
+        val finalId = core.moveNote(id, toFolder); reload(); onLocalChange?.invoke(); finalId
     } catch (e: Exception) {
         android.util.Log.e("NotesStore", "moveNote failed", e); id
     }
 
     fun createFolder(path: String) {
-        try { core.createFolder(path); reload() } catch (e: Exception) {
+        try { core.createFolder(path); reload(); onLocalChange?.invoke() } catch (e: Exception) {
             android.util.Log.e("NotesStore", "createFolder failed", e)
         }
     }

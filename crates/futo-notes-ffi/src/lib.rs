@@ -13,13 +13,12 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tokio::sync::{mpsc, Mutex};
-use tokio::task::JoinHandle;
-
 use futo_notes_app::model;
 use futo_notes_app::sync::{
     self,
+    live::{LiveHandle, LiveFuture, SyncSessionListener},
     orchestrator::{SyncCounts, SyncErrorKind},
+    session::SyncSession,
     state::ConnectedState,
 };
 
@@ -287,29 +286,34 @@ pub trait SyncEventListener: Send + Sync {
     fn on_stopped(&self);
 }
 
-/// Handle to a running live-sync task: a cancel channel + the join handle.
-struct LiveTask {
-    cancel: mpsc::Sender<()>,
-    join: JoinHandle<()>,
+/// Bridges the shared [`SyncSessionListener`] (called by `live::watch`) onto
+/// the UniFFI `SyncEventListener` the native shell implements. The session
+/// machinery is now adapter-agnostic; this is the FFI-side projection.
+struct FfiListener(Arc<dyn SyncEventListener>);
+
+impl SyncSessionListener for FfiListener {
+    fn on_synced(&self, counts: SyncCounts) {
+        self.0.on_synced(counts.into());
+    }
+    fn on_connected(&self) {
+        self.0.on_connected();
+    }
+    fn on_error(&self, message: String) {
+        self.0.on_error(message);
+    }
+    fn on_stopped(&self) {
+        self.0.on_stopped();
+    }
 }
 
 /// The UniFFI-exported sync client. One instance per vault; holds the notes
-/// root, the server URL, and the (optional) connected session behind an async
-/// mutex.
+/// root, the server URL, and the shared [`SyncSession`] (the optional
+/// connected session, the sync-gate, and the live-task handle).
 #[derive(uniffi::Object)]
 pub struct SyncClient {
     notes_root: PathBuf,
     server_url: String,
-    inner: Mutex<Option<ConnectedState>>,
-    /// Serializes every snapshot→sync→commit critical section (both `sync_now`
-    /// and the live loop's pull) so the persisted `max_version` cursor can
-    /// never regress when a manual sync races a live pull. `inner` is held only
-    /// briefly (clone / commit) and never across network I/O, so `status()`
-    /// stays non-blocking.
-    sync_gate: Mutex<()>,
-    /// The running live-sync task, if any. `std::sync::Mutex` so `stop_live`
-    /// (sync) can swap it without an executor.
-    live: std::sync::Mutex<Option<LiveTask>>,
+    session: SyncSession,
 }
 
 #[uniffi::export(async_runtime = "tokio")]
@@ -321,9 +325,7 @@ impl SyncClient {
         Arc::new(Self {
             notes_root: PathBuf::from(notes_root),
             server_url,
-            inner: Mutex::new(None),
-            sync_gate: Mutex::new(()),
-            live: std::sync::Mutex::new(None),
+            session: SyncSession::new(),
         })
     }
 
@@ -338,19 +340,19 @@ impl SyncClient {
             collection_id: result.collection_id,
             auth_mode: result.auth_mode.to_owned(),
         };
-        *self.inner.lock().await = Some(connected);
+        self.session.set_connected(connected).await;
         Ok(info)
     }
 
     /// Run one full sync cycle: pull peer changes, then push local changes.
     ///
-    /// Holds `sync_gate` for the whole cycle (serializing against the live
-    /// loop's pulls) but locks `inner` only briefly — to clone the session up
-    /// front and commit the result at the end — so a concurrent `status()`
-    /// never blocks behind network I/O.
+    /// Holds the sync-gate for the whole cycle (serializing against the live
+    /// loop's pulls) but locks the session only briefly — to clone it up front
+    /// and commit the result at the end — so a concurrent `status()` never
+    /// blocks behind network I/O.
     pub async fn sync_now(&self) -> Result<SyncSummary, SyncError> {
-        let _gate = self.sync_gate.lock().await;
-        let snapshot = self.inner.lock().await.clone().ok_or(SyncError::NotConnected)?;
+        let _gate = self.session.lock_sync_gate().await;
+        let snapshot = self.session.snapshot().await.ok_or(SyncError::NotConnected)?;
 
         let (pull_summary, after_pull) = sync::orchestrator::run_pull(
             &snapshot,
@@ -368,14 +370,13 @@ impl SyncClient {
         total.add(&(&pull_summary).into());
         total.add(&(&push_summary).into());
 
-        *self.inner.lock().await = Some(after_push);
+        self.session.set_connected(after_push).await;
         Ok(total.into())
     }
 
     /// Synchronous status snapshot. Never blocks on I/O.
     pub fn status(&self) -> SyncStatus {
-        let guard = self.inner.blocking_lock();
-        match guard.as_ref() {
+        match self.session.status_blocking() {
             None => SyncStatus {
                 connected: false,
                 server_url: None,
@@ -386,107 +387,134 @@ impl SyncClient {
             },
             Some(c) => SyncStatus {
                 connected: true,
-                server_url: Some(c.base_url.clone()),
-                user_id: Some(c.user_id.clone()),
-                collection_id: Some(c.collection_id.clone()),
+                server_url: Some(c.base_url),
+                user_id: Some(c.user_id),
+                collection_id: Some(c.collection_id),
                 max_version: c.max_version,
                 object_count: c.object_map.len() as u32,
             },
         }
     }
 
+    /// Signal that a local note changed. Drives the write-once auto-push
+    /// branch: the live loop debounces and pushes the edit to peers (no-op
+    /// when no live task is running / disconnected). The native `NoteStore`
+    /// write path should call this on every write/create/delete/rename.
+    pub fn note_changed(&self) {
+        self.session.note_changed();
+    }
+
     /// Start SSE-driven live sync. Spawns a background task that opens the
     /// server's event stream and pulls on every `ready`/`change` (plus a 45s
-    /// safety poll), reconnecting with backoff. Idempotent: replaces any
-    /// existing live task. Requires `connect` to have run first.
+    /// safety poll), pushes debounced local edits (see `note_changed`), and
+    /// reconnects with backoff. Idempotent: replaces any existing live task.
+    /// Requires `connect` to have run first.
     pub async fn start_live(
         self: Arc<Self>,
         listener: Box<dyn SyncEventListener>,
     ) -> Result<(), SyncError> {
-        if self.inner.lock().await.is_none() {
+        if !self.session.is_connected().await {
             return Err(SyncError::NotConnected);
         }
-        self.stop_live(); // idempotent restart
 
-        let (cancel_tx, cancel_rx) = mpsc::channel::<()>(1);
         let listener: Arc<dyn SyncEventListener> = Arc::from(listener);
+        let session_listener: Arc<dyn SyncSessionListener> = Arc::new(FfiListener(listener));
 
-        let handle = sync::live::LiveHandle {
-            snapshot: {
-                let me = Arc::clone(&self);
-                Box::new(move || -> sync::live::LiveFuture<Option<ConnectedState>> {
-                    let me = Arc::clone(&me);
-                    Box::pin(async move { me.inner.lock().await.clone() })
-                })
-            },
-            pull: {
-                let me = Arc::clone(&self);
-                Box::new(move || -> sync::live::LiveFuture<Result<Option<SyncCounts>, String>> {
-                    let me = Arc::clone(&me);
-                    Box::pin(async move {
-                        // Gate first, then brief inner locks — same discipline
-                        // as `sync_now`, so the cursor can't regress.
-                        let _gate = me.sync_gate.lock().await;
-                        let snap = match me.inner.lock().await.clone() {
-                            Some(s) => s,
-                            None => return Ok(None),
-                        };
-                        let (summary, after) = sync::orchestrator::run_pull(
-                            &snap,
-                            &me.notes_root,
-                            snap.max_version,
-                            &no_progress,
-                            &no_pre_write,
-                        )
-                        .await
-                        .map_err(|e| SyncError::from(e).to_string())?;
-                        *me.inner.lock().await = Some(after);
-                        Ok(Some((&summary).into()))
+        let inner = self.session.inner_arc();
+        let sync_gate = self.session.sync_gate_arc();
+        let notes_root = self.notes_root.clone();
+
+        self.session.start_live_with(
+            session_listener,
+            |listener| LiveHandle {
+                snapshot: {
+                    let inner = Arc::clone(&inner);
+                    Box::new(move || -> LiveFuture<Option<ConnectedState>> {
+                        let inner = Arc::clone(&inner);
+                        Box::pin(async move { inner.lock().await.clone() })
                     })
+                },
+                pull: {
+                    let inner = Arc::clone(&inner);
+                    let sync_gate = Arc::clone(&sync_gate);
+                    let notes_root = notes_root.clone();
+                    Box::new(move || -> LiveFuture<Result<Option<SyncCounts>, String>> {
+                        let inner = Arc::clone(&inner);
+                        let sync_gate = Arc::clone(&sync_gate);
+                        let notes_root = notes_root.clone();
+                        Box::pin(async move {
+                            // Gate first, then brief inner locks — same
+                            // discipline as `sync_now`, so the cursor can't
+                            // regress.
+                            let _gate = sync_gate.lock().await;
+                            let snap = match inner.lock().await.clone() {
+                                Some(s) => s,
+                                None => return Ok(None),
+                            };
+                            let (summary, after) = sync::orchestrator::run_pull(
+                                &snap,
+                                &notes_root,
+                                snap.max_version,
+                                &no_progress,
+                                &no_pre_write,
+                            )
+                            .await
+                            .map_err(|e| SyncError::from(e).to_string())?;
+                            *inner.lock().await = Some(after);
+                            Ok(Some((&summary).into()))
+                        })
+                    })
+                },
+                push: {
+                    let inner = Arc::clone(&inner);
+                    let sync_gate = Arc::clone(&sync_gate);
+                    let notes_root = notes_root.clone();
+                    Box::new(move || -> LiveFuture<Result<Option<SyncCounts>, String>> {
+                        let inner = Arc::clone(&inner);
+                        let sync_gate = Arc::clone(&sync_gate);
+                        let notes_root = notes_root.clone();
+                        Box::pin(async move {
+                            // Same gate as `pull`: a debounced local push can't
+                            // race a live pull's cursor.
+                            let _gate = sync_gate.lock().await;
+                            let snap = match inner.lock().await.clone() {
+                                Some(s) => s,
+                                None => return Ok(None),
+                            };
+                            let (summary, after) = sync::orchestrator::run_push(
+                                &snap,
+                                &notes_root,
+                                &no_progress,
+                                &no_pre_write,
+                            )
+                            .await
+                            .map_err(|e| SyncError::from(e).to_string())?;
+                            *inner.lock().await = Some(after);
+                            Ok(Some((&summary).into()))
+                        })
+                    })
+                },
+                listener,
+            },
+            |handle, cancel_rx, note_rx| {
+                tokio::spawn(async move {
+                    sync::live::watch(handle, cancel_rx, note_rx).await;
                 })
             },
-            on_synced: {
-                let l = Arc::clone(&listener);
-                Box::new(move |c: SyncCounts| l.on_synced(c.into()))
-            },
-            on_connected: {
-                let l = Arc::clone(&listener);
-                Box::new(move || l.on_connected())
-            },
-            on_error: {
-                let l = Arc::clone(&listener);
-                Box::new(move |m: String| l.on_error(m))
-            },
-        };
-
-        let on_stop = Arc::clone(&listener);
-        let join = tokio::spawn(async move {
-            sync::live::watch(handle, cancel_rx).await;
-            on_stop.on_stopped();
-        });
-
-        *self.live.lock().unwrap() = Some(LiveTask {
-            cancel: cancel_tx,
-            join,
-        });
+        );
         Ok(())
     }
 
     /// Stop live sync if running. Safe to call when not running.
     pub fn stop_live(&self) {
-        if let Some(task) = self.live.lock().unwrap().take() {
-            // Best-effort graceful cancel, then abort as a backstop in case the
-            // task is parked in a network read between cancel-check points.
-            let _ = task.cancel.try_send(());
-            task.join.abort();
-        }
+        self.session.stop_live();
     }
 
     /// Disconnect: stop live sync, clear the in-memory session, and delete the
     /// persisted `.e2ee-state.json`.
     pub async fn disconnect(&self) -> Result<(), SyncError> {
-        self.stop_live();
-        *self.inner.lock().await = None;
+        self.session.stop_live();
+        self.session.clear().await;
         sync::state::delete_state_file(&self.notes_root).map_err(SyncError::Io)?;
         Ok(())
     }

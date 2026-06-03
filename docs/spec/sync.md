@@ -50,19 +50,18 @@ client uploads opaque encrypted blobs — note content is encrypted before uploa
   changes, the note list refreshes automatically so the pulled note appears
   without any user action — on **both** platforms. → `SyncManager.onLivePull` →
   `NotesStore.reload()`, wired in iOS `FutoNotesApp` and Android `MainActivity`.
-- **Local edits auto-push on Tauri desktop, but not on the native shells.**
+- **Local edits auto-push on Tauri desktop AND the native shells.**
   - Desktop: a local save triggers a debounced push (`notifySavedV2` → `run_sync`),
     and the desktop live loop runs a full `run_sync` (push + pull) on each event,
     so a desktop edit propagates to peers automatically (debounce + SSE pull on the
     peer, well under a couple seconds). → autoSyncV2.ts, sync.rs `run_sync`
-  - Native (iOS/Android): the live loop only *pulls*; a note edited on a native
-    device reaches the server only on the next "Sync now" (or connect). Once on the
-    server, peers receive it within ~1 s via SSE. So on native the receive path is
-    live but the send path is manual. → futo-notes-sync `live::watch` (pull-only)
-> **Gap:** No auto-push-on-edit on the **native** shells, so cross-device
-> propagation of a *local native* edit waits for a manual "Sync now". A debounced
-> push-after-write (as the desktop already does) would close the loop for
-> fully-automatic bidirectional live sync on native too.
+  - Native (iOS/Android): every `NotesStore` mutation (write/create/delete/rename/
+    move/createFolder) fires `NotesStore.onLocalChange` → `SyncManager.noteChanged()`
+    → the Rust `SyncClient::note_changed()` write-once auto-push signal. The live
+    loop debounces and pushes the edit; peers then receive it within ~1 s via SSE.
+    Fire-and-forget and a no-op when not connected. → `NotesStore.onLocalChange`
+    (wired in iOS `FutoNotesApp` / Android `MainActivity`), `SyncClient::note_changed`,
+    futo-notes-sync `live::watch` (debounced push branch)
 > **Gap:** The native session (auth token + vault key) is held in memory only.
 > On **iOS** the password is persisted in the Keychain
 > (`kSecAttrAccessibleWhenUnlocked`) and the app auto-reconnects on a cold launch

@@ -29,7 +29,8 @@ satisfy it yet — that's what makes gaps visible.
 | [list.md](list.md) | Note list + folder drawer |
 | [nav.md](nav.md) | Navigation / screen stack |
 | [search.md](search.md) | Search |
-| [settings.md](settings.md) | Settings |
+| [settings.md](settings.md) | Settings (behavior) |
+| [settings-visual.md](settings-visual.md) | Settings (visual recreation spec, from desktop/Tauri) |
 | [sync.md](sync.md) | E2EE sync |
 
 ## Layering (don't confuse these)

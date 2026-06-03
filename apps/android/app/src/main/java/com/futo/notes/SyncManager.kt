@@ -107,6 +107,15 @@ class SyncManager {
         }
     }
 
+    /** Signal Rust that a local note changed so the live loop debounces and
+     *  auto-pushes the edit to peers. Fire-and-forget and non-blocking on the
+     *  Rust side — a no-op when not connected / no live task is running. The
+     *  Activity wires this to every [NotesStore] mutation via
+     *  [NotesStore.onLocalChange]. Mirrors the iOS `SyncManager.noteChanged`. */
+    fun noteChanged() {
+        client?.noteChanged()
+    }
+
     /** Re-open the live stream after returning to the foreground (no-op if not
      *  connected or already live). Fire-and-forget from the Activity lifecycle. */
     fun resumeLiveAsync() {

@@ -63,6 +63,15 @@ final class SyncManager: ObservableObject {
         }
     }
 
+    /// Signal Rust that a local note changed so the live loop debounces and
+    /// auto-pushes the edit to peers. Fire-and-forget and non-blocking on the
+    /// Rust side — a no-op when not connected / no live task is running. The app
+    /// wires this to every `NotesStore` mutation via `NotesStore.onLocalChange`.
+    /// Mirrors Android's `SyncManager.noteChanged`.
+    func noteChanged() {
+        client?.noteChanged()
+    }
+
     /// Run a sync against an already-connected client.
     func syncNow() async {
         guard let c = client else { return }

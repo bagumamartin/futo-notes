@@ -1,5 +1,5 @@
 import { hasFileSystem } from './platform';
-import { syncE2eeAuto, isE2eeConfigured, ensureLiveSync, stopLiveSync, type SyncSummary } from './syncServiceE2ee';
+import { syncE2eeAuto, isE2eeConfigured, ensureLiveSync, stopLiveSync, notifyNoteChanged, type SyncSummary } from './syncServiceE2ee';
 
 export type { SyncSummary } from './syncServiceE2ee';
 
@@ -107,22 +107,18 @@ async function performSync(trigger: SyncTrigger, options: { propagateErrors?: bo
   }
 }
 
-/** Trailing debounce — coalesces an edit burst into one sync.
- */
-const NOTIFY_DEBOUNCE_MS = 2_000;
-let notifyDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-
+/** Signal a local save. The write-once auto-push now lives in Rust: this
+ * fires the `e2ee_note_changed` signal, and the Rust live loop debounces
+ * (~1s) and runs a gated push. No TS-side debounce/`performSync('local-save')`
+ * anymore — the Rust loop is the single push trigger for local edits (no-op
+ * there when the live stream isn't running, with the poll/resume syncs as the
+ * catch-all). */
 export function notifySavedV2(filename?: string): void {
   if (!callbacks || !isE2eeConfigured()) return;
-  // Write to dirty journal if a specific file was saved
   if (filename) {
     void markDirtyUpsert(filename);
   }
-  if (notifyDebounceTimer !== null) clearTimeout(notifyDebounceTimer);
-  notifyDebounceTimer = setTimeout(() => {
-    notifyDebounceTimer = null;
-    void performSync('local-save');
-  }, NOTIFY_DEBOUNCE_MS);
+  void notifyNoteChanged();
 }
 
 // Dirty journal stubs — E2EE sync compares local files against the object map

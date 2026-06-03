@@ -1,4 +1,5 @@
 pub mod core;
+pub mod notes;
 pub mod rules;
 pub mod search;
 mod android_logcat;
@@ -137,7 +138,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_fs::init())
         .manage(CoreState::default())
-        .manage(sync_state::SyncState::default());
+        .manage(sync_state::SyncState::default())
+        .manage(search::SearchState::default());
 
     #[cfg(debug_assertions)]
     let builder = builder.plugin(tauri_plugin_mcp_bridge::init());
@@ -233,6 +235,10 @@ pub fn run() {
                     linux_color_scheme_watcher(app_handle);
                 });
             }
+            // Start the on-device search engine. Spawns its own background
+            // thread to open the Tantivy indices + reconcile, so this returns
+            // immediately and never gates app setup.
+            search::init_on_startup(_app.handle());
             Ok(())
         })
         // The command set lives in `specta_builder()` (tauri-specta) so it is
@@ -291,6 +297,7 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
         sync::e2ee_sync_run,
         sync::e2ee_start_live,
         sync::e2ee_stop_live,
+        sync::e2ee_note_changed,
         show_soft_keyboard,
         haptic_impact,
         inference_test_embed,
@@ -307,8 +314,27 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
         rules::rules_extract_tags,
         rules::rules_extract_header_tag_block,
         rules::rules_is_image_filename,
-        // Shared full-text search backend (futo-notes-index, plan D4).
-        search::search_notes,
+        rules::rules_make_preview,
+        rules::rules_extract_wikilinks,
+        // ── Note CRUD (futo-notes-model::crud, Phase 1) ──
+        notes::notes_scan,
+        notes::notes_scan_folders,
+        notes::notes_read,
+        notes::notes_exists,
+        notes::notes_write,
+        notes::notes_create,
+        notes::notes_delete,
+        notes::notes_rename,
+        notes::notes_move,
+        notes::notes_create_folder,
+        notes::notes_delete_to_trash,
+        notes::notes_rename_folder,
+        notes::notes_delete_folder,
+        // ── Shared full-text search: Tantivy BM25 + SPLADE (Phase 2) ──
+        search::search_query,
+        search::search_status,
+        search::search_rebuild,
+        search::search_notify,
     ])
 }
 

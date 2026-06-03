@@ -204,6 +204,22 @@ async e2eeStopLive() : Promise<Result<null, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+/**
+ * Signal that a local note changed (the write-once auto-push input). The TS
+ * save path calls this; the live loop debounces and pushes the edit to peers.
+ * No-op when no live task is running (disconnected) — so this is safe to call
+ * unconditionally after every save. Replaces the desktop's
+ * `notifySavedV2 → performSync('local-save')` path with a single Rust-side
+ * debounce shared with native.
+ */
+async e2eeNoteChanged() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("e2ee_note_changed") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async showSoftKeyboard() : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("show_soft_keyboard") };
@@ -272,9 +288,191 @@ async rulesExtractHeaderTagBlock(content: string) : Promise<RuleHeaderTagBlock> 
 async rulesIsImageFilename(filename: string) : Promise<boolean> {
     return await TAURI_INVOKE("rules_is_image_filename", { filename });
 },
-async searchNotes(query: string, limit: number) : Promise<Result<SearchHit[], string>> {
+/**
+ * ~100-char list preview (CR/LF/TAB → single spaces, trimmed). The single
+ * source of truth for the preview rule — the TS `makePreview()` is kept
+ * bit-for-bit identical to this for the synchronous hot path. Routed through
+ * `rules.rs` (not `notes.rs`) because it is a pure deterministic rule, not a
+ * CRUD command.
+ */
+async rulesMakePreview(content: string) : Promise<string> {
+    return await TAURI_INVOKE("rules_make_preview", { content });
+},
+/**
+ * Canonical wikilink targets (`[[...]]` excluding code regions). Exposed for
+ * non-hot-path / cross-platform use; the per-keystroke TS copy stays in
+ * `@futo-notes/editor`.
+ */
+async rulesExtractWikilinks(content: string) : Promise<string[]> {
+    return await TAURI_INVOKE("rules_extract_wikilinks", { content });
+},
+/**
+ * Scan all notes, sorted by mtime descending. One IPC returns the whole
+ * vault's metadata (coarse by design — mirrors FFI `scan_notes`).
+ */
+async notesScan() : Promise<Result<NoteMeta[], string>> {
     try {
-    return { status: "ok", data: await TAURI_INVOKE("search_notes", { query, limit }) };
+    return { status: "ok", data: await TAURI_INVOKE("notes_scan") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * All folder paths (note ancestors + empty dirs), sorted.
+ */
+async notesScanFolders() : Promise<Result<string[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_scan_folders") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Read a note's content (`""` if missing).
+ */
+async notesRead(id: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_read", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Whether a note exists on disk.
+ */
+async notesExists(id: string) : Promise<Result<boolean, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_exists", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async notesWrite(id: string, content: string, modifiedAtMs: number | null) : Promise<Result<number, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_write", { id, content, modifiedAtMs }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async notesCreate(title: string, folder: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_create", { title, folder }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async notesDelete(id: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_delete", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async notesRename(oldId: string, newId: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_rename", { oldId, newId }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async notesMove(id: string, folder: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_move", { id, folder }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Create a folder (+ intermediates). Returns the sanitized path (or `""`).
+ */
+async notesCreateFolder(path: string) : Promise<Result<string, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_create_folder", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async notesDeleteToTrash(id: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_delete_to_trash", { id }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async notesRenameFolder(from: string, to: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_rename_folder", { from, to }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async notesDeleteFolder(path: string) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("notes_delete_folder", { path }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Run a hybrid query. BM25-only until the SPLADE backfill is ready, then
+ * BM25 ⊕ SPLADE fused via RRF.
+ */
+async searchQuery(query: string, limit: number | null) : Promise<Result<SearchHit[], string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("search_query", { query, limit }) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Current indexing status: keyword readiness + SPLADE backfill progress.
+ */
+async searchStatus() : Promise<Result<SearchStatus, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("search_status") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Force a full corpus rescan (clears cached SPLADE encode progress and
+ * re-runs reconcile + backfill). Exposed for the Settings "rebuild index"
+ * affordance and tests — NOT for routine edits (use [`search_notify`]).
+ */
+async searchRebuild() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("search_rebuild") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+/**
+ * Incremental index update for a single note, driven by the frontend's
+ * existing `fs:change` subscription. `kind` is one of `"add"`, `"change"`,
+ * `"unlink"`, or `"rename"`; `rel_path` is the note's path relative to the
+ * vault root, and `from` carries the old path for renames. These are
+ * debounced + mtime-aware inside the engine, so this is cheap to call on every
+ * edit (unlike `search_rebuild`, which force-re-encodes the whole corpus).
+ */
+async searchNotify(kind: string, relPath: string, from: string | null) : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("search_notify", { kind, relPath, from }) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -314,12 +512,21 @@ export type InferenceTestResult = { loadMs: number; embedMs: number; dims: numbe
  * that the output isn't all zeros / NaN without flooding the log.
  */
 firstEight: number[]; modelPath: string }
+export type KeywordStatus = { ready: boolean }
 /**
  * One-shot recursive readdir+stat for `.md` files, sorted by mtime desc.
  * `name` is the relative path from the notes root (e.g. `Specs/foo.md`)
  * using forward slashes on every platform.
  */
 export type NoteFileMeta = { name: string; mtimeMs: number; sizeBytes: number }
+/**
+ * One note's list-level metadata. Mirrors the FFI `NoteMetadata` but in
+ * camelCase + the existing TS `NotePreview` field set, so `notesCache` feeds
+ * with a tiny shim and zero remapping. `modifiedMs` maps to
+ * `NotePreview.modificationTime`; `tags` are canonical lowercase, NO leading
+ * `#`.
+ */
+export type NoteMeta = { id: string; title: string; folder: string; modifiedMs: number; preview: string; tags: string[] }
 export type RenamePair = { fromId: string; toId: string }
 /**
  * Header tag block result: canonical `#tags` + the byte offset where the
@@ -331,9 +538,27 @@ export type RuleHeaderTagBlock = { tags: string[]; endOffset: number }
  */
 export type RuleNoteIdParts = { folder: string; title: string }
 /**
- * One ranked search result.
+ * A ranked search result. `source` is `"bm25"` until SPLADE is ready, then
+ * `"hybrid"`.
  */
-export type SearchHit = { id: string; title: string; score: number }
+export type SearchHit = { noteId: string; score: number; 
+/**
+ * "bm25" | "hybrid"
+ */
+source: string }
+export type SearchStatus = { keyword: KeywordStatus; splade: SpladeStatus }
+export type SpladeStatus = { ready: boolean; indexed: number; total: number; 
+/**
+ * First-launch compile of the CoreML MLProgram blocks `SpladeDocEncoder::load`
+ * for ~40s on Apple Silicon. We surface that as a distinct UI state so the
+ * indicator doesn't look frozen at "0 / N".
+ */
+compiling: boolean; 
+/**
+ * One of: "model_file_missing", "encoder_load_failed",
+ * "armv7_unsupported", "indexer_crashed", or None.
+ */
+fallbackReason: string | null }
 /**
  * Wire `SyncSummary` returned by `e2ee_sync_run` and emitted on
  * `sync:live-synced`. Identical to the pre-relocation shape so the JS

@@ -83,6 +83,9 @@ class MainActivity : ComponentActivity() {
         // Refresh the note list when a live pull brings in remote changes (sync +
         // note store are separate objects). Mirrors the iOS FutoNotesApp wiring.
         sync.onLivePull = { store.reload() }
+        // Auto-push local edits: every NotesStore mutation signals the live loop,
+        // which debounces and pushes to peers (no-op when not connected).
+        store.onLocalChange = { sync.noteChanged() }
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
         // Pre-warm the editor WebView (Chromium renderer + ~2 MB bundle parse +

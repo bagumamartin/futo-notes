@@ -105,6 +105,26 @@ pub fn rules_is_image_filename(filename: String) -> bool {
     model::is_image_filename(&filename)
 }
 
+/// ~100-char list preview (CR/LF/TAB → single spaces, trimmed). The single
+/// source of truth for the preview rule — the TS `makePreview()` is kept
+/// bit-for-bit identical to this for the synchronous hot path. Routed through
+/// `rules.rs` (not `notes.rs`) because it is a pure deterministic rule, not a
+/// CRUD command.
+#[tauri::command]
+#[specta::specta]
+pub fn rules_make_preview(content: String) -> String {
+    model::make_preview(&content)
+}
+
+/// Canonical wikilink targets (`[[...]]` excluding code regions). Exposed for
+/// non-hot-path / cross-platform use; the per-keystroke TS copy stays in
+/// `@futo-notes/editor`.
+#[tauri::command]
+#[specta::specta]
+pub fn rules_extract_wikilinks(content: String) -> Vec<String> {
+    model::extract_wikilinks(&content)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,5 +144,7 @@ mod tests {
         assert_eq!(block.end_offset, 6);
         assert!(rules_is_image_filename("a.PNG".into()));
         assert!(!rules_is_image_filename("a.md".into()));
+        assert_eq!(rules_make_preview("line one\nline two".into()), "line one line two");
+        assert_eq!(rules_extract_wikilinks("see [[Other Note]]".into()), vec!["Other Note"]);
     }
 }

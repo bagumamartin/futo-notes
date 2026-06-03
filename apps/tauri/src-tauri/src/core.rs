@@ -80,6 +80,37 @@ pub(crate) fn io_err_to_string(err: io::Error) -> String {
     err.to_string()
 }
 
+/// Register `filename` (a relative path under the notes root, e.g. `Specs/foo.md`)
+/// so the next `fs:change` the watcher sees for it is swallowed by
+/// `emit_fs_change` / `emit_fs_rename`. This is how a Rust-driven write
+/// (sync apply, note CRUD) avoids echoing back to the UI as an "external"
+/// change and double-refreshing the list. Factored out so both the
+/// sync-apply path and `notes.rs` share one definition.
+pub(crate) fn suppress_filename(suppressed: &Arc<Mutex<HashMap<String, i64>>>, filename: &str) {
+    if let Ok(mut map) = suppressed.lock() {
+        let now = now_ms();
+        map.insert(filename.to_string(), now + WATCHER_SUPPRESSION_MS);
+        map.retain(|_, expiry| *expiry > now);
+    }
+}
+
+/// One-shot suppression check for a single watcher echo: drops expired
+/// entries, then if `rel_path` has a live suppression entry, REMOVES it and
+/// returns `true`. This means each registered self-write swallows exactly
+/// ONE echo (our own write's watcher event); a subsequent EXTERNAL change to
+/// the same path is a distinct event that finds no entry and is delivered
+/// normally. Without consuming, a 5s TTL entry would also eat an external
+/// edit that lands inside the window (the external-watcher regression).
+fn consume_suppression(suppressed: &Arc<Mutex<HashMap<String, i64>>>, rel_path: &str) -> bool {
+    if let Ok(mut map) = suppressed.lock() {
+        let now = now_ms();
+        map.retain(|_, expiry| *expiry > now);
+        map.remove(rel_path).is_some()
+    } else {
+        false
+    }
+}
+
 pub(crate) fn task_join_err<E: std::fmt::Display>(err: E) -> String {
     format!("background task failed: {err}")
 }
@@ -200,13 +231,7 @@ pub(crate) fn apply_sync_delta_v2_impl(
     let mut deleted_filenames = Vec::new();
     let mut conflict_filenames = Vec::new();
 
-    let suppress_filename = |filename: &str| {
-        if let Ok(mut map) = suppressed_watcher_events.lock() {
-            let expires_at = now_ms() + WATCHER_SUPPRESSION_MS;
-            map.insert(filename.to_string(), expires_at);
-            map.retain(|_, expiry| *expiry > now_ms());
-        }
-    };
+    let suppress_filename = |filename: &str| suppress_filename(suppressed_watcher_events, filename);
 
     // Delete files
     for filename in &input.delete {
@@ -272,7 +297,7 @@ pub(crate) fn apply_sync_delta_v2_impl(
 
 /// Walk up from `path` removing empty directories until we hit `base` or
 /// a non-empty directory. Skips removal of `base` itself.
-fn prune_empty_parent_dirs(base: &Path, path: &Path) {
+pub(crate) fn prune_empty_parent_dirs(base: &Path, path: &Path) {
     let mut cursor = match path.parent() {
         Some(p) => p.to_path_buf(),
         None => return,
@@ -581,14 +606,7 @@ fn emit_fs_change(
     if !lower.ends_with(".md") && !lower.ends_with(".txt") {
         return;
     }
-    let should_suppress = if let Ok(mut map) = suppressed.lock() {
-        let now = now_ms();
-        map.retain(|_, expiry| *expiry > now);
-        map.contains_key(rel_path)
-    } else {
-        false
-    };
-    if should_suppress {
+    if consume_suppression(suppressed, rel_path) {
         return;
     }
     let _ = app.emit(
@@ -609,15 +627,25 @@ fn emit_fs_rename(
 ) {
     // Hold the lock across both checks so a concurrent retain/insert
     // can't make from/to disagree about whether the rename should be
-    // suppressed (TOCTOU between two separate `lock()` calls).
-    let (suppress_from, suppress_to) = if let Ok(mut map) = suppressed.lock() {
+    // suppressed (TOCTOU between two separate `lock()` calls). One-shot:
+    // a self-rename's echo consumes BOTH the from and to entries so a
+    // later external edit to either path is delivered normally.
+    let suppress = if let Ok(mut map) = suppressed.lock() {
         let now = now_ms();
         map.retain(|_, expiry| *expiry > now);
-        (map.contains_key(from), map.contains_key(to))
+        let has_from = map.contains_key(from);
+        let has_to = map.contains_key(to);
+        if has_from && has_to {
+            map.remove(from);
+            map.remove(to);
+            true
+        } else {
+            false
+        }
     } else {
-        (false, false)
+        false
     };
-    if suppress_from && suppress_to {
+    if suppress {
         return;
     }
     let _ = app.emit(
@@ -1379,6 +1407,43 @@ mod tests {
         let actual = env_data_dir().map(|d| d.join("notes"));
         std::env::remove_var("FUTO_NOTES_DATA_DIR");
         assert_eq!(actual, Some(expected));
+    }
+
+    #[test]
+    fn consume_suppression_is_one_shot() {
+        // A self-write registers one suppression entry. The first matching
+        // watcher echo (our own write) is swallowed; a second event for the
+        // SAME path (an external edit inside the 5s window) is delivered.
+        let suppressed: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
+        suppress_filename(&suppressed, "watch clean.md");
+
+        // First echo: suppressed (consumes the entry).
+        assert!(consume_suppression(&suppressed, "watch clean.md"));
+        // Entry is gone immediately, before TTL expiry.
+        assert!(suppressed.lock().unwrap().is_empty());
+        // Second event for the same path: delivered (not suppressed).
+        assert!(!consume_suppression(&suppressed, "watch clean.md"));
+    }
+
+    #[test]
+    fn consume_suppression_unregistered_path_is_delivered() {
+        let suppressed: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
+        suppress_filename(&suppressed, "mine.md");
+        // An event for a path we never registered is never suppressed,
+        // and it does not consume the unrelated registered entry.
+        assert!(!consume_suppression(&suppressed, "other.md"));
+        assert!(consume_suppression(&suppressed, "mine.md"));
+    }
+
+    #[test]
+    fn consume_suppression_drops_expired_entries() {
+        // Manually insert an already-expired entry; it must not suppress.
+        let suppressed: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
+        suppressed
+            .lock()
+            .unwrap()
+            .insert("stale.md".to_string(), now_ms() - 1);
+        assert!(!consume_suppression(&suppressed, "stale.md"));
     }
 
     // V1 sync tests removed — V1 protocol is dead code.

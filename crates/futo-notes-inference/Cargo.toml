@@ -41,6 +41,9 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 # Optional logging — callers can enable a subscriber.
 tracing = "0.1"
 
+# Parallel encoding across multiple ORT sessions.
+rayon = "1.11"
+
 [features]
 # Desktop default: ort downloads and statically links the matching
 # libonnxruntime automatically during `cargo build`. The standalone
@@ -63,6 +66,20 @@ load-dynamic = ["ort/load-dynamic"]
 coreml = ["ort/coreml"]
 xnnpack = ["ort/xnnpack"]
 
+[dev-dependencies]
+# Used only by the splade_bench example to chunk notes the same way the
+# Tauri migration path does, so bench numbers reflect real workload.
+futo-notes-core = { path = "../futo-notes-core" }
+walkdir = "2.5"
+
 [[example]]
 name = "embed_hello"
 path = "examples/embed_hello.rs"
+
+[[example]]
+name = "splade_hello"
+path = "examples/splade_hello.rs"
+
+[[example]]
+name = "splade_bench"
+path = "examples/splade_bench.rs"

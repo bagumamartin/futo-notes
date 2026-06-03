@@ -47,6 +47,16 @@ export function makePreview(content: string): string {
   return content.slice(0, 100).replace(/\n/g, " ");
 }
 
+/**
+ * Canonical list-level tag names for a note — lowercase, WITHOUT the leading
+ * `#`. Mirrors the Rust `futo-notes-model::note_tags` (and the `NoteMeta.tags`
+ * the `notes_scan` command returns), so optimistic cache updates produce the
+ * same tag shape as a Rust scan. `extractTags` returns `#tag`; strip it.
+ */
+export function noteTags(content: string): string[] {
+  return extractTags(content).map((t) => t.replace(/^#/, ""));
+}
+
 // ── .txt migration ────────────────────────────────────────────────────
 
 /** One-way migration: rename .txt files to .md in the notes directory. */

@@ -18,6 +18,10 @@ struct FutoNotesApp: App {
                 // sync resumes after a force-quit without re-entering it.
                 .task {
                     sync.onLivePull = { store.reload() }
+                    // Auto-push local edits: every NotesStore mutation signals
+                    // the live loop, which debounces and pushes to peers (no-op
+                    // when not connected). Mirrors Android's MainActivity wiring.
+                    store.onLocalChange = { sync.noteChanged() }
                     await sync.restoreSession(notesRoot: store.notesRoot.path)
                 }
         }

@@ -8,11 +8,10 @@ import {
   getUniqueNoteId,
   readNote as readNoteFile,
 } from './fileSystem';
-import { ensureNotesFolder, getFS, getPlatformFS } from './platform';
+import { getFS, getPlatformFS } from './platform';
 import { idLeaf } from './platform/pathSafety';
 import { pauseSyncV2, resumeSyncV2, waitForSyncIdleV2 } from './autoSyncV2';
-import { extractTags } from '$lib/rules';
-import { scanNotePreviewsWithBodies, makePreview } from './notesIndex';
+import { makePreview, noteTags, convertTxtToMd } from './notesIndex';
 import {
   searchNotes,
   extractSnippet,
@@ -24,6 +23,7 @@ import {
   getMtimeMap,
   clearSearchIndex,
 } from './searchIndex';
+import { engineQuery, engineNotify, engineStatus, engineRebuild } from './searchEngine';
 import { runPool } from './util/pool';
 import { rewriteWikilinks } from './wikilinks';
 import { refreshEmptyFolders } from './folders.svelte';
@@ -76,13 +76,31 @@ export function noteTitleFromId(id: string): string {
 export async function initNotes(onStep?: (label: string) => void): Promise<void> {
   if (initialized) return;
 
+  // Load the platform FS module (a dynamic import, not filesystem I/O —
+  // this never hangs; the documented cold-sandbox hangs were the plugin-fs
+  // *reads* below, now gone). initNotes() is itself fired un-awaited from
+  // App.svelte AFTER `initialized = true`, so nothing here gates render.
   onStep?.('initNotes: getPlatformFS');
-  await getPlatformFS(); // Initialize platform FS before any file operations
-  onStep?.('initNotes: ensureNotesFolder');
-  await ensureNotesFolder();
+  const fs = await getPlatformFS();
 
-  onStep?.('initNotes: scanNotePreviewsWithBodies');
-  const { previews, freshBodies } = await scanNotePreviewsWithBodies(getFS());
+  // Legacy one-way .txt → .md migration. The Rust scan only sees `.md`, so
+  // run it BEFORE the scan (matches the prior ordering, where it lived inside
+  // scanNotePreviewsWithBodies) so the first notesCache assignment is the
+  // single, authoritative one — no background re-scan that could clobber an
+  // optimistic mutation. It is gated by its own sentinel (a single cheap
+  // readAppData for already-migrated users) and only touches the filesystem
+  // when real `.txt` files exist; initNotes() is itself fully backgrounded
+  // relative to render, so this does not gate the shell.
+  onStep?.('initNotes: convertTxtToMd');
+  await convertTxtToMd(fs).catch((err) => console.warn('.txt migration failed:', err));
+
+  // Single IPC: Rust scans the whole vault and returns list metadata sorted
+  // mtime-desc (futo-notes-model::scan_notes), feeding notesCache with no
+  // remapping. Replaces the old plugin-fs listNoteFiles + N body reads +
+  // ensureNotesFolder() — the Rust command does notes_root() → create_dir_all
+  // itself, eliminating the iOS cold-sandbox plugin-fs hang on the note path.
+  onStep?.('initNotes: notes_scan');
+  const previews = await fs.scanNotes();
   notesCache = previews;
 
   // Hydrate the empty-folder set from disk so user-created folders that
@@ -96,7 +114,9 @@ export async function initNotes(onStep?: (label: string) => void): Promise<void>
   // searchIndexReady, but the UI can render the note list immediately.
   // Past hangs ("stuck on bootstrapSearchIndex") were not a fast-path
   // bug to optimize away — they were UI gated on background I/O.
-  searchIndexReady = bootstrapSearchIndex(freshBodies).catch((err) => {
+  // `notes_scan` returns metadata only (no bodies), so the index reads
+  // bodies itself via notes_read; Phase 2 replaces this body entirely.
+  searchIndexReady = bootstrapSearchIndex().catch((err) => {
     console.warn('Search index bootstrap failed:', err);
   });
 
@@ -209,12 +229,16 @@ async function reconcileSearchIndex(freshBodies?: Map<string, string>): Promise<
 }
 
 export async function refreshNotesFromStorage(): Promise<void> {
-  const { previews, freshBodies } = await scanNotePreviewsWithBodies(getFS());
+  // Coarse re-scan via the Rust command (one IPC) — matches today's
+  // behavior on the watcher-driven re-feed path. The watcher debounces at
+  // the OS level and core.rs collapses rename pairs, so a full re-scan per
+  // change is acceptable.
+  const previews = await getFS().scanNotes();
   notesCache = previews;
   // Serialize after any in-flight bootstrap — otherwise the bootstrap
   // pool and reconcile pool race on the same MiniSearch / mtimeMap.
   const prior = searchIndexReady ?? Promise.resolve();
-  searchIndexReady = prior.then(() => reconcileSearchIndex(freshBodies));
+  searchIndexReady = prior.then(() => reconcileSearchIndex());
   await searchIndexReady;
   void persistIndex();
   // Reconcile the empty-folder set against disk after any bulk refresh
@@ -246,7 +270,7 @@ export async function createNote(id: string, content: string, overrideMtime?: nu
     title: noteTitleFromId(id),
     preview: makePreview(content),
     modificationTime: mtime,
-    tags: extractTags(content),
+    tags: noteTags(content),
   });
   addToSearchIndex({ id, title: noteTitleFromId(id), body: content, mtime });
 
@@ -276,7 +300,7 @@ export async function updateNote(
     title: noteTitleFromId(finalId),
     preview: makePreview(content),
     modificationTime: mtime,
-    tags: extractTags(content),
+    tags: noteTags(content),
   };
   // Prefer the originalId match; if moveNote already optimistically
   // re-keyed the entry to finalId, find it there instead of pushing a
@@ -324,10 +348,13 @@ export async function rewriteWikilinksForRename(
           ...notesCache[idx],
           preview: makePreview(result.text),
           modificationTime: newMtime,
-          tags: extractTags(result.text),
+          tags: noteTags(result.text),
         };
       }
       addToSearchIndex({ id: note.id, title: noteTitleFromId(note.id), body: result.text, mtime: newMtime });
+      // This write goes through getFS() directly (not the fileSystem.ts
+      // chokepoint), so notify the Rust engine here to mirror MiniSearch.
+      void engineNotify('change', `${note.id}.md`);
     } catch (err) {
       console.warn(`[wikilink-rewrite] Failed to update ${note.id}:`, err);
     }
@@ -464,6 +491,10 @@ export async function deleteAllNotes(): Promise<void> {
     await deleteAllContent();
     notesCache = [];
     clearSearchIndex();
+    // The bulk wipe bypasses the per-note fileSystem chokepoint, so the Rust
+    // engine won't be notified file-by-file. Rescan the (now empty) vault to
+    // clear its Tantivy index in lockstep with MiniSearch.
+    void engineRebuild();
     searchIndexReady = Promise.resolve();
     void persistIndex();
   } finally {
@@ -474,6 +505,34 @@ export async function deleteAllNotes(): Promise<void> {
 export async function search(query: string): Promise<SearchResultItem[]> {
   if (!query.trim()) {
     return getAllNotes().map((note) => ({ note, snippet: null }));
+  }
+  // Prefer the Rust futo-notes-search engine (Tantivy BM25 + SPLADE) when it's
+  // reachable, has a ready keyword index, and returns hits. MiniSearch stays as
+  // the coexisting fallback (parity window) for non-Tauri, not-yet-initialized,
+  // or empty-result cases.
+  //
+  // The early return below trusts the engine's hits outright, so it is only
+  // safe when the engine is fresh. The primary guarantee comes from notifying
+  // it on every local mutation (see fileSystem.ts + rewriteWikilinksForRename)
+  // plus the watcher path for external edits. This status gate is a
+  // belt-and-suspenders: while the keyword index is still reconciling at boot,
+  // skip the engine and let MiniSearch (already current) answer.
+  const [engineHits, status] = await Promise.all([engineQuery(query), engineStatus()]);
+  if (status?.keyword.ready && engineHits && engineHits.length > 0) {
+    const results: SearchResultItem[] = [];
+    for (const hit of engineHits) {
+      const note = notesCache.find((n) => n.id === hit.noteId);
+      if (note) {
+        // The engine returns ranked note IDs, not term-level match data, so
+        // fall back to the note preview for the snippet.
+        results.push({
+          note,
+          snippet: note.preview ? [{ text: note.preview, highlight: false }] : null,
+          source: 'keyword' as const,
+        });
+      }
+    }
+    if (results.length > 0) return results;
   }
   // Bootstrap runs in the background; wait for it so results are complete
   // for the first search after launch.

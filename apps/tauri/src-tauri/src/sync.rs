@@ -13,12 +13,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::collections::HashMap;
 
-use futo_notes_sync::{ConnectedState, SyncProgress};
+use futo_notes_sync::live::{LiveFuture, LiveHandle, SyncSessionListener};
+use futo_notes_sync::{ConnectedState, SyncCounts, SyncProgress};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::core::{notes_root, CoreState};
-use crate::sync_state::{LiveTask, SyncState};
+use crate::sync_state::{SyncState, TauriTask};
 
 /// Watcher-suppression window. Mirrors `WATCHER_SUPPRESSION_MS` in core.rs
 /// (kept private there); the sync writes register each touched filename with
@@ -137,6 +138,43 @@ fn suppress_watcher(suppressed: &Arc<Mutex<HashMap<String, i64>>>, filename: &st
     if let Ok(mut map) = suppressed.lock() {
         let expires_at = futo_notes_core::files::now_ms() + WATCHER_SUPPRESSION_MS;
         map.insert(filename.to_owned(), expires_at);
+    }
+}
+
+/// Bridges the shared [`SyncSessionListener`] (called by `live::watch`) onto
+/// the Tauri `sync:live-state` event. The byte-for-byte `{live, status, ...}`
+/// payloads match the pre-Phase-3 inline emits. The rich `sync:live-synced`
+/// event (which carries the full `SyncSummary`, not just counts) is emitted
+/// inside the pull/push closure, so `on_synced` here is intentionally inert.
+struct TauriListener {
+    app: AppHandle,
+}
+
+impl SyncSessionListener for TauriListener {
+    fn on_synced(&self, _counts: SyncCounts) {
+        // Rich `sync:live-synced` is emitted in the pull/push closure.
+    }
+    fn on_connected(&self) {
+        let _ = self.app.emit(
+            "sync:live-state",
+            serde_json::json!({ "live": true, "status": "connected" }),
+        );
+    }
+    fn on_error(&self, message: String) {
+        let _ = self.app.emit(
+            "sync:live-state",
+            serde_json::json!({
+                "live": false,
+                "status": "reconnecting",
+                "message": message,
+            }),
+        );
+    }
+    fn on_stopped(&self) {
+        let _ = self.app.emit(
+            "sync:live-state",
+            serde_json::json!({ "live": false, "status": "stopped" }),
+        );
     }
 }
 
@@ -266,109 +304,98 @@ pub async fn e2ee_sync_run(
 
 // ── Live sync (SSE) ────────────────────────────────────────────────────────
 
+/// Build the gated full-cycle (`run_sync`) closure shared by the live loop's
+/// `pull` branch and the write-once `push` branch. Both run the same
+/// pull+push cycle: a fresh SSE event and a debounced local edit are just
+/// different triggers for "reconcile with the server now". Holds the sync-gate
+/// for the whole cycle (so the cursor can't regress against a manual sync),
+/// suppresses the watcher for every touched file, and emits the rich
+/// `sync:live-synced` event with the full `SyncSummary`.
+fn gated_run_sync_closure(
+    inner: Arc<tokio::sync::Mutex<Option<ConnectedState>>>,
+    sync_gate: Arc<tokio::sync::Mutex<()>>,
+    suppressed: Arc<Mutex<HashMap<String, i64>>>,
+    app: AppHandle,
+    root: PathBuf,
+) -> Box<dyn Fn() -> LiveFuture<Result<Option<SyncCounts>, String>> + Send + Sync> {
+    Box::new(move || -> LiveFuture<Result<Option<SyncCounts>, String>> {
+        // Capture owned clones so the returned future is 'static.
+        let inner = Arc::clone(&inner);
+        let sync_gate = Arc::clone(&sync_gate);
+        let suppressed = suppressed.clone();
+        let app = app.clone();
+        let root = root.clone();
+        Box::pin(async move {
+            // Gate first, then brief inner locks — same discipline as
+            // `e2ee_sync_run`, so the cursor can't regress.
+            let _gate = sync_gate.lock().await;
+            let snap = match inner.lock().await.clone() {
+                Some(s) => s,
+                None => return Ok(None),
+            };
+            // No progress UI during the live loop.
+            let progress = |_p: SyncProgress| {};
+            let pre_write = move |filename: &str| {
+                suppress_watcher(&suppressed, filename);
+            };
+            let (summary, next) = futo_notes_sync::run_sync(&snap, &root, &progress, &pre_write)
+                .await
+                .map_err(|e| e.to_string())?;
+            *inner.lock().await = Some(next);
+            let _ = app.emit("sync:live-synced", to_wire_summary(&summary));
+            Ok(Some((&summary).into()))
+        })
+    })
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn e2ee_start_live(app: AppHandle, state: State<'_, SyncState>) -> Result<(), String> {
     if !state.is_connected().await {
         return Err("E2EE not connected".to_owned());
     }
-    // Idempotent restart: tear down any prior live task first.
-    state.stop_live();
 
     let root = root_for(&app)?;
     let inner = state.inner_arc();
     let sync_gate = state.sync_gate_arc();
     let suppressed = app.state::<CoreState>().suppressed_watcher_events.clone();
 
-    let (cancel_tx, cancel_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let listener: Arc<dyn SyncSessionListener> = Arc::new(TauriListener { app: app.clone() });
 
-    let handle = futo_notes_sync::live::LiveHandle {
-        snapshot: {
-            let inner = Arc::clone(&inner);
-            Box::new(move || -> futo_notes_sync::live::LiveFuture<Option<ConnectedState>> {
+    state.start_live_with(
+        listener,
+        |listener| LiveHandle {
+            snapshot: {
                 let inner = Arc::clone(&inner);
-                Box::pin(async move { inner.lock().await.clone() })
-            })
-        },
-        pull: {
-            let inner = Arc::clone(&inner);
-            let sync_gate = Arc::clone(&sync_gate);
-            let app = app.clone();
-            let root = root.clone();
-            let suppressed = suppressed.clone();
-            Box::new(
-                move || -> futo_notes_sync::live::LiveFuture<
-                    Result<Option<futo_notes_sync::SyncCounts>, String>,
-                > {
-                    // Capture owned clones so the returned future is 'static.
+                Box::new(move || -> LiveFuture<Option<ConnectedState>> {
                     let inner = Arc::clone(&inner);
-                    let sync_gate = Arc::clone(&sync_gate);
-                    let app = app.clone();
-                    let root = root.clone();
-                    let suppressed = suppressed.clone();
-                    Box::pin(async move {
-                        // Gate first, then brief inner locks — same discipline
-                        // as `e2ee_sync_run`, so the cursor can't regress.
-                        let _gate = sync_gate.lock().await;
-                        let snap = match inner.lock().await.clone() {
-                            Some(s) => s,
-                            None => return Ok(None),
-                        };
-                        // No progress UI during the live loop.
-                        let progress = |_p: SyncProgress| {};
-                        let pre_write = move |filename: &str| {
-                            suppress_watcher(&suppressed, filename);
-                        };
-                        let (summary, next) =
-                            futo_notes_sync::run_sync(&snap, &root, &progress, &pre_write)
-                                .await
-                                .map_err(|e| e.to_string())?;
-                        *inner.lock().await = Some(next);
-                        let _ = app.emit("sync:live-synced", to_wire_summary(&summary));
-                        Ok(Some((&summary).into()))
-                    })
-                },
-            )
+                    Box::pin(async move { inner.lock().await.clone() })
+                })
+            },
+            // Both branches run the same gated full cycle; the live loop just
+            // fires `pull` on SSE events and `push` on debounced local edits.
+            pull: gated_run_sync_closure(
+                Arc::clone(&inner),
+                Arc::clone(&sync_gate),
+                suppressed.clone(),
+                app.clone(),
+                root.clone(),
+            ),
+            push: gated_run_sync_closure(
+                Arc::clone(&inner),
+                Arc::clone(&sync_gate),
+                suppressed.clone(),
+                app.clone(),
+                root.clone(),
+            ),
+            listener,
         },
-        on_connected: {
-            let app = app.clone();
-            Box::new(move || {
-                let _ = app.emit(
-                    "sync:live-state",
-                    serde_json::json!({ "live": true, "status": "connected" }),
-                );
-            })
+        |handle, cancel_rx, note_rx| {
+            TauriTask(tauri::async_runtime::spawn(async move {
+                futo_notes_sync::live::watch(handle, cancel_rx, note_rx).await;
+            }))
         },
-        on_error: {
-            let app = app.clone();
-            Box::new(move |msg: String| {
-                let _ = app.emit(
-                    "sync:live-state",
-                    serde_json::json!({
-                        "live": false,
-                        "status": "reconnecting",
-                        "message": msg,
-                    }),
-                );
-            })
-        },
-        // The rich `sync:live-synced` event is emitted inside `pull` itself.
-        on_synced: Box::new(|_c: futo_notes_sync::SyncCounts| {}),
-    };
-
-    let app2 = app.clone();
-    let join = tauri::async_runtime::spawn(async move {
-        futo_notes_sync::live::watch(handle, cancel_rx).await;
-        let _ = app2.emit(
-            "sync:live-state",
-            serde_json::json!({ "live": false, "status": "stopped" }),
-        );
-    });
-
-    state.set_live(LiveTask {
-        cancel: cancel_tx,
-        join,
-    });
+    );
     Ok(())
 }
 
@@ -376,6 +403,19 @@ pub async fn e2ee_start_live(app: AppHandle, state: State<'_, SyncState>) -> Res
 #[specta::specta]
 pub async fn e2ee_stop_live(_app: AppHandle, state: State<'_, SyncState>) -> Result<(), String> {
     state.stop_live();
+    Ok(())
+}
+
+/// Signal that a local note changed (the write-once auto-push input). The TS
+/// save path calls this; the live loop debounces and pushes the edit to peers.
+/// No-op when no live task is running (disconnected) — so this is safe to call
+/// unconditionally after every save. Replaces the desktop's
+/// `notifySavedV2 → performSync('local-save')` path with a single Rust-side
+/// debounce shared with native.
+#[tauri::command]
+#[specta::specta]
+pub async fn e2ee_note_changed(state: State<'_, SyncState>) -> Result<(), String> {
+    state.note_changed();
     Ok(())
 }
 

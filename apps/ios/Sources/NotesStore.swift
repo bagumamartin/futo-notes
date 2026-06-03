@@ -16,6 +16,12 @@ final class NotesStore: ObservableObject {
     /// Documents/futo-notes, created on init.
     let notesRoot: URL
 
+    /// Invoked after every local mutation (write/create/delete/rename/move/
+    /// createFolder) that touches the vault on disk. The app wires this to
+    /// `SyncManager.noteChanged` so a connected live session debounces and
+    /// auto-pushes the edit to peers. Mirrors Android's `NotesStore.onLocalChange`.
+    var onLocalChange: (() -> Void)?
+
     /// The Rust-owned note vault. The single source of truth for the rules.
     private let core: NoteStore
 
@@ -78,6 +84,7 @@ final class NotesStore: ObservableObject {
             } else {
                 reload()
             }
+            onLocalChange?()
         } catch {
             print("write failed for \(id): \(error)")
         }
@@ -89,6 +96,7 @@ final class NotesStore: ObservableObject {
         do {
             let id = try core.createNote(title: title, folder: folder)
             reload()
+            onLocalChange?()
             return id
         } catch {
             print("createNote failed: \(error)")
@@ -97,7 +105,7 @@ final class NotesStore: ObservableObject {
     }
 
     func delete(_ id: String) {
-        do { try core.delete(id: id) } catch { print("delete failed for \(id): \(error)") }
+        do { try core.delete(id: id); onLocalChange?() } catch { print("delete failed for \(id): \(error)") }
         reload()
     }
 
@@ -107,6 +115,7 @@ final class NotesStore: ObservableObject {
         do {
             let finalId = try core.rename(oldId: oldId, newId: newId)
             reload()
+            onLocalChange?()
             return finalId
         } catch {
             print("rename failed \(oldId) -> \(newId): \(error)")
@@ -123,6 +132,7 @@ final class NotesStore: ObservableObject {
         do {
             let finalId = try core.moveNote(id: id, folder: folder)
             reload()
+            onLocalChange?()
             return finalId
         } catch {
             print("moveNote failed \(id) -> \(folder): \(error)")
@@ -136,6 +146,7 @@ final class NotesStore: ObservableObject {
         do {
             _ = try core.createFolder(path: path)
             reload()
+            onLocalChange?()
         } catch {
             print("createFolder failed for \(path): \(error)")
         }

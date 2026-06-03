@@ -17,9 +17,13 @@
 
 mod download;
 mod embedder;
+mod splade_encoder;
 
 pub use download::{download_to, verify_sha256, DownloadTarget};
 pub use embedder::{Embedder, Error, Result};
+pub use splade_encoder::{
+    tokenize_only_query, SpladeDocEncoder, SpladeSparseVec, SPLADE_MAX_SEQ_LEN, SPLADE_VOCAB_SIZE,
+};
 
 /// Identifier of the starter model. Keep this in a central place so UI +
 /// download code + indexer all agree.
@@ -47,3 +51,21 @@ pub const NOMIC_V15_MODEL_URL: &str =
 /// Hugging Face URL for the matching tokenizer.
 pub const NOMIC_V15_TOKENIZER_URL: &str =
     "https://huggingface.co/nomic-ai/nomic-embed-text-v1.5/resolve/main/tokenizer.json";
+
+// ---------------------------------------------------------------------------
+// SPLADE — inference-free learned sparse retrieval (OpenSearch v3-distill)
+// ---------------------------------------------------------------------------
+
+/// Model identifier for the SPLADE doc encoder. Apache 2.0 license, ~67M
+/// params (DistilBERT base), inference-free at query time.
+pub const SPLADE_V3_DISTILL_MODEL_ID: &str = "opensearch-neural-sparse-encoding-doc-v3-distill";
+
+/// Hugging Face URL for the ONNX export of the SPLADE doc encoder. The repo
+/// ships safetensors by default; the `onnx/` subdirectory contains the
+/// exported ONNX file.
+pub const SPLADE_V3_DISTILL_MODEL_URL: &str =
+    "https://huggingface.co/opensearch-project/opensearch-neural-sparse-encoding-doc-v3-distill/resolve/main/onnx/model.onnx";
+
+/// Hugging Face URL for the matching WordPiece tokenizer.
+pub const SPLADE_V3_DISTILL_TOKENIZER_URL: &str =
+    "https://huggingface.co/opensearch-project/opensearch-neural-sparse-encoding-doc-v3-distill/resolve/main/tokenizer.json";
