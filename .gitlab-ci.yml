@@ -196,6 +196,7 @@ test:
     - pnpm run lint:platform
     - pnpm exec vitest run --silent=passed-only
     - pnpm --filter @futo-notes/shared exec vitest run --silent=passed-only
+    - pnpm --filter @futo-notes/editor exec vitest run --silent=passed-only
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_MERGE_REQUEST_IID
@@ -255,7 +256,11 @@ test:rust:
     - !reference [.setup-rust, script]
     - node scripts/fetch-ort-linux.mjs
     - mkdir -p dist
-    - cd apps/tauri/src-tauri && cargo test
+    # Whole workspace: tauri crate + the new core crates (model conformance +
+    # crud parity, index, sync). futo-notes-sync's server_integration / sse_live
+    # tests are #[ignore]'d (gated on FUTO_TEST_SERVER) and inference's embedder
+    # tests skip without FUTO_NOTES_INFERENCE_TEST_MODEL — so this stays offline.
+    - cargo test --workspace
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_MERGE_REQUEST_IID
@@ -320,6 +325,7 @@ test:desktop-smoke:
         - apps/tauri/**/*
         - src/**/*
         - packages/shared/**/*
+        - packages/editor/**/*
 
 test:cross-platform-sync:
   stage: test
@@ -370,6 +376,7 @@ test:cross-platform-sync:
         - src/**/*
         - crates/**/*
         - packages/shared/**/*
+        - packages/editor/**/*
         - tests/cross-platform-sync.mjs
         - tests/lib/**
 
@@ -462,6 +469,7 @@ test:cross-platform-sync:android:
         - src/**/*
         - crates/**/*
         - packages/shared/**/*
+        - packages/editor/**/*
         - tests/cross-platform-sync.mjs
         - tests/lib/**
 
@@ -705,6 +713,92 @@ build:macos:
     expire_in: 4 weeks
   rules:
     - if: $CI_COMMIT_TAG
+
+# ─────────────────────────────────────────────────────────────
+# Native app shells (Compose / SwiftUI) — NOT Tauri. Same Rust core
+# (futo-notes-ffi via UniFFI) + the embedded editor.html bundle. These are
+# build-only verification jobs (no signing, no device) that prove the native
+# spikes still compile. They are intentionally NOT wired into release:gate /
+# release — the shipping path is still the Tauri apps. They run on MRs that
+# touch native/shared code and on default-branch pushes, to keep main green.
+# ─────────────────────────────────────────────────────────────
+
+build:android-native:
+  stage: build
+  needs: []
+  image: gitlab.futo.org:5050/futo-notes/futo-notes/ci/android:latest
+  cache:
+    - !reference [.cache-pnpm, cache]
+    - !reference [.cache-cargo-tauri, cache]
+  variables:
+    ANDROID_HOME: /opt/android-sdk
+    ANDROID_SDK_ROOT: /opt/android-sdk
+    JAVA_HOME: /opt/jdk-21
+    NDK_HOME: /opt/android-sdk/ndk/27.0.12077973
+    # scripts/build-rust-android.sh requires ANDROID_NDK_HOME specifically
+    # (cargo-ndk also honors it); the image only exports NDK_HOME.
+    ANDROID_NDK_HOME: /opt/android-sdk/ndk/27.0.12077973
+  script:
+    - export PATH="$JAVA_HOME/bin:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+    # Compose needs SDK platform 34 + build-tools; install if the image lacks them.
+    - yes | sdkmanager "platforms;android-34" "build-tools;34.0.0" >/dev/null 2>&1 || true
+    - pnpm install --frozen-lockfile
+    - !reference [.setup-rust, script]
+    # Android Rust targets + cargo-ndk for the per-ABI .so build.
+    - rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
+    - cargo binstall cargo-ndk --no-confirm --locked || cargo install cargo-ndk --locked
+    # Shared Rust FFI (.so per ABI) + UniFFI Kotlin bindings.
+    - bash scripts/build-rust-android.sh
+    # Build the embedded editor bundle and stage it into the app assets
+    # (the SAME single editor.html iOS bundles).
+    - pnpm exec vite build --config vite.editor.config.ts
+    - mkdir -p apps/android/app/src/main/assets
+    - cp apps/ios/Resources/editor.html apps/android/app/src/main/assets/editor.html
+    # Assemble the debug APK (no device — assemble, not install).
+    - cd apps/android && ./gradlew --no-daemon :app:assembleDebug
+  after_script:
+    - find apps/android/app/build/outputs/apk -name "*.apk" -type f 2>/dev/null || true
+  artifacts:
+    paths:
+      - apps/android/app/build/outputs/apk/**/*.apk
+    expire_in: 1 week
+  timeout: 30m
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+      changes: &native-android-changes
+        - apps/android/**/*
+        - crates/**/*
+        - packages/editor/**/*
+        - editor.html
+        - vite.editor.config.ts
+        - scripts/build-rust-android.sh
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *native-android-changes
+
+# Simulator build on the macscript runner via Cirrus (see .cirrus.yml,
+# task buildFutoNotesIOSNative). Unsigned, build-only — no secure files needed.
+build:ios-native:
+  stage: build
+  needs: []
+  tags:
+    - macscript
+  variables:
+    GIT_STRATEGY: clone
+  before_script:
+    - env | grep -E '^(CI_)' > .cienv
+  script:
+    - cirrus run buildFutoNotesIOSNative --artifacts-dir . --env-file .cienv
+  rules:
+    - if: $CI_MERGE_REQUEST_IID
+      changes: &native-ios-changes
+        - apps/ios/**/*
+        - crates/**/*
+        - packages/editor/**/*
+        - editor.html
+        - vite.editor.config.ts
+        - scripts/build-rust-ios.sh
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *native-ios-changes
 
 # ─────────────────────────────────────────────────────────────
 # Windows build (Proxmox VM)
