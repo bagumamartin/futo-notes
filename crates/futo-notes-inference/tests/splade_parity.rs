@@ -118,3 +118,105 @@ fn doc_encode_smoke() {
         "doc encoder produced non-positive values"
     );
 }
+
+/// Regression: a single very large note chunks into thousands of sequences. The
+/// indexer flattens all chunks of a note-batch into one `encode_batch`, which
+/// used to feed them all to one ORT `run()` — the `[N, seq, vocab]` logits
+/// tensor then demanded hundreds of GB and OOM-crashed the session (hit in real
+/// use by a 3 MB note). `encode_batch` now sub-batches the dynamic path; here we
+/// hand it more sequences than the per-run cap and assert it returns one vector
+/// per input without crashing.
+#[test]
+fn doc_encode_large_batch_subbatches() {
+    let (tp, mp) = match (tokenizer_path(), model_path()) {
+        (Some(t), Some(m)) if t.exists() && m.exists() => (t, m),
+        _ => {
+            skip(
+                "doc_encode_large_batch_subbatches",
+                "set SPLADE_TOKENIZER_PATH and SPLADE_MODEL_PATH to run this",
+            );
+            return;
+        }
+    };
+
+    let mut enc = SpladeDocEncoder::load(&mp, &tp).expect("load encoder");
+    // 200 sequences — well above the internal MAX_SEQS_PER_RUN cap (32) — so the
+    // dynamic path must split across several ORT runs and concatenate.
+    let owned: Vec<String> = (0..200)
+        .map(|i| format!("chunk number {i} about war, peace, and quiet reflection"))
+        .collect();
+    let refs: Vec<&str> = owned.iter().map(|s| s.as_str()).collect();
+    let out = enc.encode_batch(&refs).expect("large batch encodes");
+    assert_eq!(out.len(), refs.len(), "one sparse vec per input chunk");
+    assert!(out.iter().all(|v| v.nnz() > 0), "every chunk should activate some terms");
+}
+
+/// Equivalence: a pooling-fused model (output `pooled [batch, vocab]`, produced
+/// by `scripts/fuse-splade-pool.py`) must yield the same sparse vectors as the
+/// original un-fused `logits` model pooled in Rust. This is the parity gate for
+/// moving the activation + masked max-pool into the ONNX graph. Gated on
+/// `SPLADE_POOLED_MODEL_PATH` (set it to a fused model; reuses the same
+/// tokenizer as the base model).
+#[test]
+fn fused_model_matches_unfused() {
+    let (tp, mp) = match (tokenizer_path(), model_path()) {
+        (Some(t), Some(m)) if t.exists() && m.exists() => (t, m),
+        _ => {
+            skip(
+                "fused_model_matches_unfused",
+                "set SPLADE_TOKENIZER_PATH and SPLADE_MODEL_PATH to run this",
+            );
+            return;
+        }
+    };
+    let fused = match std::env::var("SPLADE_POOLED_MODEL_PATH").ok().map(PathBuf::from) {
+        Some(p) if p.exists() => p,
+        _ => {
+            skip(
+                "fused_model_matches_unfused",
+                "set SPLADE_POOLED_MODEL_PATH to a pooling-fused model to run this",
+            );
+            return;
+        }
+    };
+
+    let mut base = SpladeDocEncoder::load(&mp, &tp).expect("load base (un-fused) encoder");
+    let mut pooled = SpladeDocEncoder::load(&fused, &tp).expect("load fused encoder");
+
+    // Same arithmetic in both paths (fp32 relu/max/log), so these should agree
+    // to fp32 rounding. Allow a small relative tolerance for op-order slack.
+    let tol = |x: f32, y: f32| (x - y).abs() <= 1e-4 * x.abs().max(1.0);
+
+    // Single encodes: no padding (mask all-ones).
+    for t in [
+        "Barton Hills apartment hunt notes",
+        "audio streaming subscription service like Spotify or Pandora",
+        "overcoming self-criticism and perfectionism in daily work",
+        "",
+    ] {
+        let a = base.encode_document(t).expect("base encode");
+        let b = pooled.encode_document(t).expect("fused encode");
+        assert_eq!(a.indices, b.indices, "indices differ for {t:?}");
+        assert_eq!(a.values.len(), b.values.len(), "nnz differs for {t:?}");
+        for (i, (x, y)) in a.values.iter().zip(b.values.iter()).enumerate() {
+            assert!(tol(*x, *y), "value {i} differs for {t:?}: base={x} fused={y}");
+        }
+    }
+
+    // Batched encode of unequal-length inputs exercises padding + the masked
+    // max-pool in the graph against the Rust mask-skipping loop.
+    let refs = vec![
+        "short note",
+        "a considerably longer note about audio streaming, music subscriptions, and internet radio services",
+    ];
+    let ba = base.encode_batch(&refs).expect("base batch");
+    let bb = pooled.encode_batch(&refs).expect("fused batch");
+    assert_eq!(ba.len(), bb.len());
+    for (j, (va, vb)) in ba.iter().zip(bb.iter()).enumerate() {
+        assert_eq!(va.indices, vb.indices, "batch row {j} indices differ");
+        assert_eq!(va.values.len(), vb.values.len(), "batch row {j} nnz differs");
+        for (x, y) in va.values.iter().zip(vb.values.iter()) {
+            assert!(tol(*x, *y), "batch row {j} value differs: base={x} fused={y}");
+        }
+    }
+}

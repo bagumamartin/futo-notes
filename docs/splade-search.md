@@ -72,10 +72,52 @@ Takeaway: **fewer, larger fp16/fp32 regions beat many small ones when targeting 
 
 `SpladeStatus` gained a `compiling: bool` field. The indexer sets it to `true` before `SpladeDocEncoder::load` and clears it after, emitting a `search:status` event each time. `SearchIndexIndicator.svelte` shows "Preparing model…" while `compiling` is true so users don't see a frozen "0 / N" during the compile.
 
+## Pooled output contract
+
+The upstream `fill-mask` export emits `logits [batch, seq, vocab]` (vocab =
+30522) and the Rust encoder pooled it on the CPU: `relu → masked max over seq →
+log(1 + log(1 + x))`. `scripts/fuse-splade-pool.py` moves that tail into the
+ONNX graph, so the model now outputs `pooled [batch, vocab]` directly.
+
+Why (and why not):
+- **GPU-ready — the main reason**: a small pooled output is the prerequisite for
+  an efficient GPU copy-back if/when a CUDA/DirectML EP lands — without it, you'd
+  copy the full `[N, seq, 30522]` logits back over PCIe every run.
+- **Clean output contract**: the model hands back `[batch, 30522]` (~120 KB/doc
+  fp32), not `[batch, seq, 30522]`. The dense per-token tensor is gone.
+- **It does NOT speed up CPU — it's slightly slower.** Measured ~8% *slower* on
+  Linux CPU int8 (9.5 vs 10.3 notes/s; `splade_bench`, 60 notes, threads=4). The
+  Rust pool was already cheap: it reads ORT's output via a zero-copy view and
+  applies `log(1+log(1+x))` only to the few hundred surviving nonzeros, whereas
+  the graph runs `Relu`+`Mul` over the full `[N, seq, 30522]` and `Log` over the
+  full `[N, 30522]` — strictly more work. So **bundle the fused model only where
+  a GPU EP is active; keep the un-fused model on CPU-only platforms.** The
+  encoder auto-detects either output, so this is a per-platform model-bundling
+  choice, not a code change.
+
+It also does **not** remove the need to sub-batch (`MAX_SEQS_PER_RUN = 32`): the
+`[N, seq, vocab]` tensor still exists as an internal transient feeding the
+`ReduceMax`, so a giant note flattened into one run can still blow up memory.
+
+The encoder auto-detects the contract: it uses `pooled` when the model exposes
+it, else pools dense `logits` on the CPU. So fused and un-fused models both work
+(e.g. a not-yet-refused CoreML fp16 model keeps using the CPU fallback).
+Parity is gated by the `fused_model_matches_unfused` test in
+`crates/futo-notes-inference/tests/splade_parity.rs` (set `SPLADE_POOLED_MODEL_PATH`).
+
+**Build integration:** the canonical pipeline should run the fusion after export.
+When `build-splade-onnx.py` is brought into this branch, apply
+`fuse-splade-pool.py` to the fp32 graph right after `main_export` so every
+downstream variant (int8 dynamic, fp32 static, fp16) inherits the pooled output;
+the fp32-static `update_inputs_outputs_dims` call then maps `{"pooled": [1, 30522]}`
+instead of `{"logits": [1, 128, 30522]}`. Until then, run it standalone against
+the per-platform `gen/{linux,android,apple}/splade-model.onnx`.
+
 ## Files
 
 **New**
 - `apps/tauri/src-tauri/src/search/{mod,indexer,splade_scorer,tantivy_indices}.rs` — the whole subsystem
+- `scripts/fuse-splade-pool.py` — graph surgery (onnx-only): appends the activation + masked max-pool to the encoder so it outputs `pooled [batch, vocab]` instead of dense `logits [batch, seq, vocab]`. Idempotent; works on the int8/fp32/fp16 variants. Run it after export (see "Pooled output contract")
 - `scripts/patch-fp16-casts.py` — graph surgery, idempotent
 - `scripts/build-splade-onnx-ort.py` — alternative export using ORT's converter (kept for reference)
 - `scripts/build-splade-onnx-minblock.py` — alternative export with shrunk block_list (kept for reference)
@@ -84,7 +126,7 @@ Takeaway: **fewer, larger fp16/fp32 regions beat many small ones when targeting 
 
 **Changed**
 - `scripts/build-splade-onnx.py` — runs `patch-fp16-casts.py` as step 4c after the fp16 conversion
-- `crates/futo-notes-inference/src/splade_encoder.rs` — default `FUTO_COREML_UNITS=ane`
+- `crates/futo-notes-inference/src/splade_encoder.rs` — default `FUTO_COREML_UNITS=ane`; reads a `pooled [batch, vocab]` model output when present, else falls back to pooling dense `logits` on the CPU (see "Pooled output contract")
 - `apps/tauri/src-tauri/gen/apple/assets/splade-model-fp16.onnx` — replaced with patched version
 
 **Removed**

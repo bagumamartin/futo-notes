@@ -36,6 +36,16 @@ pub const SPLADE_MAX_SEQ_LEN: usize = 512;
 /// many vocab terms, so the sparse vector lives in this space.
 pub const SPLADE_VOCAB_SIZE: usize = 30522;
 
+/// Hard cap on sequences fed to a single ORT `run()` on the dynamic-shape
+/// path. The MLM head's logits tensor is `N * seq_len * SPLADE_VOCAB_SIZE * 4`
+/// bytes — at seq=512 that's ~62 MB *per sequence*. A caller that flattens all
+/// chunks of a very large note (e.g. a 3 MB note → thousands of chunks) into
+/// one `encode_batch` would otherwise ask ORT for a single multi-hundred-GB
+/// allocation and OOM-crash the session. We sub-batch to keep peak memory
+/// bounded (~32 × 512 × 30522 × 4 ≈ 2 GB worst case, far less for typical short
+/// chunks). The fixed-shape (CoreML/ANE) path is already one-at-a-time.
+const MAX_SEQS_PER_RUN: usize = 32;
+
 /// A sparse vector in [`SPLADE_VOCAB_SIZE`]-d vocab space. Indices are sorted
 /// ascending so we can score against the index by linear merge.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -229,6 +239,18 @@ impl SpladeDocEncoder {
             }
             return Ok(out);
         }
+
+        // Default dynamic path: sub-batch by sequence count so one caller can't
+        // trigger an unbounded ORT allocation (see `MAX_SEQS_PER_RUN`). For the
+        // common case (a handful of chunks) this is a single run; only large
+        // notes split across multiple runs.
+        if texts.len() > MAX_SEQS_PER_RUN {
+            let mut out = Vec::with_capacity(texts.len());
+            for window in texts.chunks(MAX_SEQS_PER_RUN) {
+                out.extend(self.encode_dynamic_batch(window)?);
+            }
+            return Ok(out);
+        }
         self.encode_dynamic_batch(texts)
     }
 
@@ -259,30 +281,55 @@ impl SpladeDocEncoder {
         ])?;
         let ort_ms = t_ort_start.elapsed().as_millis();
 
-        // SPLADE-family ONNX exports name the MLM logits output `logits`.
-        let logits = outputs.get("logits").ok_or(Error::BadModelOutput)?;
-        let (out_shape, data) = logits.try_extract_tensor::<f32>()?;
-        if out_shape.len() != 3 {
-            return Err(Error::Shape(format!(
-                "expected [batch, seq, vocab] logits, got {out_shape:?}"
-            )));
-        }
-        let out_batch = out_shape[0] as usize;
-        let out_seq = out_shape[1] as usize;
-        let vocab = out_shape[2] as usize;
-        if out_batch != batch || out_seq != seq_len {
-            return Err(Error::Shape(format!(
-                "batch/seq mismatch: input ({batch}, {seq_len}) vs output ({out_batch}, {out_seq})"
-            )));
-        }
-        if vocab != SPLADE_VOCAB_SIZE {
-            return Err(Error::Shape(format!(
-                "expected vocab {SPLADE_VOCAB_SIZE}, model returned {vocab}"
-            )));
-        }
-
         let t_pool_start = std::time::Instant::now();
-        let pooled = splade_pool(data, &attention_mask, batch, seq_len, vocab);
+        // Pooling-fused models (see `scripts/fuse-splade-pool.py`) emit a dense
+        // `pooled` output of shape [batch, vocab] — the masked max-pool +
+        // activation already applied in-graph. Older un-fused exports emit raw
+        // `logits` [batch, seq, vocab] and we pool here on the CPU.
+        let pooled = if let Some(pooled_out) = outputs.get("pooled") {
+            let (out_shape, data) = pooled_out.try_extract_tensor::<f32>()?;
+            if out_shape.len() != 2 {
+                return Err(Error::Shape(format!(
+                    "expected [batch, vocab] pooled, got {out_shape:?}"
+                )));
+            }
+            let out_batch = out_shape[0] as usize;
+            let vocab = out_shape[1] as usize;
+            if out_batch != batch {
+                return Err(Error::Shape(format!(
+                    "batch mismatch: input {batch} vs pooled output {out_batch}"
+                )));
+            }
+            if vocab != SPLADE_VOCAB_SIZE {
+                return Err(Error::Shape(format!(
+                    "expected vocab {SPLADE_VOCAB_SIZE}, model returned {vocab}"
+                )));
+            }
+            sparse_from_pooled(data, batch, vocab)
+        } else {
+            // SPLADE-family ONNX exports name the MLM logits output `logits`.
+            let logits = outputs.get("logits").ok_or(Error::BadModelOutput)?;
+            let (out_shape, data) = logits.try_extract_tensor::<f32>()?;
+            if out_shape.len() != 3 {
+                return Err(Error::Shape(format!(
+                    "expected [batch, seq, vocab] logits, got {out_shape:?}"
+                )));
+            }
+            let out_batch = out_shape[0] as usize;
+            let out_seq = out_shape[1] as usize;
+            let vocab = out_shape[2] as usize;
+            if out_batch != batch || out_seq != seq_len {
+                return Err(Error::Shape(format!(
+                    "batch/seq mismatch: input ({batch}, {seq_len}) vs output ({out_batch}, {out_seq})"
+                )));
+            }
+            if vocab != SPLADE_VOCAB_SIZE {
+                return Err(Error::Shape(format!(
+                    "expected vocab {SPLADE_VOCAB_SIZE}, model returned {vocab}"
+                )));
+            }
+            splade_pool(data, &attention_mask, batch, seq_len, vocab)
+        };
         let pool_ms = t_pool_start.elapsed().as_millis();
         if std::env::var("FUTO_SPLADE_TIMING").is_ok() {
             eprintln!("[splade timing] batch={batch} seq={seq_len} tok_ms={tok_ms} ort_ms={ort_ms} pool_ms={pool_ms}");
@@ -305,10 +352,16 @@ impl SpladeDocEncoder {
             "attention_mask" => TensorRef::from_array_view((shape, attention_mask.as_slice()))?,
         ])?;
         let ort_ms = t_ort_start.elapsed().as_millis();
-        let logits = outputs.get("logits").ok_or(Error::BadModelOutput)?;
-        let (out_shape, data) = logits.try_extract_tensor::<f32>()?;
-        let vocab = out_shape[2] as usize;
-        let pooled = splade_pool(data, &attention_mask, 1, seq_len, vocab);
+        let pooled = if let Some(pooled_out) = outputs.get("pooled") {
+            let (out_shape, data) = pooled_out.try_extract_tensor::<f32>()?;
+            let vocab = out_shape[1] as usize;
+            sparse_from_pooled(data, 1, vocab)
+        } else {
+            let logits = outputs.get("logits").ok_or(Error::BadModelOutput)?;
+            let (out_shape, data) = logits.try_extract_tensor::<f32>()?;
+            let vocab = out_shape[2] as usize;
+            splade_pool(data, &attention_mask, 1, seq_len, vocab)
+        };
         if std::env::var("FUTO_SPLADE_TIMING").is_ok() {
             eprintln!("[splade timing] batch1 seq={seq_len} ort_ms={ort_ms}");
         }
@@ -346,6 +399,28 @@ pub fn tokenize_only_query(tokenizer: &Tokenizer, query: &str) -> Result<SpladeS
         indices: ids,
         values,
     })
+}
+
+/// Extract per-row sparse vectors from a dense `[batch, vocab]` pooled tensor,
+/// as produced by a pooling-fused model (`scripts/fuse-splade-pool.py`) whose
+/// graph already applied `log(1 + log(1 + relu(x)))` + masked max-pool. Keeps
+/// strictly-positive entries with indices ascending — identical output contract
+/// to [`splade_pool`], minus the CPU pooling work.
+fn sparse_from_pooled(data: &[f32], batch: usize, vocab: usize) -> Vec<SpladeSparseVec> {
+    let mut out = Vec::with_capacity(batch);
+    for b in 0..batch {
+        let row = &data[b * vocab..(b + 1) * vocab];
+        let mut indices = Vec::new();
+        let mut values = Vec::new();
+        for (i, &v) in row.iter().enumerate() {
+            if v > 0.0 {
+                indices.push(i as u32);
+                values.push(v);
+            }
+        }
+        out.push(SpladeSparseVec { indices, values });
+    }
+    out
 }
 
 /// Apply SPLADE-v3-distill's activation `log(1 + log(1 + relu(x)))` to MLM
@@ -433,6 +508,20 @@ mod tests {
         // Only vocab 0 is nonzero; vocab 1 was only seen in the masked-out token.
         assert_eq!(out[0].nnz(), 1);
         assert_eq!(out[0].indices, vec![0]);
+    }
+
+    #[test]
+    fn sparse_from_pooled_keeps_positive_ascending() {
+        // batch=2, vocab=3. Mirrors the tail of splade_pool: keep v>0, indices
+        // ascending, values passed through verbatim (already activated in-graph).
+        // Row 0: [0.0, 1.5, 0.0] → idx [1]. Row 1: [2.0, 0.0, 0.5] → idx [0, 2].
+        let data = vec![0.0, 1.5, 0.0, 2.0, 0.0, 0.5];
+        let out = sparse_from_pooled(&data, 2, 3);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].indices, vec![1]);
+        assert_eq!(out[0].values, vec![1.5]);
+        assert_eq!(out[1].indices, vec![0, 2]);
+        assert_eq!(out[1].values, vec![2.0, 0.5]);
     }
 
     #[test]
