@@ -112,6 +112,23 @@ node scripts/cdp-invoke.mjs \
 
 First call downloads the model (~35 MB + tokenizer) to the app data dir; returns `{ loadMs, embedMs, dims, firstEight, modelPath }`.
 
+## Behavioral Spec — Source of Truth
+
+`docs/spec/` is the source of truth for **what the app should do**, by surface
+(editor, list, nav, search, settings, sync, plus cross-cutting `app.md`). It
+spans all three apps — Tauri desktop, native iOS, native Android — so a
+requirement exists in one place even when a platform doesn't satisfy it yet.
+
+- **Before** changing behavior in an area, read `docs/spec/<area>.md` so you
+  don't break an existing requirement.
+- **After** establishing or changing a behavior, add or update the line.
+- A known missing/divergent behavior is recorded as a `> **Gap:**` note — surface
+  these when relevant; don't silently leave them undocumented.
+
+This is the behavioral layer. It sits above `tests/conformance/*.json` (TS↔Rust
+rule parity) and `markdown-spec/cases/*.yaml` (editor decoration/cursor
+fixtures) — reference those, don't duplicate them.
+
 ## Key Constraints
 
 - **CRITICAL: never gate UI render on filesystem I/O.** `App.svelte` flips `initialized = true` synchronously; theme, prefs, notes, and the search index all load in the background and apply reactively. Past hangs (`bootstrapSearchIndex`, `scanNotePreviewsWithBodies`, `loadPreferences`, even `getPlatformFS`) all came from awaiting something — anything — before flipping `initialized`. iOS `@tauri-apps/plugin-fs` reads (`readTextFile`, `exists`) can hang indefinitely on cold sandboxes; debug builds hit this constantly because they have a separate sandbox (`com.futo.notes.dev` → `~/Documents/fake-notes`) that's frequently fresh/empty. If you find yourself adding `await` before `initialized = true` to "make sure X is ready before render", you are about to reintroduce the bug. Render the shell with empty state; let `$state` updates propagate.

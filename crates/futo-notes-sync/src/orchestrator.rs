@@ -306,7 +306,7 @@ async fn wrap_blocking(
         .expect("wrap_vault_key task panicked")
 }
 
-fn build_client(snapshot: &ConnectedState) -> Result<E2eeClient, SyncErrorKind> {
+pub(crate) fn build_client(snapshot: &ConnectedState) -> Result<E2eeClient, SyncErrorKind> {
     let mut c = E2eeClient::new(&snapshot.base_url).map_err(SyncErrorKind::http)?;
     c.set_token(&snapshot.token);
     Ok(c)
@@ -1070,7 +1070,7 @@ impl SyncErrorKind {
         SyncErrorKind::Crypto(format!("{e}"))
     }
 
-    fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         match self {
             SyncErrorKind::Http(s)
             | SyncErrorKind::Crypto(s)

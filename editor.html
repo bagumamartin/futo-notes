@@ -44,14 +44,24 @@
 
     #editor {
       position: absolute;
-      inset: 0;                  /* fill the web view */
+      inset: 0;                  /* fill the web view: a DEFINITE height */
     }
 
-    /* Fixed height = the viewport. Using dvh (not 100% of a parent) avoids
-     * depending on the Svelte wrapper's height chain. This is what enables
-     * CM's internal scroller. */
+    /* MarkdownEditor.svelte mounts a single wrapper <div> inside #editor;
+     * carry #editor's definite height down through it so .cm-editor can
+     * resolve a percentage height. */
+    #editor > :first-child {
+      height: 100% !important;
+    }
+
+    /* Fixed height enables CM's internal scroller. We anchor to a definite
+     * height CHAIN (#editor is absolute inset:0) rather than viewport units:
+     * Android System WebView resolves 100dvh/100vh to 0 here (while
+     * innerHeight/clientHeight are correct), collapsing the editor to 0px and
+     * painting blank. 100% off the definite chain works on both WKWebView and
+     * Android WebView. */
     .cm-editor {
-      height: 100dvh !important;
+      height: 100% !important;
     }
 
     /* CM's own scroller is the scroll container (vertical), with momentum. */
@@ -70,11 +80,11 @@
       padding-top: 14px !important;
       padding-bottom: var(--futo-edit-pad-bottom) !important;
       box-sizing: border-box !important;
-      /* dvh (viewport-relative), NOT 100% — for an EMPTY doc the scroller has
-       * no definite height to resolve a percentage against, so 100% collapses
-       * and taps in the blank area miss the contenteditable (no caret, no
-       * focus). dvh always resolves, so the whole surface is tappable. */
-      min-height: 100dvh !important;
+      /* Fill the scroller so an EMPTY note is fully tappable. The definite
+       * height chain above (#editor → wrapper → .cm-editor → .cm-scroller)
+       * gives the scroller a resolvable height, so 100% no longer collapses —
+       * and unlike 100dvh it isn't zeroed by Android WebView. */
+      min-height: 100% !important;
     }
   </style>
 </head>

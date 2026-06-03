@@ -47,9 +47,14 @@ echo "==> Building host lib (for binding generation metadata)"
 cargo build -p futo-notes-ffi
 
 echo "==> Generating Kotlin bindings"
+# Host dylib extension differs by OS: macOS .dylib, Linux .so.
+case "$(uname -s)" in
+  Darwin) HOST_LIB="target/debug/libfuto_notes_ffi.dylib" ;;
+  *)      HOST_LIB="target/debug/libfuto_notes_ffi.so" ;;
+esac
 rm -rf "$KOTLIN_OUT/uniffi"; mkdir -p "$KOTLIN_OUT"
 cargo run -p futo-notes-ffi --bin uniffi-bindgen -- generate \
-  --library target/debug/libfuto_notes_ffi.dylib \
+  --library "$HOST_LIB" \
   --language kotlin \
   --out-dir "$KOTLIN_OUT"
 

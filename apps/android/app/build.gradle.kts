@@ -33,6 +33,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     // libfuto_notes_ffi.so per-ABI is staged by scripts/build-rust-android.sh.
     // editor.html is staged into src/main/assets by the same flow (see README).
@@ -45,6 +46,9 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
+    // View-based Material Components: supplies the app's manifest theme
+    // (Theme.Material3.DayNight.NoActionBar) used as the Activity window theme.
+    implementation("com.google.android.material:material:1.12.0")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.navigation:navigation-compose:2.8.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.5")

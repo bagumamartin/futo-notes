@@ -1,0 +1,60 @@
+# Sync — Spec
+
+E2EE sync. **All sync logic lives in the Rust `SyncClient`**; shells only drive
+it (`SyncManager` on native, `syncServiceE2ee` + coordinator on desktop). The
+client uploads opaque encrypted blobs — note content is encrypted before upload.
+
+## Connect / run
+
+- Connecting requires a server URL + password; a successful connect auto-runs a
+  first sync. → SyncScreen.kt
+- Once connected, the server URL is locked. The user can "Sync now" or
+  "Disconnect". → SyncScreen.kt
+- Errors surface inline; a progress indicator shows while a sync is busy.
+- An edit made on one device appears on another device after a sync cycle.
+
+## Live sync (SSE)
+
+- After connecting, the client opens the server's SSE stream
+  (`GET /api/sync/events`) and pulls automatically on every `ready`/`change`
+  event, so a remote edit appears **without a manual "Sync now"**. A "● Live"
+  indicator shows while the stream is connected. → futo-notes-sync `live::watch`,
+  `SyncClient::start_live`, SyncScreen.kt
+- The `change` event is a doorbell only (`{collectionId, currentVersion}`, no
+  content); the client always pulls from its persisted `max_version` cursor, so
+  it is robust to missed/duplicated events.
+- The stream is lossy across disconnects (the server replays nothing), so the
+  client also runs a ~45 s safety poll and reconnects with exponential backoff;
+  a fresh `ready` drives a catch-up pull. This safety poll is also the only path
+  that catches mutations the server emits no event for (collection
+  create/delete, key rotation).
+- The live stream is paused when the app is backgrounded and resumed on
+  foreground (re-foregrounding gets a fresh `ready` → catch-up). → MainActivity
+  `onStart`/`onStop`
+> **Gap:** Live sync is wired on native **Android** only. iOS (`apps/ios`, same
+> Rust FFI) can adopt it by implementing the `SyncEventListener` callback —
+> `start_live`/`stop_live` already cross the FFI.
+> **Gap:** The native session is in-memory only (no token persistence), so if
+> the Activity is recreated (rotation / process death) the connection drops and
+> the user must reconnect; a normal background→foreground resume keeps it.
+
+## Conflict & data safety
+
+- A dirty-merge (local edits plus a remote change to the same note) parks the
+  local edits in a `note (conflict YYYY-MM-DD).md` copy rather than discarding
+  them. → futo-notes-sync orchestrator (`resolve_update_conflict`)
+- Renames are paired — a rename is not seen as delete + create. → migration plan
+  Phase 5
+- A push checkpoint is written every 50 objects. → migration plan Phase 5
+- A legacy `.app-state.json` is migrated on first run. → migration plan Phase 5
+- Concurrent moves of the same note dedup to a single winner
+  (`pick_duplicate_move_losers`). → migration plan Phase 5
+
+## Polling
+
+- Desktop auto-sync poll interval is intentionally short (the SSE live stream is
+  the push replacement; the poll remains the desktop fallback) — don't lengthen
+  it. → project decision
+- Native shells do not run a foreground poll loop; the SSE live stream plus its
+  ~45 s safety poll cover liveness (see "Live sync (SSE)"). → futo-notes-sync
+  `live::watch`

@@ -3,7 +3,12 @@ package com.futo.notes
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import uniffi.futo_notes_ffi.SyncClient
+import uniffi.futo_notes_ffi.SyncEventListener
 import uniffi.futo_notes_ffi.SyncException
 import uniffi.futo_notes_ffi.SyncSummary
 
@@ -11,6 +16,12 @@ import uniffi.futo_notes_ffi.SyncSummary
  * Thin wrapper over the Rust `SyncClient` (UniFFI) — the counterpart of the iOS
  * `SyncManager.swift`. All sync/auth/E2EE logic lives in Rust; this drives it
  * and surfaces status to Compose.
+ *
+ * Live sync: after connecting, [SyncClient.startLive] runs a Rust background
+ * task that opens the server's SSE stream and pulls on every `ready`/`change`
+ * (plus a safety poll), reconnecting with backoff. It reports back through
+ * [SyncEventListener], whose callbacks fire on a tokio worker thread — so each
+ * hops to the main thread via [scope] before touching Compose state.
  */
 class SyncManager {
     var serverUrl by mutableStateOf("http://10.0.2.2:3005") // emulator → host loopback
@@ -22,12 +33,35 @@ class SyncManager {
         private set
     var lastError by mutableStateOf<String?>(null)
 
+    /** Whether the SSE live stream is currently connected. */
+    var live by mutableStateOf(false)
+        private set
+
     private var client: SyncClient? = null
+
+    /** Marshals Rust live-sync callbacks onto the main thread. */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     private fun summarize(s: SyncSummary) =
         "Synced — ↑${s.uploaded} ↓${s.downloaded} ✕${s.deleted} ⚠${s.conflicts}"
 
-    /** Connect (login + unwrap vault key) then run an initial sync. */
+    /** Receives live-sync events from Rust (on a tokio thread → hop to main). */
+    private inner class LiveListener : SyncEventListener {
+        override fun onSynced(summary: SyncSummary) {
+            scope.launch { status = summarize(summary); lastError = null }
+        }
+        override fun onConnected() {
+            scope.launch { live = true }
+        }
+        override fun onError(message: String) {
+            scope.launch { lastError = message }
+        }
+        override fun onStopped() {
+            scope.launch { live = false }
+        }
+    }
+
+    /** Connect (login + unwrap vault key), run an initial sync, then go live. */
     suspend fun connectAndSync(notesRoot: String, password: String) {
         busy = true; lastError = null; status = "Connecting…"
         try {
@@ -37,6 +71,7 @@ class SyncManager {
             connected = true
             status = "Connected (${info.authMode}) · syncing…"
             status = summarize(c.syncNow())
+            c.startLive(LiveListener()) // onConnected flips `live` when the stream is up
         } catch (e: Exception) {
             connected = client != null
             lastError = describe(e)
@@ -58,10 +93,31 @@ class SyncManager {
         }
     }
 
+    /** Re-open the live stream after returning to the foreground (no-op if not
+     *  connected or already live). Fire-and-forget from the Activity lifecycle. */
+    fun resumeLiveAsync() {
+        scope.launch {
+            val c = client ?: return@launch
+            if (!connected || live) return@launch
+            try {
+                c.startLive(LiveListener())
+            } catch (e: Exception) {
+                lastError = describe(e)
+            }
+        }
+    }
+
+    /** Tear down the live stream (e.g. app backgrounded). Keeps the session. */
+    fun pauseLive() {
+        client?.stopLive()
+        live = false
+    }
+
     suspend fun disconnect() {
-        try { client?.disconnect() } catch (_: Exception) {}
+        try { client?.disconnect() } catch (_: Exception) {} // also stops live in Rust
         client = null
         connected = false
+        live = false
         status = "Not connected"
         lastError = null
     }

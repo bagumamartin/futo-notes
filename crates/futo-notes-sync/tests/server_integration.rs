@@ -1,0 +1,373 @@
+//! Production-readiness suite: drives the FULL sync-server API through the real
+//! native Rust client path (orchestrator + `E2eeClient`) against a live server,
+//! plus raw-HTTP checks for endpoints the native client doesn't wrap and the
+//! error contract.
+//!
+//! Gated on `FUTO_TEST_SERVER`; run single-threaded (shared dev vault):
+//!   FUTO_TEST_SERVER=http://127.0.0.1:3005 \
+//!     cargo test -p futo-notes-sync --test server_integration -- --ignored --test-threads=1
+
+mod common;
+
+use std::path::Path;
+use std::path::PathBuf;
+
+use futo_notes_sync::state::ConnectedState;
+
+/// Connect a fresh throwaway client (its own empty vault).
+async fn fresh_client(server: &str) -> (ConnectedState, PathBuf) {
+    let vault = common::temp_vault();
+    let (state, _info) = futo_notes_sync::connect(&vault, server, common::TEST_PASSWORD)
+        .await
+        .expect("connect");
+    (state, vault)
+}
+
+async fn pull(state: &ConnectedState, vault: &Path) -> ConnectedState {
+    futo_notes_sync::run_pull(state, vault, state.max_version)
+        .await
+        .expect("pull")
+        .1
+}
+
+async fn dev_login(server: &str) -> String {
+    let client = reqwest::Client::new();
+    let res = client
+        .post(format!("{server}/api/auth/dev/login"))
+        .json(&serde_json::json!({"email":"local@futo-notes.local","name":"FUTO Notes"}))
+        .send()
+        .await
+        .expect("dev login");
+    let v: serde_json::Value = res.json().await.expect("login json");
+    v["token"].as_str().expect("token").to_owned()
+}
+
+// ── Connect / auth / collections / key material ──────────────────────────
+
+#[tokio::test]
+#[ignore = "requires a running FUTO_TEST_SERVER"]
+async fn connect_bootstrap_and_shared_vault() {
+    if common::skip_if_no_server("connect_bootstrap_and_shared_vault") {
+        return;
+    }
+    let server = common::server_url().unwrap();
+    let va = common::temp_vault();
+    let (_sa, info_a) = futo_notes_sync::connect(&va, &server, common::TEST_PASSWORD)
+        .await
+        .expect("A connect");
+    assert_eq!(info_a.auth_mode, "dev");
+    assert!(!info_a.user_id.is_empty());
+    assert!(!info_a.collection_id.is_empty());
+
+    // A second client with the same password unwraps the SAME vault — proving
+    // GET/PUT key material + the fixed dev identity (one user/collection).
+    let vb = common::temp_vault();
+    let (_sb, info_b) = futo_notes_sync::connect(&vb, &server, common::TEST_PASSWORD)
+        .await
+        .expect("B connect");
+    assert_eq!(info_b.collection_id, info_a.collection_id);
+    assert_eq!(info_b.user_id, info_a.user_id);
+    common::cleanup(&va);
+    common::cleanup(&vb);
+}
+
+// ── Object round-trip + cursor ───────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires a running FUTO_TEST_SERVER"]
+async fn single_note_round_trip_and_cursor_advance() {
+    if common::skip_if_no_server("single_note_round_trip_and_cursor_advance") {
+        return;
+    }
+    let server = common::server_url().unwrap();
+    let (a, va) = fresh_client(&server).await;
+    let before = a.max_version;
+
+    let file = format!("{}.md", common::unique("rt"));
+    std::fs::write(va.join(&file), "round trip body\n").unwrap();
+    let (counts, a2) = futo_notes_sync::run_push(&a, &va).await.expect("push");
+    assert_eq!(counts.uploaded, 1);
+    assert!(a2.max_version > before, "cursor must advance after a push");
+
+    let (b, vb) = fresh_client(&server).await;
+    let _b2 = pull(&b, &vb).await;
+    assert_eq!(
+        std::fs::read_to_string(vb.join(&file)).unwrap(),
+        "round trip body\n"
+    );
+    common::cleanup(&va);
+    common::cleanup(&vb);
+}
+
+#[tokio::test]
+#[ignore = "requires a running FUTO_TEST_SERVER"]
+async fn update_propagates() {
+    if common::skip_if_no_server("update_propagates") {
+        return;
+    }
+    let server = common::server_url().unwrap();
+    let (a, va) = fresh_client(&server).await;
+    let file = format!("{}.md", common::unique("upd"));
+    std::fs::write(va.join(&file), "v1\n").unwrap();
+    let (_c, a) = futo_notes_sync::run_push(&a, &va).await.expect("push v1");
+
+    let (b, vb) = fresh_client(&server).await;
+    let b = pull(&b, &vb).await;
+    assert_eq!(std::fs::read_to_string(vb.join(&file)).unwrap(), "v1\n");
+
+    std::fs::write(va.join(&file), "v2 updated\n").unwrap();
+    let (c, _a) = futo_notes_sync::run_push(&a, &va).await.expect("push v2");
+    assert_eq!(c.uploaded, 1, "an update is one upload (PUT)");
+
+    let _b2 = pull(&b, &vb).await;
+    assert_eq!(
+        std::fs::read_to_string(vb.join(&file)).unwrap(),
+        "v2 updated\n"
+    );
+    common::cleanup(&va);
+    common::cleanup(&vb);
+}
+
+// ── Conflict → 3-way merge ───────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires a running FUTO_TEST_SERVER"]
+async fn concurrent_edit_conflict_resolves() {
+    if common::skip_if_no_server("concurrent_edit_conflict_resolves") {
+        return;
+    }
+    let server = common::server_url().unwrap();
+    let file = format!("{}.md", common::unique("conf"));
+
+    // A creates the note; B pulls it (recording the common ancestor).
+    let (a, va) = fresh_client(&server).await;
+    std::fs::write(va.join(&file), "L1\nL2\nL3\n").unwrap();
+    let (_c, a) = futo_notes_sync::run_push(&a, &va).await.expect("A push base");
+    let (b, vb) = fresh_client(&server).await;
+    let b = pull(&b, &vb).await;
+    assert!(vb.join(&file).exists());
+
+    // A edits line 1 and pushes.
+    std::fs::write(va.join(&file), "A1\nL2\nL3\n").unwrap();
+    let (_c, _a) = futo_notes_sync::run_push(&a, &va).await.expect("A push edit");
+
+    // B edits line 3 against the stale base → PUT 409 → 3-way merge.
+    std::fs::write(vb.join(&file), "L1\nL2\nB3\n").unwrap();
+    let (_c, _b) = futo_notes_sync::run_push(&b, &vb).await.expect("B push (conflict)");
+
+    // A clean (non-overlapping) merge keeps BOTH edits in the file; a dirty
+    // merge parks B's edit in a `(conflict …)` copy. Accept either.
+    let merged = std::fs::read_to_string(vb.join(&file)).unwrap_or_default();
+    let both_in_main = merged.contains("A1") && merged.contains("B3");
+    let conflict_copy_has_b3 = std::fs::read_dir(&vb)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.contains("conflict")
+                && std::fs::read_to_string(e.path())
+                    .map(|c| c.contains("B3"))
+                    .unwrap_or(false)
+        });
+    assert!(
+        both_in_main || conflict_copy_has_b3,
+        "conflict not resolved without data loss; merged file = {merged:?}"
+    );
+    common::cleanup(&va);
+    common::cleanup(&vb);
+}
+
+// ── Delete + tombstone ───────────────────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires a running FUTO_TEST_SERVER"]
+async fn delete_propagates_as_tombstone() {
+    if common::skip_if_no_server("delete_propagates_as_tombstone") {
+        return;
+    }
+    let server = common::server_url().unwrap();
+    let file = format!("{}.md", common::unique("del"));
+
+    let (a, va) = fresh_client(&server).await;
+    std::fs::write(va.join(&file), "to be deleted\n").unwrap();
+    let (_c, a) = futo_notes_sync::run_push(&a, &va).await.expect("push");
+
+    let (b, vb) = fresh_client(&server).await;
+    let b = pull(&b, &vb).await;
+    assert!(vb.join(&file).exists());
+
+    std::fs::remove_file(va.join(&file)).unwrap();
+    let (c, _a) = futo_notes_sync::run_push(&a, &va).await.expect("push delete");
+    assert_eq!(c.deleted, 1);
+
+    let _b2 = pull(&b, &vb).await;
+    assert!(
+        !vb.join(&file).exists(),
+        "tombstone should have removed the file on B"
+    );
+    common::cleanup(&va);
+    common::cleanup(&vb);
+}
+
+// ── Rename / move (single PUT reusing object_id) ─────────────────────────
+
+#[tokio::test]
+#[ignore = "requires a running FUTO_TEST_SERVER"]
+async fn move_to_folder_propagates() {
+    if common::skip_if_no_server("move_to_folder_propagates") {
+        return;
+    }
+    let server = common::server_url().unwrap();
+    let stem = common::unique("mv");
+    let root_file = format!("{stem}.md");
+    let moved_rel = format!("Folder/{stem}.md"); // same basename → rename pairing
+
+    let (a, va) = fresh_client(&server).await;
+    std::fs::write(va.join(&root_file), "movable\n").unwrap();
+    let (_c, a) = futo_notes_sync::run_push(&a, &va).await.expect("push");
+
+    std::fs::remove_file(va.join(&root_file)).unwrap();
+    std::fs::create_dir_all(va.join("Folder")).unwrap();
+    std::fs::write(va.join(&moved_rel), "movable\n").unwrap();
+    let (_c, _a) = futo_notes_sync::run_push(&a, &va).await.expect("push move");
+
+    let (b, vb) = fresh_client(&server).await;
+    let _b2 = pull(&b, &vb).await;
+    assert!(vb.join(&moved_rel).exists(), "moved note missing on B");
+    assert!(
+        !vb.join(&root_file).exists(),
+        "old path should not exist on B"
+    );
+    common::cleanup(&va);
+    common::cleanup(&vb);
+}
+
+// ── Offline accumulation + large note ────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires a running FUTO_TEST_SERVER"]
+async fn offline_accumulation_batch() {
+    if common::skip_if_no_server("offline_accumulation_batch") {
+        return;
+    }
+    let server = common::server_url().unwrap();
+    let (a, va) = fresh_client(&server).await;
+    let stem = common::unique("batch");
+    for i in 0..5 {
+        std::fs::write(va.join(format!("{stem}-{i}.md")), format!("note {i}\n")).unwrap();
+    }
+    let (c, _a) = futo_notes_sync::run_push(&a, &va).await.expect("push batch");
+    assert_eq!(c.uploaded, 5);
+
+    let (b, vb) = fresh_client(&server).await;
+    let _b2 = pull(&b, &vb).await;
+    for i in 0..5 {
+        assert!(vb.join(format!("{stem}-{i}.md")).exists(), "note {i} missing on B");
+    }
+    common::cleanup(&va);
+    common::cleanup(&vb);
+}
+
+#[tokio::test]
+#[ignore = "requires a running FUTO_TEST_SERVER"]
+async fn large_note_round_trip() {
+    if common::skip_if_no_server("large_note_round_trip") {
+        return;
+    }
+    let server = common::server_url().unwrap();
+    let (a, va) = fresh_client(&server).await;
+    let file = format!("{}.md", common::unique("large"));
+    let big = "x".repeat(256 * 1024);
+    std::fs::write(va.join(&file), &big).unwrap();
+    let (c, _a) = futo_notes_sync::run_push(&a, &va).await.expect("push large");
+    assert_eq!(c.uploaded, 1);
+
+    let (b, vb) = fresh_client(&server).await;
+    let _b2 = pull(&b, &vb).await;
+    assert_eq!(std::fs::read_to_string(vb.join(&file)).unwrap().len(), big.len());
+    common::cleanup(&va);
+    common::cleanup(&vb);
+}
+
+// ── Raw HTTP: blob lifecycle + error contract ────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires a running FUTO_TEST_SERVER"]
+async fn raw_blob_lifecycle() {
+    if common::skip_if_no_server("raw_blob_lifecycle") {
+        return;
+    }
+    let server = common::server_url().unwrap();
+    let token = dev_login(&server).await;
+    let client = reqwest::Client::new();
+    let payload: Vec<u8> = vec![0x00, 0x01, 0x02, b'o', b'p', b'a', b'q', b'u', b'e'];
+
+    let res = client
+        .post(format!("{server}/api/blobs"))
+        .bearer_auth(&token)
+        .header("content-type", "application/octet-stream")
+        .body(payload.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 201, "blob upload");
+    let key = res.json::<serde_json::Value>().await.unwrap()["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let res = client
+        .get(format!("{server}/api/blobs/{key}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success(), "blob download");
+    assert_eq!(res.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+    let res = client
+        .delete(format!("{server}/api/blobs/{key}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 204, "blob delete");
+
+    let res = client
+        .get(format!("{server}/api/blobs/{key}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 404, "blob gone after delete");
+}
+
+#[tokio::test]
+#[ignore = "requires a running FUTO_TEST_SERVER"]
+async fn raw_error_contract() {
+    if common::skip_if_no_server("raw_error_contract") {
+        return;
+    }
+    let server = common::server_url().unwrap();
+    let client = reqwest::Client::new();
+
+    // 401: authenticated route without a token.
+    let res = client
+        .get(format!("{server}/api/collections"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 401, "missing token → 401");
+
+    // 404: valid token, objects of a non-existent/not-owned collection.
+    let token = dev_login(&server).await;
+    let res = client
+        .get(format!(
+            "{server}/api/collections/00000000-0000-0000-0000-000000000000/objects?sinceVersion=0"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 404, "unknown collection → 404");
+}

@@ -14,7 +14,7 @@
 use std::time::Duration;
 
 use futo_notes_core::e2ee::KeyMaterial;
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -564,6 +564,30 @@ impl E2eeClient {
             version: parsed.object.version,
             change_seq,
         }))
+    }
+
+    // ── Endpoint 13: GET /api/sync/events (SSE, long-lived) ──
+    //
+    // Opens the server's Server-Sent Events stream (`ready` / `change` /
+    // `ping`). Returns the raw response; the caller consumes `.bytes_stream()`.
+    // Uses a DEDICATED client WITHOUT the 30s total-request timeout (which
+    // would tear down the stream); a connect timeout still fails a dead host
+    // fast. Liveness past connect is the watch loop's read-idle watchdog.
+    pub async fn open_event_stream(&self) -> Result<reqwest::Response, E2eeHttpError> {
+        let url = self.join("api/sync/events")?;
+        let stream_http = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .map_err(E2eeHttpError::Transport)?;
+        let mut headers = self.auth_header()?;
+        headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+        let res = stream_http.get(url).headers(headers).send().await?;
+        if !res.status().is_success() {
+            let status = res.status().as_u16();
+            let body = res.text().await.unwrap_or_default();
+            return Err(E2eeHttpError::Http { status, body });
+        }
+        Ok(res)
     }
 }
 

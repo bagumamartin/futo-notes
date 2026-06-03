@@ -11,6 +11,7 @@
 //! through these public modules.
 
 pub mod client;
+pub mod live;
 pub mod orchestrator;
 pub mod state;
 
