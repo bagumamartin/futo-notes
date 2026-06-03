@@ -11,8 +11,12 @@ use std::time::Duration;
 
 use futo_notes_sync::live::{watch, LiveFuture, LiveHandle};
 use futo_notes_sync::state::ConnectedState;
-use futo_notes_sync::SyncCounts;
+use futo_notes_sync::{SyncCounts, SyncProgress};
 use tokio::sync::{mpsc, Mutex};
+
+/// No-op sync hooks (no progress UI, no watcher to suppress in the test).
+fn no_progress(_p: SyncProgress) {}
+fn no_pre_write(_f: &str) {}
 
 #[derive(Default)]
 struct Recorded {
@@ -49,12 +53,17 @@ fn make_handle(
                         Some(s) => s,
                         None => return Ok(None),
                     };
-                    let (counts, after) =
-                        futo_notes_sync::run_pull(&snap, &vault, snap.max_version)
-                            .await
-                            .map_err(|e| format!("{e:?}"))?;
+                    let (summary, after) = futo_notes_sync::run_pull(
+                        &snap,
+                        &vault,
+                        snap.max_version,
+                        &no_progress,
+                        &no_pre_write,
+                    )
+                    .await
+                    .map_err(|e| format!("{e:?}"))?;
                     *state.lock().await = Some(after);
-                    Ok(Some(counts))
+                    Ok(Some((&summary).into()))
                 })
             })
         },
@@ -93,7 +102,7 @@ async fn peer_push(server: &str, folder: &str, title: &str, body: &str) -> u32 {
         std::fs::create_dir_all(p).unwrap();
     }
     std::fs::write(&path, body).unwrap();
-    let (counts, _next) = futo_notes_sync::run_push(&state, &vault)
+    let (counts, _next) = futo_notes_sync::run_push(&state, &vault, &no_progress, &no_pre_write)
         .await
         .expect("peer push");
     common::cleanup(&vault);

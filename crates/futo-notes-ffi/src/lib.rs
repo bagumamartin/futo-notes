@@ -23,6 +23,12 @@ use futo_notes_app::sync::{
     state::ConnectedState,
 };
 
+/// No-op sync hooks. The native shell has no filesystem watcher to suppress
+/// and no progress UI wired to the per-phase callback, so both hooks are
+/// inert. (The Tauri desktop supplies real implementations.)
+fn no_progress(_p: sync::orchestrator::SyncProgress) {}
+fn no_pre_write(_f: &str) {}
+
 uniffi::setup_scaffolding!();
 
 // ════════════════════════════════════════════════════════════════════════
@@ -248,6 +254,20 @@ impl From<SyncCounts> for SyncSummary {
     }
 }
 
+impl From<futo_notes_app::sync::orchestrator::SyncSummary> for SyncSummary {
+    /// Map the rich orchestrator summary down to the four count fields the
+    /// native shell exposes; the id-list / rename fields are dropped (native
+    /// doesn't surface them).
+    fn from(s: futo_notes_app::sync::orchestrator::SyncSummary) -> Self {
+        SyncSummary {
+            uploaded: s.uploaded,
+            downloaded: s.downloaded,
+            deleted: s.deleted,
+            conflicts: s.conflicts,
+        }
+    }
+}
+
 /// Foreign (Kotlin/Swift) listener for live-sync events. UniFFI generates an
 /// interface the native shell implements.
 ///
@@ -332,14 +352,21 @@ impl SyncClient {
         let _gate = self.sync_gate.lock().await;
         let snapshot = self.inner.lock().await.clone().ok_or(SyncError::NotConnected)?;
 
-        let (pull_counts, after_pull) =
-            sync::orchestrator::run_pull(&snapshot, &self.notes_root, snapshot.max_version).await?;
-        let (push_counts, after_push) =
-            sync::orchestrator::run_push(&after_pull, &self.notes_root).await?;
+        let (pull_summary, after_pull) = sync::orchestrator::run_pull(
+            &snapshot,
+            &self.notes_root,
+            snapshot.max_version,
+            &no_progress,
+            &no_pre_write,
+        )
+        .await?;
+        let (push_summary, after_push) =
+            sync::orchestrator::run_push(&after_pull, &self.notes_root, &no_progress, &no_pre_write)
+                .await?;
 
         let mut total = SyncCounts::default();
-        total.add(&pull_counts);
-        total.add(&push_counts);
+        total.add(&(&pull_summary).into());
+        total.add(&(&push_summary).into());
 
         *self.inner.lock().await = Some(after_push);
         Ok(total.into())
@@ -404,12 +431,17 @@ impl SyncClient {
                             Some(s) => s,
                             None => return Ok(None),
                         };
-                        let (counts, after) =
-                            sync::orchestrator::run_pull(&snap, &me.notes_root, snap.max_version)
-                                .await
-                                .map_err(|e| SyncError::from(e).to_string())?;
+                        let (summary, after) = sync::orchestrator::run_pull(
+                            &snap,
+                            &me.notes_root,
+                            snap.max_version,
+                            &no_progress,
+                            &no_pre_write,
+                        )
+                        .await
+                        .map_err(|e| SyncError::from(e).to_string())?;
                         *me.inner.lock().await = Some(after);
-                        Ok(Some(counts))
+                        Ok(Some((&summary).into()))
                     })
                 })
             },

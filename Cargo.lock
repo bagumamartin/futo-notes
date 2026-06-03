@@ -1721,6 +1721,7 @@ dependencies = [
  "time",
  "tokio",
  "url",
+ "wiremock",
 ]
 
 [[package]]
@@ -1732,6 +1733,7 @@ dependencies = [
  "futo-notes-index",
  "futo-notes-inference",
  "futo-notes-model",
+ "futo-notes-sync",
  "glib",
  "jni",
  "libc",
@@ -1763,7 +1765,6 @@ dependencies = [
  "trash",
  "url",
  "walkdir",
- "wiremock",
 ]
 
 [[package]]

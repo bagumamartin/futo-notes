@@ -74,9 +74,12 @@ async fn main() {
     }
     std::fs::write(&path, &body).expect("write note");
 
-    let (counts, _next) = futo_notes_sync::run_push(&state, &vault)
-        .await
-        .expect("push");
+    let no_progress = |_p: futo_notes_sync::SyncProgress| {};
+    let no_pre_write = |_f: &str| {};
+    let (counts, _next) =
+        futo_notes_sync::run_push(&state, &vault, &no_progress, &no_pre_write)
+            .await
+            .expect("push");
 
     println!(
         "peer connected user={} collection={} auth={} — pushed {rel} (uploaded={})",

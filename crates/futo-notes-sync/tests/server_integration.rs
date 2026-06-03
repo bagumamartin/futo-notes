@@ -13,6 +13,11 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use futo_notes_sync::state::ConnectedState;
+use futo_notes_sync::SyncProgress;
+
+/// No-op sync hooks (no progress UI, no watcher to suppress in the test).
+fn no_progress(_p: SyncProgress) {}
+fn no_pre_write(_f: &str) {}
 
 /// Connect a fresh throwaway client (its own empty vault).
 async fn fresh_client(server: &str) -> (ConnectedState, PathBuf) {
@@ -24,7 +29,7 @@ async fn fresh_client(server: &str) -> (ConnectedState, PathBuf) {
 }
 
 async fn pull(state: &ConnectedState, vault: &Path) -> ConnectedState {
-    futo_notes_sync::run_pull(state, vault, state.max_version)
+    futo_notes_sync::run_pull(state, vault, state.max_version, &no_progress, &no_pre_write)
         .await
         .expect("pull")
         .1
@@ -85,7 +90,7 @@ async fn single_note_round_trip_and_cursor_advance() {
 
     let file = format!("{}.md", common::unique("rt"));
     std::fs::write(va.join(&file), "round trip body\n").unwrap();
-    let (counts, a2) = futo_notes_sync::run_push(&a, &va).await.expect("push");
+    let (counts, a2) = futo_notes_sync::run_push(&a, &va, &no_progress, &no_pre_write).await.expect("push");
     assert_eq!(counts.uploaded, 1);
     assert!(a2.max_version > before, "cursor must advance after a push");
 
@@ -109,14 +114,14 @@ async fn update_propagates() {
     let (a, va) = fresh_client(&server).await;
     let file = format!("{}.md", common::unique("upd"));
     std::fs::write(va.join(&file), "v1\n").unwrap();
-    let (_c, a) = futo_notes_sync::run_push(&a, &va).await.expect("push v1");
+    let (_c, a) = futo_notes_sync::run_push(&a, &va, &no_progress, &no_pre_write).await.expect("push v1");
 
     let (b, vb) = fresh_client(&server).await;
     let b = pull(&b, &vb).await;
     assert_eq!(std::fs::read_to_string(vb.join(&file)).unwrap(), "v1\n");
 
     std::fs::write(va.join(&file), "v2 updated\n").unwrap();
-    let (c, _a) = futo_notes_sync::run_push(&a, &va).await.expect("push v2");
+    let (c, _a) = futo_notes_sync::run_push(&a, &va, &no_progress, &no_pre_write).await.expect("push v2");
     assert_eq!(c.uploaded, 1, "an update is one upload (PUT)");
 
     let _b2 = pull(&b, &vb).await;
@@ -142,18 +147,18 @@ async fn concurrent_edit_conflict_resolves() {
     // A creates the note; B pulls it (recording the common ancestor).
     let (a, va) = fresh_client(&server).await;
     std::fs::write(va.join(&file), "L1\nL2\nL3\n").unwrap();
-    let (_c, a) = futo_notes_sync::run_push(&a, &va).await.expect("A push base");
+    let (_c, a) = futo_notes_sync::run_push(&a, &va, &no_progress, &no_pre_write).await.expect("A push base");
     let (b, vb) = fresh_client(&server).await;
     let b = pull(&b, &vb).await;
     assert!(vb.join(&file).exists());
 
     // A edits line 1 and pushes.
     std::fs::write(va.join(&file), "A1\nL2\nL3\n").unwrap();
-    let (_c, _a) = futo_notes_sync::run_push(&a, &va).await.expect("A push edit");
+    let (_c, _a) = futo_notes_sync::run_push(&a, &va, &no_progress, &no_pre_write).await.expect("A push edit");
 
     // B edits line 3 against the stale base → PUT 409 → 3-way merge.
     std::fs::write(vb.join(&file), "L1\nL2\nB3\n").unwrap();
-    let (_c, _b) = futo_notes_sync::run_push(&b, &vb).await.expect("B push (conflict)");
+    let (_c, _b) = futo_notes_sync::run_push(&b, &vb, &no_progress, &no_pre_write).await.expect("B push (conflict)");
 
     // A clean (non-overlapping) merge keeps BOTH edits in the file; a dirty
     // merge parks B's edit in a `(conflict …)` copy. Accept either.
@@ -190,14 +195,14 @@ async fn delete_propagates_as_tombstone() {
 
     let (a, va) = fresh_client(&server).await;
     std::fs::write(va.join(&file), "to be deleted\n").unwrap();
-    let (_c, a) = futo_notes_sync::run_push(&a, &va).await.expect("push");
+    let (_c, a) = futo_notes_sync::run_push(&a, &va, &no_progress, &no_pre_write).await.expect("push");
 
     let (b, vb) = fresh_client(&server).await;
     let b = pull(&b, &vb).await;
     assert!(vb.join(&file).exists());
 
     std::fs::remove_file(va.join(&file)).unwrap();
-    let (c, _a) = futo_notes_sync::run_push(&a, &va).await.expect("push delete");
+    let (c, _a) = futo_notes_sync::run_push(&a, &va, &no_progress, &no_pre_write).await.expect("push delete");
     assert_eq!(c.deleted, 1);
 
     let _b2 = pull(&b, &vb).await;
@@ -224,12 +229,12 @@ async fn move_to_folder_propagates() {
 
     let (a, va) = fresh_client(&server).await;
     std::fs::write(va.join(&root_file), "movable\n").unwrap();
-    let (_c, a) = futo_notes_sync::run_push(&a, &va).await.expect("push");
+    let (_c, a) = futo_notes_sync::run_push(&a, &va, &no_progress, &no_pre_write).await.expect("push");
 
     std::fs::remove_file(va.join(&root_file)).unwrap();
     std::fs::create_dir_all(va.join("Folder")).unwrap();
     std::fs::write(va.join(&moved_rel), "movable\n").unwrap();
-    let (_c, _a) = futo_notes_sync::run_push(&a, &va).await.expect("push move");
+    let (_c, _a) = futo_notes_sync::run_push(&a, &va, &no_progress, &no_pre_write).await.expect("push move");
 
     let (b, vb) = fresh_client(&server).await;
     let _b2 = pull(&b, &vb).await;
@@ -256,7 +261,7 @@ async fn offline_accumulation_batch() {
     for i in 0..5 {
         std::fs::write(va.join(format!("{stem}-{i}.md")), format!("note {i}\n")).unwrap();
     }
-    let (c, _a) = futo_notes_sync::run_push(&a, &va).await.expect("push batch");
+    let (c, _a) = futo_notes_sync::run_push(&a, &va, &no_progress, &no_pre_write).await.expect("push batch");
     assert_eq!(c.uploaded, 5);
 
     let (b, vb) = fresh_client(&server).await;
@@ -279,7 +284,7 @@ async fn large_note_round_trip() {
     let file = format!("{}.md", common::unique("large"));
     let big = "x".repeat(256 * 1024);
     std::fs::write(va.join(&file), &big).unwrap();
-    let (c, _a) = futo_notes_sync::run_push(&a, &va).await.expect("push large");
+    let (c, _a) = futo_notes_sync::run_push(&a, &va, &no_progress, &no_pre_write).await.expect("push large");
     assert_eq!(c.uploaded, 1);
 
     let (b, vb) = fresh_client(&server).await;

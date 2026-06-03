@@ -8,6 +8,7 @@
  * the template and imperative methods for the watcher and dev hooks.
  */
 
+import { listen } from '@tauri-apps/api/event';
 import { hasFileSystem } from '$lib/platform';
 import { writeSuppressor as sharedWriteSuppressor, type WriteSuppressor } from '$lib/writeSuppression';
 import { createWatcherBatch, type WatcherBatch } from '$lib/watcherBatch';
@@ -65,6 +66,8 @@ export interface SyncManager {
   readonly syncIndicatorVisible: boolean;
   /** Reactive: whether the app is offline. */
   readonly syncOffline: boolean;
+  /** Reactive: whether the Rust SSE live stream is currently connected. */
+  readonly live: boolean;
 
   /** The write suppressor instance — shared with noteSession. */
   readonly writeSuppressor: WriteSuppressor;
@@ -117,6 +120,7 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
   let syncStatusMessage = $state('');
   let syncIndicatorVisible = $state(false);
   let syncOffline = $state(false);
+  let live = $state(false);
 
   // ── Internal state ──
   let externalRescanTimer: number | null = null;
@@ -357,12 +361,24 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
       onSyncStateChange: coord.onSyncStateChange,
     });
 
+    // Live SSE events from the Rust backend. Guarded on hasFileSystem so the
+    // web/test (jsdom) environment never touches the Tauri event bridge.
+    let liveUnlisteners: Array<() => void> = [];
+    if (hasFileSystem) {
+      void listen('sync:live-synced', (e) => { void handleSyncComplete(e.payload as SyncSummary); })
+        .then((un) => liveUnlisteners.push(un));
+      void listen<{ live: boolean; status: string; message?: string }>('sync:live-state', (e) => { live = e.payload.live; })
+        .then((un) => liveUnlisteners.push(un));
+    }
+
     return () => {
       stopAutoSyncV2();
       if (externalRescanTimer !== null) {
         clearTimeout(externalRescanTimer);
         externalRescanTimer = null;
       }
+      for (const un of liveUnlisteners) un();
+      liveUnlisteners = [];
       watcherBatch.destroy();
       syncCoord?.destroy();
     };
@@ -374,6 +390,7 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
     get syncStatusMessage() { return syncStatusMessage; },
     get syncIndicatorVisible() { return syncIndicatorVisible; },
     get syncOffline() { return syncOffline; },
+    get live() { return live; },
 
     writeSuppressor,
     watcherBatch,

@@ -188,6 +188,22 @@ async e2eeSyncRun() : Promise<Result<SyncSummary, string>> {
     else return { status: "error", error: e  as any };
 }
 },
+async e2eeStartLive() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("e2ee_start_live") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async e2eeStopLive() : Promise<Result<null, string>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("e2ee_stop_live") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async showSoftKeyboard() : Promise<Result<null, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("show_soft_keyboard") };
@@ -319,13 +335,11 @@ export type RuleNoteIdParts = { folder: string; title: string }
  */
 export type SearchHit = { id: string; title: string; score: number }
 /**
- * Result of a single pull (or reconcile) phase. Shape mirrors today's TS
- * `SyncSummary` fields so the JS side keeps the existing UI wiring once
- * step 8 chains push + pull together.
- * 
- * `deleted_hashes` / `created_hashes` are internal-only bookkeeping used
- * by `derive_renames` after both phases finish; they're `#[serde(skip)]`
- * so they never reach the JS side.
+ * Wire `SyncSummary` returned by `e2ee_sync_run` and emitted on
+ * `sync:live-synced`. Identical to the pre-relocation shape so the JS
+ * `SyncSummary` type (in `bindings.ts`) is unchanged. The crate's rich
+ * `SyncSummary` carries ids already stripped of `.md`; this just copies
+ * the count + id-list + rename fields out of it.
  */
 export type SyncSummary = { uploaded: number; downloaded: number; deleted: number; conflicts: number; updatedIds: string[]; deletedIds: string[]; peerUpdatedIds: string[]; peerDeletedIds: string[]; renamed: RenamePair[] }
 export type V2IncomingConflict = { filename: string; content: string }

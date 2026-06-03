@@ -137,6 +137,11 @@ async function getSidebarTitles(client) {
 async function editorRoundtripThroughRealSync(a, b, server) {
   await a.connectSync(server.url, server.password);
   await b.connectSync(server.url, server.password);
+  // Stop B's background sync (incl. the SSE live stream) so the explicit
+  // syncNow below deterministically owns the pull. With live sync on, B's
+  // SSE stream would fetch A's note first and the manual sync would see
+  // downloaded=0 / the sidebar would race the live rescan.
+  await b.pauseAutoSync();
 
   const noteId = 'editor roundtrip';
   const body = '# Written in CodeMirror\nThis note should sync through the real save pipeline.';
@@ -173,6 +178,10 @@ async function editorRoundtripThroughRealSync(a, b, server) {
 async function concurrentEditConflict(a, b, server) {
   await a.connectSync(server.url, server.password);
   await b.connectSync(server.url, server.password);
+  // Stop B's background sync (incl. SSE) so B's explicit syncNow owns the
+  // conflict-producing pull. With live sync on, B's SSE stream would pull A's
+  // version and resolve the conflict before the manual sync, leaving conflicts=0.
+  await b.pauseAutoSync();
 
   // A creates a shared note and syncs
   await a.writeNote('shared note', '# Original');

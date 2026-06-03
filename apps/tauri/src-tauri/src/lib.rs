@@ -2,7 +2,6 @@ pub mod core;
 pub mod rules;
 pub mod search;
 mod android_logcat;
-mod e2ee_client;
 mod panic_reporter;
 mod sync;
 mod sync_state;
@@ -290,6 +289,8 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
         sync::e2ee_disconnect,
         sync::e2ee_status,
         sync::e2ee_sync_run,
+        sync::e2ee_start_live,
+        sync::e2ee_stop_live,
         show_soft_keyboard,
         haptic_impact,
         inference_test_embed,

@@ -24,6 +24,10 @@ tauri-plugin-clipboard-manager = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-fs = "2"
 futo-notes-core = { path = "../../../crates/futo-notes-core" }
+# Shared E2EE sync orchestrator + state + SSE live loop. The desktop sync
+# commands are thin wrappers that delegate to this crate (same source of
+# truth as the native iOS/Android shells via futo-notes-ffi).
+futo-notes-sync = { path = "../../../crates/futo-notes-sync" }
 # The canonical note rules (filename/tag/title). Exposed as #[tauri::command]
 # wrappers so desktop consumes the SAME Rust rules as native (plan Phase 3).
 futo-notes-model = { path = "../../../crates/futo-notes-model" }
@@ -55,9 +59,6 @@ tokio = { version = "1", features = ["sync", "macros", "rt-multi-thread", "time"
 specta = "=2.0.0-rc.22"
 specta-typescript = "=0.0.9"
 tauri-specta = { version = "=2.0.0-rc.21", features = ["derive", "typescript"] }
-
-[dev-dependencies]
-wiremock = "0.6"
 
 # Desktop-only: route folder/note deletes through the system trash so users
 # can recover from accidental deletes. iOS / Android have no system trash;

@@ -646,9 +646,20 @@ async fn parse_json_or_http<T: for<'de> Deserialize<'de>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wiremock::matchers::{body_json, body_partial_json, header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn client_for(server: &MockServer) -> E2eeClient {
+        let mut c = E2eeClient::new(&server.uri()).unwrap();
+        c.set_token("test-token");
+        c
+    }
+
+    // ── Pure-logic tests (no HTTP) ──
 
     #[test]
     fn parse_iso_ms_matches_js_date_get_time() {
+        // Reference: matches `new Date('2026-05-13T00:00:00.000Z').getTime()`.
         assert_eq!(parse_iso_ms("2026-05-13T00:00:00.000Z"), Some(1778630400000));
         assert_eq!(parse_iso_ms("1970-01-01T00:00:00.000Z"), Some(0));
         assert_eq!(parse_iso_ms("not-a-date"), None);
@@ -667,5 +678,294 @@ mod tests {
         assert_eq!(c.base_url(), "http://127.0.0.1:3100/");
         let c2 = E2eeClient::new("http://127.0.0.1:3100/").unwrap();
         assert_eq!(c2.base_url(), "http://127.0.0.1:3100/");
+    }
+
+    // ── HTTP-contract tests (wiremock) ──
+    // Ported from apps/tauri/src-tauri/src/e2ee_client.rs. These pin the exact
+    // wire shapes the server emits and the client must accept.
+
+    #[tokio::test]
+    async fn probe_returns_dev_when_server_advertises_dev() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"auth_mode": "dev"})))
+            .mount(&server)
+            .await;
+        let c = E2eeClient::new(&server.uri()).unwrap();
+        assert_eq!(c.probe_auth_mode().await, AuthMode::Dev);
+    }
+
+    #[tokio::test]
+    async fn probe_falls_back_to_password_on_unreachable_server() {
+        // 127.0.0.1 with no listener — the request will fail fast.
+        let c = E2eeClient::new("http://127.0.0.1:1").unwrap();
+        assert_eq!(c.probe_auth_mode().await, AuthMode::Password);
+    }
+
+    #[tokio::test]
+    async fn login_dev_round_trips_token() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/auth/dev/login"))
+            .and(body_json(serde_json::json!({"email": "a@b", "name": "Alice"})))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"user": {"id": "u1"}, "token": "tok"})),
+            )
+            .mount(&server)
+            .await;
+        let c = E2eeClient::new(&server.uri()).unwrap();
+        let out = c.login_dev("a@b", "Alice").await.unwrap();
+        assert_eq!(out.user_id, "u1");
+        assert_eq!(out.token, "tok");
+    }
+
+    #[tokio::test]
+    async fn login_password_maps_401_to_bad_password() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/auth/password/login"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let c = E2eeClient::new(&server.uri()).unwrap();
+        let err = c.login_password("nope").await.unwrap_err();
+        assert!(matches!(err, E2eeHttpError::BadPassword));
+    }
+
+    #[tokio::test]
+    async fn list_collections_sends_bearer_and_parses_ids() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/collections"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"collections": [{"id": "c1"}, {"id": "c2"}]}),
+            ))
+            .mount(&server)
+            .await;
+        let ids = client_for(&server).list_collections().await.unwrap();
+        assert_eq!(ids, vec!["c1", "c2"]);
+    }
+
+    #[tokio::test]
+    async fn create_collection_returns_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/collections"))
+            .and(header("authorization", "Bearer test-token"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"collection": {"id": "new"}})),
+            )
+            .mount(&server)
+            .await;
+        let id = client_for(&server).create_collection().await.unwrap();
+        assert_eq!(id, "new");
+    }
+
+    #[tokio::test]
+    async fn get_key_material_handles_null() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/collections/c1/key"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": null})))
+            .mount(&server)
+            .await;
+        let m = client_for(&server).get_key_material("c1").await.unwrap();
+        assert!(m.is_none());
+    }
+
+    #[tokio::test]
+    async fn put_key_material_sends_expected_body() {
+        let server = MockServer::start().await;
+        let (_, material) = futo_notes_core::e2ee::wrap_vault_key("password").unwrap();
+        let key_salt_clone = material.key_salt.clone();
+        Mock::given(method("PUT"))
+            .and(path("/api/collections/c1/key"))
+            .and(body_partial_json(serde_json::json!({
+                "key_kdf": {"kdf": "pbkdf2-sha256", "iterations": 100_000, "hash": "SHA-256"}
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "key": {
+                    "key_salt": key_salt_clone,
+                    "key_kdf": {"kdf": "pbkdf2-sha256", "iterations": 100_000, "hash": "SHA-256"},
+                    "encrypted_vault_key": material.encrypted_vault_key,
+                }
+            })))
+            .mount(&server)
+            .await;
+        let returned = client_for(&server)
+            .put_key_material("c1", &material)
+            .await
+            .unwrap();
+        assert_eq!(returned.key_salt, material.key_salt);
+    }
+
+    #[tokio::test]
+    async fn list_objects_passes_since_version_and_accepts_numeric_strings() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/collections/c1/objects"))
+            .and(query_param("sinceVersion", "42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "objects": [{
+                    "id": "o1",
+                    "collection_id": "c1",
+                    "version": "3",
+                    "change_seq": "99",
+                    "deleted": false,
+                    "blob_key": "bk1",
+                    "size_bytes": "12",
+                    "created_at": "2026-05-13T00:00:00.000Z",
+                    "updated_at": "2026-05-13T00:00:01.000Z"
+                }]
+            })))
+            .mount(&server)
+            .await;
+        let objs = client_for(&server).list_objects("c1", 42).await.unwrap();
+        assert_eq!(objs.len(), 1);
+        assert_eq!(objs[0].id, "o1");
+        assert_eq!(objs[0].version, 3);
+        assert_eq!(objs[0].change_seq, 99);
+        assert_eq!(objs[0].blob_key.as_deref(), Some("bk1"));
+        assert_eq!(objs[0].size_bytes, Some(12));
+    }
+
+    #[tokio::test]
+    async fn get_blob_returns_raw_bytes() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/blobs/bk1"))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"\x01\x02\x03"))
+            .mount(&server)
+            .await;
+        let bytes = client_for(&server).get_blob("bk1").await.unwrap();
+        assert_eq!(bytes, vec![1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn get_blob_propagates_404() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/blobs/missing"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("not found"))
+            .mount(&server)
+            .await;
+        let err = client_for(&server).get_blob("missing").await.unwrap_err();
+        assert!(matches!(err, E2eeHttpError::Http { status: 404, .. }));
+    }
+
+    #[tokio::test]
+    async fn post_blob_object_sends_octet_stream() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/collections/c1/blob-objects"))
+            .and(header("content-type", "application/octet-stream"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": {
+                    "id": "o1",
+                    "version": 1,
+                    "change_seq": 5,
+                    "blob_key": "bk1",
+                    "updated_at": "2026-05-13T00:00:00.000Z"
+                },
+                "collectionVersion": 5
+            })))
+            .mount(&server)
+            .await;
+        let out = client_for(&server)
+            .post_blob_object("c1", vec![9, 8, 7])
+            .await
+            .unwrap();
+        assert_eq!(out.object_id, "o1");
+        assert_eq!(out.version, 1);
+        assert_eq!(out.change_seq, 5);
+        assert_eq!(out.blob_key, "bk1");
+        assert!(out.updated_at > 0);
+    }
+
+    #[tokio::test]
+    async fn put_blob_object_handles_409_conflict() {
+        let server = MockServer::start().await;
+        Mock::given(method("PUT"))
+            .and(path("/api/collections/c1/blob-objects/o1"))
+            .and(query_param("version", "3"))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "error": "version mismatch",
+                "currentVersion": 5,
+                "currentBlobKey": "bk-new"
+            })))
+            .mount(&server)
+            .await;
+        let res = client_for(&server)
+            .put_blob_object("c1", "o1", 3, vec![1])
+            .await
+            .unwrap();
+        match res {
+            PutResult::Conflict(c) => {
+                assert_eq!(c.current_version, 5);
+                assert_eq!(c.current_blob_key.as_deref(), Some("bk-new"));
+            }
+            PutResult::Ok(_) => panic!("expected conflict"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_object_parses_response_without_blob_key() {
+        // The server omits `blob_key` on DELETE — the blob is already
+        // orphaned. The wire decoder must accept that.
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/collections/c1/objects/o1"))
+            .and(query_param("version", "1"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": {
+                    "id": "o1",
+                    "version": "2",
+                    "change_seq": "3",
+                    "deleted": true
+                },
+                "collectionVersion": 3
+            })))
+            .mount(&server)
+            .await;
+        let res = client_for(&server)
+            .delete_object("c1", "o1", 1)
+            .await
+            .unwrap();
+        match res {
+            DeleteResult::Ok(ok) => {
+                assert_eq!(ok.version, 2);
+                assert_eq!(ok.change_seq, 3);
+            }
+            DeleteResult::Conflict(_) => panic!("expected ok"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_object_handles_409_conflict() {
+        let server = MockServer::start().await;
+        Mock::given(method("DELETE"))
+            .and(path("/api/collections/c1/objects/o1"))
+            .and(query_param("version", "3"))
+            .respond_with(ResponseTemplate::new(409).set_body_json(serde_json::json!({
+                "error": "edit while delete",
+                "currentVersion": 7,
+                "currentBlobKey": "bk-restore"
+            })))
+            .mount(&server)
+            .await;
+        let res = client_for(&server)
+            .delete_object("c1", "o1", 3)
+            .await
+            .unwrap();
+        match res {
+            DeleteResult::Conflict(c) => {
+                assert_eq!(c.current_version, 7);
+                assert_eq!(c.current_blob_key.as_deref(), Some("bk-restore"));
+            }
+            DeleteResult::Ok(_) => panic!("expected conflict"),
+        }
     }
 }

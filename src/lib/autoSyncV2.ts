@@ -1,5 +1,5 @@
 import { hasFileSystem } from './platform';
-import { syncE2eeAuto, isE2eeConfigured, type SyncSummary } from './syncServiceE2ee';
+import { syncE2eeAuto, isE2eeConfigured, ensureLiveSync, stopLiveSync, type SyncSummary } from './syncServiceE2ee';
 
 export type { SyncSummary } from './syncServiceE2ee';
 
@@ -82,6 +82,11 @@ async function performSync(trigger: SyncTrigger, options: { propagateErrors?: bo
     cancelInitialRetry();
     cancelBackgroundRetry();
     callbacks.onSyncComplete(summary);
+    // Idempotently open the Rust SSE live stream once a sync has succeeded
+    // (i.e. after the post-connect sync or startup-resume initial sync).
+    // Skip while auto-sync is paused (test-only) so a manual sync doesn't
+    // re-open the stream that pauseAutoSyncV2 just closed for determinism.
+    if (!autoPaused) void ensureLiveSync();
     return summary;
   } catch (e) {
     const error = e instanceof Error ? e : new Error(String(e));
@@ -131,9 +136,11 @@ export function pauseSyncV2(): void { paused = true; }
 export function resumeSyncV2(): void { paused = false; }
 
 /** Test-only: pause background (poll/resume/initial) syncs while still
- * allowing manual/local-save syncs. Used to make scenario timing deterministic. */
-export function pauseAutoSyncV2(): void { autoPaused = true; }
-export function resumeAutoSyncV2(): void { autoPaused = false; }
+ * allowing manual/local-save syncs. Used to make scenario timing deterministic.
+ * Also stops the SSE live stream — otherwise a live pull would fetch a peer's
+ * change before a test's explicit `syncNow()`, defeating the determinism. */
+export function pauseAutoSyncV2(): void { autoPaused = true; void stopLiveSync(); }
+export function resumeAutoSyncV2(): void { autoPaused = false; void ensureLiveSync(); }
 
 export async function waitForSyncIdleV2(): Promise<void> {
   while (syncing) {
