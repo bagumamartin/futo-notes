@@ -413,7 +413,7 @@ pub async fn connect(
         }
     };
 
-    let loaded = state::load(notes_root);
+    let loaded = state::load(notes_root).reset_if_collection_changed(&collection_id);
     let connected = ConnectedState {
         base_url: server_url.to_owned(),
         token: login.token.clone(),
@@ -425,8 +425,13 @@ pub async fn connect(
     };
 
     // Persist right away so a crash mid-sync recovers the loaded map.
-    state::persist(notes_root, &connected.object_map, connected.max_version)
-        .map_err(SyncErrorKind::Io)?;
+    state::persist(
+        notes_root,
+        &connected.object_map,
+        connected.max_version,
+        &connected.collection_id,
+    )
+    .map_err(SyncErrorKind::Io)?;
 
     Ok((
         connected,
@@ -467,7 +472,7 @@ pub async fn resume(
         .await
         .map_err(SyncErrorKind::crypto)?;
 
-    let loaded = state::load(notes_root);
+    let loaded = state::load(notes_root).reset_if_collection_changed(collection_id);
     Ok(ConnectedState {
         base_url: server_url.to_owned(),
         token: token.to_owned(),
@@ -918,7 +923,7 @@ pub async fn run_pull(
         );
     }
     next.max_version = next.max_version.max(new_max);
-    state::persist(notes_root_path, &next.object_map, next.max_version)
+    state::persist(notes_root_path, &next.object_map, next.max_version, &next.collection_id)
         .map_err(SyncErrorKind::Io)?;
 
     Ok((
@@ -1492,7 +1497,7 @@ pub async fn run_push(
                     }
                     next.max_version = next.max_version.max(max_now);
                     if let Err(e) =
-                        state::persist(notes_root_path, &next.object_map, next.max_version)
+                        state::persist(notes_root_path, &next.object_map, next.max_version, &next.collection_id)
                     {
                         eprintln!("[e2ee] push checkpoint persist failed: {e}");
                     }
@@ -1520,7 +1525,7 @@ pub async fn run_push(
             next.object_map.insert(k, v);
         }
         next.max_version = next.max_version.max(max_tail);
-        if let Err(e) = state::persist(notes_root_path, &next.object_map, next.max_version) {
+        if let Err(e) = state::persist(notes_root_path, &next.object_map, next.max_version, &next.collection_id) {
             eprintln!("[e2ee] push final checkpoint persist failed: {e}");
         }
     }
@@ -1792,7 +1797,7 @@ pub async fn run_push(
         next.object_map.insert(filename.clone(), entry.clone());
     }
     next.max_version = next.max_version.max(new_max);
-    state::persist(notes_root_path, &next.object_map, next.max_version)
+    state::persist(notes_root_path, &next.object_map, next.max_version, &next.collection_id)
         .map_err(SyncErrorKind::Io)?;
 
     Ok((
@@ -1979,7 +1984,7 @@ async fn delete_synced_filename(
     if change_seq > state.max_version {
         state.max_version = change_seq;
     }
-    state::persist(notes_root_path, &state.object_map, state.max_version)
+    state::persist(notes_root_path, &state.object_map, state.max_version, &state.collection_id)
         .map_err(SyncErrorKind::Io)?;
     Ok(true)
 }
@@ -2260,7 +2265,7 @@ async fn reconcile_empty_map(
         next.object_map.insert(filename, entry);
     }
     next.max_version = next.max_version.max(new_max_version);
-    state::persist(notes_root_path, &next.object_map, next.max_version)
+    state::persist(notes_root_path, &next.object_map, next.max_version, &next.collection_id)
         .map_err(SyncErrorKind::Io)?;
 
     // Surface adoptions as real downloads. Without this the empty-map

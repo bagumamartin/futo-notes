@@ -44,7 +44,12 @@ export async function startServer(port, repoRoot, options = {}) {
   const syncDelayMs = options.syncDelayMs ?? 0;
   const dataDir = mkdtempSync(join(tmpdir(), 'sf-test-server-'));
   const blobDir = join(dataDir, 'blobs');
-  const serverPort = syncDelayMs > 0 ? port + 1000 : port;
+  // When a delay proxy is requested, the real server moves to port + 1500 and
+  // the proxy takes `port`. NOT +1000: with the suite's base port 4000 that
+  // lands on 5000, which macOS ControlCenter (AirPlay Receiver) holds —
+  // EADDRINUSE on any solo run of a delayed scenario. 5500+ is clear of
+  // AirPlay's 5000/7000.
+  const serverPort = syncDelayMs > 0 ? port + 1500 : port;
   const serverRepo = resolve(
     process.env.FUTO_NOTES_E2EE_SERVER_REPO || '/home/justin/Developer/futo-notes-server',
   );

@@ -44,6 +44,16 @@ struct EditorWebView: UIViewRepresentable {
         webView.isOpaque = false
         webView.backgroundColor = .clear
         webView.scrollView.backgroundColor = .clear
+        // The page owns ALL scrolling (CM6's .cm-scroller scrolls internally;
+        // html/body are overflow:hidden — see editor.html). The OUTER
+        // UIScrollView must therefore never move: when it can, WebKit's
+        // keyboard "reveal focused element" behavior pans it, after which
+        // touch coordinates and layout coordinates disagree and every tap
+        // places the caret ABOVE the touched point by the pan amount.
+        webView.scrollView.isScrollEnabled = false
+        webView.scrollView.bounces = false
+        webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.automaticallyAdjustsScrollIndicatorInsets = false
         #if DEBUG
         if #available(iOS 16.4, *) {
             webView.isInspectable = true

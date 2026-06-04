@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futo_notes_sync::live::{watch, LiveFuture, LiveHandle};
+use futo_notes_sync::live::{watch, LiveFuture, LiveHandle, SyncSessionListener};
 use futo_notes_sync::state::ConnectedState;
 use futo_notes_sync::{SyncCounts, SyncProgress};
 use tokio::sync::{mpsc, Mutex};
@@ -24,6 +24,26 @@ struct Recorded {
     synced: u32,
     downloaded: u32,
     errors: Vec<String>,
+}
+
+/// Records the live loop's lifecycle callbacks. Implements the new
+/// `SyncSessionListener` trait the loop projects events onto (replacing the
+/// old per-callback `LiveHandle` fields).
+struct Recorder(Arc<std::sync::Mutex<Recorded>>);
+
+impl SyncSessionListener for Recorder {
+    fn on_synced(&self, counts: SyncCounts) {
+        let mut g = self.0.lock().unwrap();
+        g.synced += 1;
+        g.downloaded += counts.downloaded;
+    }
+    fn on_connected(&self) {
+        self.0.lock().unwrap().connected += 1;
+    }
+    fn on_error(&self, message: String) {
+        self.0.lock().unwrap().errors.push(message);
+    }
+    fn on_stopped(&self) {}
 }
 
 /// Build a `LiveHandle` over a shared session cell, recording callbacks. This
@@ -67,22 +87,27 @@ fn make_handle(
                 })
             })
         },
-        on_synced: {
-            let rec = rec.clone();
-            Box::new(move |c: SyncCounts| {
-                let mut g = rec.lock().unwrap();
-                g.synced += 1;
-                g.downloaded += c.downloaded;
+        push: {
+            let state = state.clone();
+            let vault = vault.clone();
+            Box::new(move || -> LiveFuture<Result<Option<SyncCounts>, String>> {
+                let state = state.clone();
+                let vault = vault.clone();
+                Box::pin(async move {
+                    let snap = match state.lock().await.clone() {
+                        Some(s) => s,
+                        None => return Ok(None),
+                    };
+                    let (summary, after) =
+                        futo_notes_sync::run_push(&snap, &vault, &no_progress, &no_pre_write)
+                            .await
+                            .map_err(|e| format!("{e:?}"))?;
+                    *state.lock().await = Some(after);
+                    Ok(Some((&summary).into()))
+                })
             })
         },
-        on_connected: {
-            let rec = rec.clone();
-            Box::new(move || rec.lock().unwrap().connected += 1)
-        },
-        on_error: {
-            let rec = rec.clone();
-            Box::new(move |m: String| rec.lock().unwrap().errors.push(m))
-        },
+        listener: Arc::new(Recorder(rec)),
     }
 }
 
@@ -139,8 +164,10 @@ async fn auto_pull_on_peer_push() {
     let rec = Arc::new(std::sync::Mutex::new(Recorded::default()));
 
     let (cancel_tx, cancel_rx) = mpsc::channel(1);
+    // Auto-push signal: held but never fired (these tests exercise pull only).
+    let (_note_tx, note_rx) = mpsc::channel(1);
     let handle = make_handle(state.clone(), rec.clone(), vault_a.clone());
-    let join = tokio::spawn(watch(handle, cancel_rx));
+    let join = tokio::spawn(watch(handle, cancel_rx, note_rx));
 
     // Stream connects + does its initial catch-up pull.
     assert!(
@@ -190,8 +217,9 @@ async fn reconnect_catches_missed_change() {
 
     // First session, then tear the stream down (simulate going offline).
     let (c1_tx, c1_rx) = mpsc::channel(1);
+    let (_n1_tx, n1_rx) = mpsc::channel(1);
     let h1 = make_handle(state.clone(), rec.clone(), vault_a.clone());
-    let j1 = tokio::spawn(watch(h1, c1_rx));
+    let j1 = tokio::spawn(watch(h1, c1_rx, n1_rx));
     assert!(
         wait_until(|| rec.lock().unwrap().connected >= 1, Duration::from_secs(8)).await,
         "live stream never connected; errors={:?}",
@@ -208,8 +236,9 @@ async fn reconnect_catches_missed_change() {
 
     // Reconnect: the fresh `ready` (initial pull) must catch the missed note.
     let (c2_tx, c2_rx) = mpsc::channel(1);
+    let (_n2_tx, n2_rx) = mpsc::channel(1);
     let h2 = make_handle(state.clone(), rec.clone(), vault_a.clone());
-    let j2 = tokio::spawn(watch(h2, c2_rx));
+    let j2 = tokio::spawn(watch(h2, c2_rx, n2_rx));
 
     let note_path = vault_a.join(format!("{title}.md"));
     let caught = wait_until(|| note_path.exists(), Duration::from_secs(8)).await;

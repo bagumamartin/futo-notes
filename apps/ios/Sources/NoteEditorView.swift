@@ -84,6 +84,22 @@ struct NoteEditorView: View {
             content = loaded
             savedContent = loaded
         }
+        .onReceive(store.$notes) { _ in
+            // Live-sync refresh for the OPEN note. A live pull rewrites the
+            // file and reloads the store; without this, the open editor keeps
+            // showing (and on exit, SAVES BACK) a stale base — silently
+            // clobbering the remote edit. Adopt the on-disk content only when
+            // the local draft is clean; a dirty draft still wins (same rule as
+            // the desktop's external-change handling).
+            guard didLoadFromDisk else { return }
+            guard content == savedContent else { return } // unsaved edits win
+            guard store.exists(noteId) else { return }
+            let disk = store.read(noteId)
+            if disk != savedContent {
+                content = disk
+                savedContent = disk
+            }
+        }
         .onDisappear {
             // Flush a pending save, but only if the content actually changed and
             // the note still exists (don't bump mtime on a no-edit open/close,

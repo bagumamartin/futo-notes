@@ -297,7 +297,11 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
         const freshContent = await readNote(currentOriginalId);
         if (freshContent !== deps.getEditorContent()) {
           const editedDuringSync = deps.getEditVersion() !== (syncCoord?.getSyncStartEditVersion() ?? 0);
-          if (!editedDuringSync) {
+          // hasOpenDraftChanges reads the LIVE editor doc synchronously, so it
+          // also catches a keystroke whose rAF-coalesced onchange hasn't
+          // delivered yet (editVersion not bumped) — without it, the adopt
+          // below would replace the doc and silently swallow that keystroke.
+          if (!editedDuringSync && !deps.hasOpenDraftChanges()) {
             deps.applyExternalContent(freshContent);
           }
         }

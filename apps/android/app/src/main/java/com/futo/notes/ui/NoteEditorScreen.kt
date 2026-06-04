@@ -82,6 +82,23 @@ fun NoteEditorScreen(
         }
     }
 
+    // Live-sync refresh for the OPEN note. A live pull rewrites the file and
+    // reloads the store; without this, the open editor keeps showing (and on
+    // exit, SAVES BACK) a stale base — silently clobbering the remote edit.
+    // Adopt the on-disk content only when the local draft is clean; a dirty
+    // draft still wins. Mirrors the iOS NoteEditorView behavior.
+    LaunchedEffect(initialNoteId) {
+        snapshotFlow { store.notes }.collect {
+            if (content == savedContent && store.exists(noteId)) {
+                val disk = store.read(noteId)
+                if (disk != savedContent) {
+                    content = disk
+                    savedContent = disk
+                }
+            }
+        }
+    }
+
     // Debounced rename (500 ms) — the filename IS the title; Rust resolves
     // collisions and returns the final id.
     LaunchedEffect(initialNoteId) {

@@ -3,10 +3,9 @@
     statusMessage: string;
     indicatorVisible: boolean;
     offline: boolean;
-    live: boolean;
   }
 
-  let { statusMessage, indicatorVisible, offline, live }: Props = $props();
+  let { statusMessage, indicatorVisible, offline }: Props = $props();
 </script>
 
 {#if offline}
@@ -27,24 +26,4 @@
       <path d="M21 12a9 9 0 1 1-6.219-8.56"/>
     </svg>
   </div>
-{:else if live}
-  <div class="sync-indicator sync-live">
-    <span class="sync-live-dot"></span>Live
-  </div>
 {/if}
-
-<style>
-  .sync-live {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 11px;
-    color: var(--color-muted);
-  }
-  .sync-live-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--color-primary);
-  }
-</style>

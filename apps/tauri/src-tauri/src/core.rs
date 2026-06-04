@@ -380,6 +380,22 @@ fn map_notify_event(event: &Event) -> Option<MappedEvent> {
 /// watcher doesn't emit events for files the indexer ignored.
 fn relative_md_path(base: &Path, path: &Path) -> Option<String> {
     let stripped = path.strip_prefix(base).ok()?;
+    relative_md_path_stripped(stripped)
+}
+
+/// `relative_md_path` against multiple candidate spellings of the watch root,
+/// returning the first that strips. The watcher needs BOTH the canonical and
+/// the raw base: macOS FSEvents reports event paths under the canonical
+/// prefix (`/private/var/...`) regardless of how the dir was registered,
+/// while Linux inotify reports them under the registered (raw, possibly
+/// symlinked) spelling. Stripping against only one of the two silently drops
+/// every event on the other platform when the notes root sits behind a
+/// symlink.
+fn relative_md_path_any(bases: &[PathBuf], path: &Path) -> Option<String> {
+    bases.iter().find_map(|base| relative_md_path(base, path))
+}
+
+fn relative_md_path_stripped(stripped: &Path) -> Option<String> {
     let s = stripped.to_str()?;
     if !s.ends_with(".md") && !s.ends_with(".txt") {
         return None;
@@ -674,7 +690,22 @@ pub async fn fs_start_watcher(app: AppHandle, state: State<'_, CoreState>) -> Re
 
         let base = notes_root(&app)?;
         let app_handle = app.clone();
-        let watch_base = base.clone();
+        // Strip event paths against BOTH spellings of the watch root. macOS
+        // FSEvents reports paths under the canonical prefix (`/private/var/…`)
+        // even when the dir was registered via its symlinked path (`/var/…`);
+        // Linux inotify reports them under the registered raw spelling. Keeping
+        // only one prefix silently drops every event on the other platform
+        // when the notes root sits behind a symlink — see relative_md_path_any.
+        let watch_bases: Vec<PathBuf> = {
+            let mut v = Vec::with_capacity(2);
+            if let Ok(canonical) = base.canonicalize() {
+                v.push(canonical);
+            }
+            if !v.contains(&base) {
+                v.push(base.clone());
+            }
+            v
+        };
         let pending_for_handler = pending_renames.clone();
         let mut watcher = RecommendedWatcher::new(
             move |res: Result<Event, _>| {
@@ -701,7 +732,7 @@ pub async fn fs_start_watcher(app: AppHandle, state: State<'_, CoreState>) -> Re
                         .collect();
                     for cookie in stale {
                         if let Some(p) = pending.remove(&cookie) {
-                            if let Some(rel) = relative_md_path(&watch_base, &p.from_path) {
+                            if let Some(rel) = relative_md_path_any(&watch_bases, &p.from_path) {
                                 emit_fs_change(
                                     &app_handle,
                                     &suppressed_watcher_events,
@@ -732,7 +763,7 @@ pub async fn fs_start_watcher(app: AppHandle, state: State<'_, CoreState>) -> Re
                         }
                         // No cookie / no path: best-effort treat as delete.
                         if let Some(path) = first {
-                            if let Some(rel) = relative_md_path(&watch_base, &path) {
+                            if let Some(rel) = relative_md_path_any(&watch_bases, &path) {
                                 emit_fs_change(
                                     &app_handle,
                                     &suppressed_watcher_events,
@@ -742,7 +773,7 @@ pub async fn fs_start_watcher(app: AppHandle, state: State<'_, CoreState>) -> Re
                             }
                         }
                         for path in paths_iter {
-                            if let Some(rel) = relative_md_path(&watch_base, &path) {
+                            if let Some(rel) = relative_md_path_any(&watch_bases, &path) {
                                 emit_fs_change(
                                     &app_handle,
                                     &suppressed_watcher_events,
@@ -763,8 +794,8 @@ pub async fn fs_start_watcher(app: AppHandle, state: State<'_, CoreState>) -> Re
                                 None
                             };
                             if let Some(from) = from_path {
-                                let from_rel = relative_md_path(&watch_base, &from);
-                                let to_rel = relative_md_path(&watch_base, &to);
+                                let from_rel = relative_md_path_any(&watch_bases, &from);
+                                let to_rel = relative_md_path_any(&watch_bases, &to);
                                 match (from_rel, to_rel) {
                                     (Some(f), Some(t)) => emit_fs_rename(
                                         &app_handle,
@@ -790,7 +821,7 @@ pub async fn fs_start_watcher(app: AppHandle, state: State<'_, CoreState>) -> Re
                             }
                         }
                         if let Some(path) = to_path {
-                            if let Some(rel) = relative_md_path(&watch_base, &path) {
+                            if let Some(rel) = relative_md_path_any(&watch_bases, &path) {
                                 emit_fs_change(
                                     &app_handle,
                                     &suppressed_watcher_events,
@@ -800,7 +831,7 @@ pub async fn fs_start_watcher(app: AppHandle, state: State<'_, CoreState>) -> Re
                             }
                         }
                         for path in paths_iter {
-                            if let Some(rel) = relative_md_path(&watch_base, &path) {
+                            if let Some(rel) = relative_md_path_any(&watch_bases, &path) {
                                 emit_fs_change(
                                     &app_handle,
                                     &suppressed_watcher_events,
@@ -812,7 +843,7 @@ pub async fn fs_start_watcher(app: AppHandle, state: State<'_, CoreState>) -> Re
                     }
                     MappedEvent::Add => {
                         for path in event.paths {
-                            if let Some(rel) = relative_md_path(&watch_base, &path) {
+                            if let Some(rel) = relative_md_path_any(&watch_bases, &path) {
                                 emit_fs_change(
                                     &app_handle,
                                     &suppressed_watcher_events,
@@ -824,7 +855,7 @@ pub async fn fs_start_watcher(app: AppHandle, state: State<'_, CoreState>) -> Re
                     }
                     MappedEvent::Change => {
                         for path in event.paths {
-                            if let Some(rel) = relative_md_path(&watch_base, &path) {
+                            if let Some(rel) = relative_md_path_any(&watch_bases, &path) {
                                 emit_fs_change(
                                     &app_handle,
                                     &suppressed_watcher_events,
@@ -836,7 +867,7 @@ pub async fn fs_start_watcher(app: AppHandle, state: State<'_, CoreState>) -> Re
                     }
                     MappedEvent::Unlink => {
                         for path in event.paths {
-                            if let Some(rel) = relative_md_path(&watch_base, &path) {
+                            if let Some(rel) = relative_md_path_any(&watch_bases, &path) {
                                 emit_fs_change(
                                     &app_handle,
                                     &suppressed_watcher_events,
@@ -1642,6 +1673,67 @@ mod tests {
         let p = base.join("Specs").join("foo.md");
         let rel = relative_md_path(&base, &p).unwrap();
         assert_eq!(rel, "Specs/foo.md");
+        cleanup_temp_dir(&base);
+    }
+
+    // The watcher canonicalizes its base before stripping event paths because
+    // macOS FSEvents reports paths under the canonical prefix (e.g.
+    // `/private/var/...`) even when the dir was watched via its symlinked form
+    // (`/var/...`). If the base is NOT canonicalized, `strip_prefix` fails for
+    // every event and the watcher silently delivers nothing. This guards that
+    // a canonical base + canonical event path strips, while a symlinked base +
+    // canonical event path does NOT — proving why the canonicalize step matters.
+    #[test]
+    fn relative_md_path_requires_matching_prefix_canonicalization() {
+        let base = temp_notes_dir();
+        let canonical_base = base.canonicalize().unwrap();
+        let event_path = canonical_base.join("note.md");
+
+        // Canonical base vs canonical event path → strips fine.
+        assert_eq!(
+            relative_md_path(&canonical_base, &event_path).as_deref(),
+            Some("note.md")
+        );
+
+        // A base with an extra `foo/..` component that resolves to the same dir
+        // but is NOT byte-identical fails the lexical strip — the watcher must
+        // canonicalize its base so this mismatch never occurs at runtime.
+        let noncanonical_base = base.join("foo").join("..");
+        assert_eq!(relative_md_path(&noncanonical_base, &event_path), None);
+
+        cleanup_temp_dir(&base);
+    }
+
+    // The watcher strips against BOTH the canonical and the raw base spelling:
+    // macOS FSEvents reports event paths under the canonical prefix, but Linux
+    // inotify reports them under the registered (raw) spelling. With only the
+    // canonical base, a symlinked notes root on Linux drops every event; with
+    // only the raw base, macOS does. relative_md_path_any must accept either.
+    #[test]
+    fn relative_md_path_any_accepts_canonical_and_raw_spellings() {
+        let base = temp_notes_dir();
+        let canonical_base = base.canonicalize().unwrap();
+        // A raw spelling that resolves to the same dir but is not
+        // byte-identical (stands in for a symlinked root).
+        let raw_base = base.join("foo").join("..");
+        let bases = vec![canonical_base.clone(), raw_base.clone()];
+
+        // Event reported under the canonical prefix (macOS FSEvents).
+        assert_eq!(
+            relative_md_path_any(&bases, &canonical_base.join("note.md")).as_deref(),
+            Some("note.md")
+        );
+        // Event reported under the raw prefix (Linux inotify).
+        assert_eq!(
+            relative_md_path_any(&bases, &raw_base.join("note.md")).as_deref(),
+            Some("note.md")
+        );
+        // Unrelated path still rejected.
+        assert_eq!(
+            relative_md_path_any(&bases, Path::new("/elsewhere/note.md")),
+            None
+        );
+
         cleanup_temp_dir(&base);
     }
 

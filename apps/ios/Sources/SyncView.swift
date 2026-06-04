@@ -54,11 +54,6 @@ struct SyncView: View {
                         Text(sync.status)
                             .foregroundStyle(sync.connected ? .primary : .secondary)
                     }
-                    if sync.connected {
-                        Text(sync.live ? "● Live" : "○ Reconnecting…")
-                            .font(.caption)
-                            .foregroundStyle(sync.live ? Theme.primary : .secondary)
-                    }
                     if let err = sync.lastError {
                         Text(err)
                             .font(.caption)

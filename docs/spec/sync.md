@@ -15,15 +15,33 @@ client uploads opaque encrypted blobs — note content is encrypted before uploa
   "Disconnect". → SyncScreen.kt
 - Errors surface inline; a progress indicator shows while a sync is busy.
 - An edit made on one device appears on another device after a sync cycle.
+- The persisted sync state (`.e2ee-state.json`) is tagged with the server
+  collection it describes; connecting to a **different** collection (vault
+  reset, account recreation, server wipe) resets the cursor + object map and
+  re-reconciles from scratch. Without this, the stale `max_version` can sit
+  beyond the new collection's head and every pull silently comes back empty —
+  the client never sees remote changes again (observed 2026-06-04 on all three
+  clients). Untagged pre-existing state files (and legacy imports) are
+  UNKNOWN provenance and reset the same way — trusting them once (the
+  original behavior) re-persisted a possibly-stale cursor tagged with the new
+  collection, permanently burying the corruption for exactly the cohort the
+  tag was meant to heal; a stale object map is equally bad on the push side
+  (entries claiming the server holds a note make the push skip it). The reset
+  costs one re-reconcile through the empty-map path, which hash-dedups
+  against local files. → futo-notes-sync
+  `state::Loaded::reset_if_collection_changed`
 
 ## Live sync (SSE)
 
 - After connecting, the client opens the server's SSE stream
   (`GET /api/sync/events`) and pulls automatically on every `ready`/`change`
-  event, so a remote edit appears **without a manual "Sync now"**. A "● Live"
-  indicator shows while the stream is connected. → futo-notes-sync `live::watch`,
-  `SyncClient::start_live` (native), `e2ee_start_live` + SyncStatusBar.svelte
-  (desktop)
+  event, so a remote edit appears **without a manual "Sync now"**. The stream
+  state is NOT surfaced as a "Live" label — that label was removed everywhere
+  (2026-06-04): it tracked the reconnect task being alive, not an
+  authenticated stream, so it stayed lit while every request 401'd. Errors
+  surface via the status/lastError line instead. → futo-notes-sync
+  `live::watch`, `SyncClient::start_live` (native), `e2ee_start_live` +
+  SyncStatusBar.svelte (desktop)
 - The `change` event is a doorbell only (`{collectionId, currentVersion}`, no
   content); the client always pulls from its persisted `max_version` cursor, so
   it is robust to missed/duplicated events.
@@ -82,6 +100,35 @@ client uploads opaque encrypted blobs — note content is encrypted before uploa
 - A legacy `.app-state.json` is migrated on first run. → migration plan Phase 5
 - Concurrent moves of the same note dedup to a single winner
   (`pick_duplicate_move_losers`). → migration plan Phase 5
+- `write_atomic_text` overwrites a destination that differs only in **filename
+  case** from an existing file instead of failing. On case-insensitive
+  filesystems (default APFS on macOS/iOS, NTFS) `fs::rename` returns EEXIST for
+  a case-variant destination; before the fix one colliding note aborted the
+  *entire* sync apply mid-download. The recovery PARKS the colliding entry as
+  a hidden `.sf-bak-…` file (restored if the retry fails, deleted on success)
+  rather than deleting it first — a crash mid-recovery leaves the old bytes
+  recoverable on disk instead of losing them. → futo-notes-core `files.rs`
+  (`park_case_variants` + retry; regression test
+  `write_atomic_text_overwrites_case_variant`)
+
+- A save may only persist content read from a **live** editor view. The
+  desktop editor's `getContent()` returns `undefined` (never `''`) when the
+  CM6 view is destroyed or not yet mounted, and every save path treats
+  `undefined` as "no editor — skip". An empty string from a dead view is
+  indistinguishable from "the user deleted everything": a stale flush firing
+  against a torn-down editor saved `''` over the open note and sync
+  propagated the truncation to every connected device (observed 2026-06-04
+  via a dev HMR swap; the same teardown race exists on note-switch/quit).
+  → editorContentSync `readDocContent`, MarkdownEditor `getContent`
+
+> **Gap:** reconciliation of two *distinct* notes whose filenames differ only by
+> case (e.g. `welcome.md` on a case-sensitive vault vs `Welcome.md` on a
+> case-insensitive one) is undefined. Observed during mixed-vault convergence
+> (2026-06-04, mac ↔ iOS sim ↔ Android emu): the rename/hash reconciliation
+> tombstoned **both** objects on the server, deleting the note from every
+> client — silent data loss of one note. The EEXIST crash is fixed (above), but
+> a case-collision policy (conflict-copy mint, e.g. `welcome (conflict).md`)
+> is still needed.
 
 ## Polling
 
@@ -91,3 +138,30 @@ client uploads opaque encrypted blobs — note content is encrypted before uploa
 - Native shells do not run a foreground poll loop; the SSE live stream plus its
   ~45 s safety poll cover liveness (see "Live sync (SSE)"). → futo-notes-sync
   `live::watch`
+
+- A remote edit to the **currently-open note** is adopted into the open editor
+  when the local draft is clean (`content == savedContent`); a dirty draft
+  still wins and is never overwritten. Without this, the open editor kept
+  showing a stale base and — worse — SAVED IT BACK on exit, silently
+  clobbering the remote edit (observed 2026-06-04). → NoteEditorView.swift
+  (`onReceive(store.$notes)`), NoteEditorScreen.kt (`snapshotFlow
+  { store.notes }`)
+- The desktop adopt works for **every consecutive** remote edit, not just the
+  first. The adopt's own programmatic `setEditorContent` echoes back through
+  the editor's rAF-coalesced `onchange` one frame later — after the
+  synchronous `suppressSaveOnChange` window has closed — and used to count as
+  a user edit (`editVersion++`), which made `handleSyncComplete`'s
+  edited-during-sync gate silently skip every subsequent adopt until the note
+  was reopened (observed 2026-06-04: iPhone edit #1 appeared in the open mac
+  editor, edit #2 never did). Echo deliveries (content identical to both the
+  session and saved content) are now dropped before the edit bookkeeping, and
+  the adopt gate additionally checks `hasOpenDraftChanges()` (a synchronous
+  live-doc read) so a keystroke whose rAF delivery is still in flight can
+  never be clobbered by the adopt. → noteSession `isEditorChangeEcho`,
+  syncManager `handleSyncComplete`
+
+> **Gap:** the native clean-adopt resets the editor caret (the embed's
+> `FutoEditor.setContent` does a full replacement). The desktop's
+> `applyExternalContent` preserves the selection and parks dirty drafts as
+> conflict copies; the native shells adopt-when-clean / keep-draft-when-dirty
+> without selection preservation or conflict-copy minting.

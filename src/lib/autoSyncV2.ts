@@ -118,7 +118,12 @@ export function notifySavedV2(filename?: string): void {
   if (filename) {
     void markDirtyUpsert(filename);
   }
-  void notifyNoteChanged();
+  // While auto-sync is paused (test-only determinism) don't ping the Rust
+  // note_changed signal: the live loop is (being) torn down, and a ping that
+  // lands on a not-yet-stopped loop schedules a debounced push that races
+  // the scenario's explicit syncNow(). The edit is not lost — the next
+  // explicit sync pushes it.
+  if (!autoPaused) void notifyNoteChanged();
 }
 
 // Dirty journal stubs — E2EE sync compares local files against the object map
@@ -135,7 +140,14 @@ export function resumeSyncV2(): void { paused = false; }
  * allowing manual/local-save syncs. Used to make scenario timing deterministic.
  * Also stops the SSE live stream — otherwise a live pull would fetch a peer's
  * change before a test's explicit `syncNow()`, defeating the determinism. */
-export function pauseAutoSyncV2(): void { autoPaused = true; void stopLiveSync(); }
+export async function pauseAutoSyncV2(): Promise<void> {
+  autoPaused = true;
+  // Await the live-stream teardown: the harness's `await pauseAutoSync()`
+  // must guarantee no live loop survives to push/pull behind the scenario's
+  // back. Fire-and-forget here left a window where a still-draining loop
+  // raced the test's explicit syncNow().
+  await stopLiveSync();
+}
 export function resumeAutoSyncV2(): void { autoPaused = false; void ensureLiveSync(); }
 
 export async function waitForSyncIdleV2(): Promise<void> {

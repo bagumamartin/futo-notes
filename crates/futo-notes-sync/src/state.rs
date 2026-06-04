@@ -60,6 +60,12 @@ struct PersistedState {
     object_map: HashMap<String, E2eeObjectMapEntry>,
     #[serde(default)]
     max_version: u64,
+    /// Server collection this cursor/object-map describes. `None` on files
+    /// written before this field existed (and on legacy imports). The
+    /// orchestrator resets the state when the server-side collection identity
+    /// changes — see `reset_if_collection_changed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collection_id: Option<String>,
 }
 
 fn default_format_version() -> u8 {
@@ -109,6 +115,46 @@ pub struct Loaded {
     /// True when the map came from a legacy `.app-state.json` migration rather
     /// than `.e2ee-state.json` (the caller persists it forward on connect).
     pub migrated_legacy: bool,
+    /// Collection the persisted state belongs to (`None`: pre-field file or
+    /// legacy import — treated as "unknown, assume current").
+    pub collection_id: Option<String>,
+}
+
+impl Loaded {
+    /// Drop the persisted cursor + object map unless they are TAGGED with the
+    /// collection just connected to. A stale cursor silently blinds every
+    /// pull: `max_version` can sit beyond the new collection's head, so the
+    /// delta always comes back empty and remote changes never arrive. A stale
+    /// object map is just as bad on the push side: entries claiming the
+    /// server already holds a note make `plan_push` skip it, so pre-existing
+    /// notes silently never reach the new collection.
+    ///
+    /// `None` (pre-field state files, legacy imports) is treated as UNKNOWN
+    /// provenance and reset too — trusting it once preserved the stale-cursor
+    /// blindness forever for exactly the cohort the tag was added to heal
+    /// (the file gets tagged with the new collection on the next persist,
+    /// burying the corruption). The cost of the reset is one re-reconcile
+    /// through the empty-map path, which hash-dedups against local files —
+    /// no data loss, no conflict copies for identical content.
+    pub fn reset_if_collection_changed(self, current_collection_id: &str) -> Loaded {
+        match &self.collection_id {
+            Some(prev) if prev == current_collection_id => self,
+            // Empty state resets to itself — skip the scary log line.
+            None if self.max_version == 0 && self.object_map.is_empty() => self,
+            prev => {
+                let prev_desc = prev.as_deref().unwrap_or("<untagged>");
+                eprintln!(
+                    "[sync] persisted sync state is for collection {prev_desc}, connected to {current_collection_id}; resetting cursor + object map"
+                );
+                Loaded {
+                    object_map: HashMap::new(),
+                    max_version: 0,
+                    migrated_legacy: false,
+                    collection_id: None,
+                }
+            }
+        }
+    }
 }
 
 /// Load the persisted object map + max version. Prefers `.e2ee-state.json`;
@@ -119,6 +165,7 @@ pub fn load(notes_root: &Path) -> Loaded {
             object_map: state.object_map,
             max_version: state.max_version,
             migrated_legacy: false,
+            collection_id: state.collection_id,
         };
     }
     if let Some(state) = import_legacy_state(notes_root) {
@@ -126,12 +173,14 @@ pub fn load(notes_root: &Path) -> Loaded {
             object_map: state.object_map,
             max_version: state.max_version,
             migrated_legacy: true,
+            collection_id: state.collection_id,
         };
     }
     Loaded {
         object_map: HashMap::new(),
         max_version: 0,
         migrated_legacy: false,
+        collection_id: None,
     }
 }
 
@@ -174,20 +223,23 @@ fn import_legacy_state(notes_root: &Path) -> Option<PersistedState> {
         version: STATE_FORMAT_VERSION,
         object_map,
         max_version,
+        collection_id: None,
     })
 }
 
-/// Persist the given object map + max version to `.e2ee-state.json` in
-/// `notes_root` via an atomic write.
+/// Persist the given object map + max version (tagged with the collection
+/// they describe) to `.e2ee-state.json` in `notes_root` via an atomic write.
 pub fn persist(
     notes_root: &Path,
     object_map: &HashMap<String, E2eeObjectMapEntry>,
     max_version: u64,
+    collection_id: &str,
 ) -> Result<(), String> {
     let persisted = PersistedState {
         version: STATE_FORMAT_VERSION,
         object_map: object_map.clone(),
         max_version,
+        collection_id: Some(collection_id.to_owned()),
     };
     let json = serde_json::to_string_pretty(&persisted).map_err(|e| e.to_string())?;
     let path = state_file_path(notes_root);
@@ -234,7 +286,7 @@ mod tests {
         let root = temp_root();
         let mut map = HashMap::new();
         map.insert("note.md".to_owned(), entry("o1", 3, "bk1"));
-        persist(&root, &map, 10).unwrap();
+        persist(&root, &map, 10, "col-1").unwrap();
 
         let loaded = load(&root);
         assert_eq!(loaded.max_version, 10);
@@ -243,6 +295,65 @@ mod tests {
         assert_eq!(e.object_id, "o1");
         assert_eq!(e.version, 3);
         assert_eq!(e.blob_key, "bk1");
+        assert_eq!(loaded.collection_id.as_deref(), Some("col-1"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // Regression: after a server-side vault reset (DB wipe / account
+    // recreation) the new collection's head can sit BELOW the persisted
+    // cursor; reusing the old state makes every pull come back empty, so
+    // remote changes silently never arrive (observed 2026-06-04 across all
+    // three clients). Connecting to a different collection must reset.
+    #[test]
+    fn reset_when_collection_changes_keep_when_same() {
+        let root = temp_root();
+        let mut map = HashMap::new();
+        map.insert("note.md".to_owned(), entry("o1", 3, "bk1"));
+        persist(&root, &map, 29, "col-old").unwrap();
+
+        // Same collection: state survives.
+        let same = load(&root).reset_if_collection_changed("col-old");
+        assert_eq!(same.max_version, 29);
+        assert_eq!(same.object_map.len(), 1);
+
+        // Different collection: cursor + map dropped.
+        let reset = load(&root).reset_if_collection_changed("col-new");
+        assert_eq!(reset.max_version, 0);
+        assert!(reset.object_map.is_empty());
+        assert_eq!(reset.collection_id, None);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // Pre-field state files (no collectionId key) are UNKNOWN provenance and
+    // must reset like a changed collection. Trusting them once (the previous
+    // behavior) permanently preserved the stale-cursor blindness for exactly
+    // the cohort whose collection changed before the tag existed: the connect
+    // immediately re-persisted the bad cursor TAGGED with the new collection,
+    // burying the corruption.
+    #[test]
+    fn untagged_state_with_data_resets() {
+        let root = temp_root();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            state_file_path(&root),
+            r#"{"version":1,"object_map":{},"max_version":7}"#,
+        )
+        .unwrap();
+        let loaded = load(&root).reset_if_collection_changed("col-anything");
+        assert_eq!(loaded.max_version, 0);
+        assert!(loaded.object_map.is_empty());
+        assert_eq!(loaded.collection_id, None);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // A fresh client (no state at all) passes through untouched — the reset
+    // would be a no-op, but it must not log the scary corruption line.
+    #[test]
+    fn empty_untagged_state_passes_through() {
+        let root = temp_root();
+        let loaded = load(&root).reset_if_collection_changed("col-anything");
+        assert_eq!(loaded.max_version, 0);
+        assert!(loaded.object_map.is_empty());
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -310,7 +421,7 @@ mod tests {
         let root = temp_root();
         let mut map = HashMap::new();
         map.insert("canonical.md".to_owned(), entry("oc", 1, "bkc"));
-        persist(&root, &map, 3).unwrap();
+        persist(&root, &map, 3, "col-1").unwrap();
         std::fs::write(
             root.join(".app-state.json"),
             r#"{"e2eeMaxVersion":99,"e2eeObjectMap":{"legacy.md":{"objectId":"ol","version":1,"blobKey":"bl"}}}"#,
@@ -330,7 +441,7 @@ mod tests {
         let root = temp_root();
         delete_state_file(&root).unwrap();
         let map = HashMap::new();
-        persist(&root, &map, 0).unwrap();
+        persist(&root, &map, 0, "col-1").unwrap();
         assert!(state_file_path(&root).exists());
         delete_state_file(&root).unwrap();
         assert!(!state_file_path(&root).exists());

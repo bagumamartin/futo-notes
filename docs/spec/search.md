@@ -32,16 +32,20 @@ Implementation and perf details live in `docs/splade-search.md`.
 
 ## Status & platform coverage
 
-- Implemented in the **Tauri** app backend (`apps/tauri/src-tauri/src/search/` —
-  Tantivy `bm25/` per-note + `splade/` per-chunk indices, a custom
-  weighted-SPLADE scorer, and a background indexer) on the **`splade-merge`**
-  branch — not yet merged to main. → docs/splade-search.md
+- Implemented in the shared **`crates/futo-notes-search`** crate (Tantivy
+  `bm25/` per-note + `splade/` per-chunk indices, a custom weighted-SPLADE
+  scorer, and a background indexer), consumed by the Tauri app via the
+  `apps/tauri/src-tauri/src/search.rs` shim — merged to this branch in
+  `97b6a14`. On desktop it coexists with MiniSearch behind a status-ready gate
+  (`search_status`), and `search_notify` at the TS mutation chokepoint keeps the
+  index fresh. → docs/splade-search.md
 - Native shells (today): substring-only filtering over title / preview / tags.
   Empty query → recent 8; non-empty → result count + matches; ✕ clears; tapping
-  a result opens it. → SearchScreen.kt *(Android)*
+  a result opens it. → SearchScreen.kt *(Android)*, NoteListView.swift *(iOS)*
 
-> **Gap:** the hybrid search lives in the Tauri backend and is reachable only via
-> Tauri commands — it is NOT exposed through `futo-notes-ffi`. So the native
-> SwiftUI (`apps/ios`) and Compose (`apps/android`) shells stay substring-only.
-> Wiring the Tantivy/SPLADE subsystem into the FFI facade (or a shared crate) is
-> the remaining work for the native apps.
+> **Gap:** the hybrid search crate is reachable only via Tauri commands — it is
+> NOT exposed through `futo-notes-ffi` (the generated Swift/Kotlin bindings have
+> no search symbol; verified on-device 2026-06-04). So the native SwiftUI
+> (`apps/ios`) and Compose (`apps/android`) shells stay substring-only. Wiring
+> `futo-notes-search` into the FFI facade is the remaining work for the native
+> apps.

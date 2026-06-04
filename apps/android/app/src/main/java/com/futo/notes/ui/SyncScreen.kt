@@ -86,13 +86,6 @@ fun SyncScreen(store: NotesStore, sync: SyncManager, onBack: () -> Unit) {
                 )
             }
             Text(sync.status, style = FutoType.small, color = c.textSecondary)
-            if (sync.connected) {
-                Text(
-                    if (sync.live) "● Live" else "○ Reconnecting…",
-                    style = FutoType.small,
-                    color = if (sync.live) c.accent else c.textSecondary,
-                )
-            }
             sync.lastError?.let { Text(it, style = FutoType.small, color = c.danger) }
 
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
