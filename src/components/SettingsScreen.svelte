@@ -15,9 +15,14 @@
   interface Props {
     onclose: () => void;
     onimported: (count: number) => void;
+    /** F15: live auto/background sync failure from the sync manager. Shown in
+     *  the sync section so background errors surface without opening the bar's
+     *  hover tooltip. Cleared by the manager on the next successful sync. */
+    syncError?: boolean;
+    syncErrorMessage?: string;
   }
 
-  let { onclose, onimported }: Props = $props();
+  let { onclose, onimported, syncError = false, syncErrorMessage = '' }: Props = $props();
 
   let nuking = $state(false);
   let nukeConfirm = $state(false);
@@ -431,6 +436,10 @@
           <p class="settings-btn-desc settings-hint">Last sync: {syncLastAt ? formatRelativeTime(syncLastAt) : 'never'}</p>
           {#if syncStatus}
             <p class="settings-btn-desc settings-hint">{syncStatus}</p>
+          {:else if syncError}
+            <!-- F15: live auto/background sync failure (no manual status taking
+                 precedence). Mirrors the status-bar error indicator wording. -->
+            <p class="settings-btn-desc settings-hint">Sync failed: {syncErrorMessage}</p>
           {/if}
         </div>
       </section>

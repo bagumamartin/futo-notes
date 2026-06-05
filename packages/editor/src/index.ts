@@ -11,3 +11,4 @@ export * from './bridge';
 // typing latency (migration plan, Phase 3 adversarial note).
 export * from './filename';
 export * from './tags';
+export * from './preview';

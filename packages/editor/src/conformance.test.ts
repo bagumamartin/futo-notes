@@ -36,6 +36,7 @@ import {
   extractTags,
   extractHeaderTagBlock,
 } from './tags';
+import { makePreview } from './preview';
 import { isImageFilename, IMAGE_EXTENSIONS } from '@futo-notes/shared';
 
 const CONFORMANCE_DIR = join(dirname(fileURLToPath(import.meta.url)), '../../../tests/conformance');
@@ -76,6 +77,7 @@ const OPS: Record<string, (input: unknown) => unknown> = {
   },
   isImageFilename: (i) => isImageFilename(i as string),
   imageExtensions: () => [...IMAGE_EXTENSIONS],
+  makePreview: (i) => makePreview(i as string),
 };
 
 interface Case {

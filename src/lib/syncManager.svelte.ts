@@ -66,6 +66,10 @@ export interface SyncManager {
   readonly syncIndicatorVisible: boolean;
   /** Reactive: whether the app is offline. */
   readonly syncOffline: boolean;
+  /** Reactive: whether the last sync attempt failed (cleared on next successful sync). */
+  readonly syncError: boolean;
+  /** Reactive: human-readable message for the last sync error (empty when none). */
+  readonly syncErrorMessage: string;
   /** Reactive: whether the Rust SSE live stream is currently connected. */
   readonly live: boolean;
 
@@ -94,6 +98,22 @@ function isCollisionVariantId(sourceId: string, candidateId: string): boolean {
   return candidateId.startsWith(`${sourceId} (`) && /\(\d+\)$/.test(candidateId);
 }
 
+/**
+ * Human-readable message for a sync failure. Auto/background sync errors used
+ * to be swallowed into `console.warn` only (regression F15); this turns the raw
+ * error into the same wording the Settings panel uses for manual-sync failures
+ * so the status-bar indicator and Settings agree. `fetch` throws opaque
+ * `TypeError`s when the server is unreachable — rewrite those to something a
+ * user can act on.
+ */
+export function getSyncErrorMessage(error: unknown): string {
+  const msg = error instanceof Error ? error.message : String(error);
+  if (error instanceof TypeError && /failed to fetch|load failed|networkerror/i.test(msg)) {
+    return "Could not reach server — check the URL and make sure it's running";
+  }
+  return msg;
+}
+
 export function findActiveSyncRename(
   summary: Pick<SyncSummary, 'updatedIds' | 'deletedIds' | 'renamed'>,
   originalId: string,
@@ -120,6 +140,8 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
   let syncStatusMessage = $state('');
   let syncIndicatorVisible = $state(false);
   let syncOffline = $state(false);
+  let syncError = $state(false);
+  let syncErrorMessage = $state('');
   let live = $state(false);
 
   // ── Internal state ──
@@ -243,6 +265,10 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
   // ── Sync complete handler ──
 
   async function handleSyncComplete(summary: SyncSummary): Promise<void> {
+    // A successful sync (auto, manual, or live SSE) clears any prior error so
+    // the status-bar indicator and Settings stop showing a stale failure.
+    syncError = false;
+    syncErrorMessage = '';
     function applyActiveRename(fromId: string, toId: string): void {
       const meta = getNoteById(toId);
       const newTitle = meta?.title ?? toId;
@@ -358,7 +384,14 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
     const coord = syncCoord;
     startAutoSyncV2({
       onSyncComplete: handleSyncComplete,
-      onSyncError: (err) => console.warn('Auto-sync error:', err),
+      onSyncError: (err) => {
+        // F15: surface auto/background sync failures in the UI instead of only
+        // console.warn — the status-bar indicator + Settings read this state.
+        // Cleared on the next successful sync (handleSyncComplete).
+        syncError = true;
+        syncErrorMessage = getSyncErrorMessage(err);
+        console.warn('Auto-sync error:', err);
+      },
       flushPendingSave: deps.flushSave,
       shouldDeferSync: coord.shouldDeferSync,
       onOfflineChange: coord.onOfflineChange,
@@ -394,6 +427,8 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
     get syncStatusMessage() { return syncStatusMessage; },
     get syncIndicatorVisible() { return syncIndicatorVisible; },
     get syncOffline() { return syncOffline; },
+    get syncError() { return syncError; },
+    get syncErrorMessage() { return syncErrorMessage; },
     get live() { return live; },
 
     writeSuppressor,

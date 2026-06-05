@@ -14,6 +14,14 @@ client uploads opaque encrypted blobs — note content is encrypted before uploa
 - Once connected, the server URL is locked. The user can "Sync now" or
   "Disconnect". → SyncScreen.kt
 - Errors surface inline; a progress indicator shows while a sync is busy.
+- A failed **auto/background** sync (not just a manual "Sync now") surfaces too,
+  not only in the console: the desktop status bar shows a muted error indicator
+  (an ✕, distinct from the offline icon, which wins when there's no network)
+  whose hover tooltip carries the error message, and the Settings sync section
+  shows the same "Sync failed: …" line. Both clear on the next successful sync.
+  Opaque `fetch` `TypeError`s (server unreachable) are rewritten to an actionable
+  message. → syncManager.svelte.ts (`getSyncErrorMessage`, `syncError`),
+  SyncStatusBar.svelte, SettingsScreen.svelte (desktop)
 - An edit made on one device appears on another device after a sync cycle.
 - The persisted sync state (`.e2ee-state.json`) is tagged with the server
   collection it describes; connecting to a **different** collection (vault
