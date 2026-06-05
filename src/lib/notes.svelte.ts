@@ -552,15 +552,84 @@ export async function searchKeyword(query: string): Promise<SearchResultItem[]> 
   return search(query);
 }
 
+/**
+ * Apply a single external (watcher/sync) file change incrementally instead of
+ * re-scanning the whole vault. The `fs:change` event already names the file, so
+ * we touch exactly one `notesCache` entry + its MiniSearch index entry:
+ *
+ *   - file gone  → remove the cache entry + `removeFromSearchIndex(id)`
+ *   - file present → read its body once, re-derive title/preview/tags (the same
+ *     canonical rules optimistic local edits use), refresh the single entry, and
+ *     re-index it.
+ *
+ * Authoritative mtime comes from a `listNoteFiles()` dir-walk (metadata only —
+ * NO body reads), so the sidebar sort stays correct without the old N-body
+ * full rescan. Any unexpected failure falls back to `refreshNotesFromStorage()`
+ * so a partial update can never strand the cache. Bulk/unknown events still go
+ * through `refreshNotesFromStorage()` (see syncManager's bulk path).
+ */
 export async function handleExternalFileChange(
   filename: string,
 ): Promise<NotePreview | null> {
   // Filename is now the relative path under the notes root (e.g.
   // `Specs/foo.md`); strip `.md` to get the ID.
   const id = filename.replace(/\\/g, '/').replace(/\.md$/, '');
+  if (!id) return null;
 
-  await refreshNotesFromStorage();
-  return getNoteById(id) ?? null;
+  try {
+    const fs = getFS();
+    const exists = await fs.noteExists(id);
+    if (!exists) {
+      // Removal: drop the single entry + its index row. No I/O beyond the
+      // existence probe.
+      const had = notesCache.some((n) => n.id === id);
+      if (had) {
+        notesCache = notesCache.filter((n) => n.id !== id);
+        removeFromSearchIndex(id);
+        void persistIndex();
+      }
+      return null;
+    }
+
+    // Add/change: one body read + one metadata walk (no other body reads).
+    const body = await fs.readNote(id);
+    const mtime = await mtimeForId(fs, id);
+    const preview: NotePreview = {
+      id,
+      title: noteTitleFromId(id),
+      preview: makePreview(body),
+      modificationTime: mtime,
+      tags: noteTags(body),
+    };
+    const idx = notesCache.findIndex((n) => n.id === id);
+    if (idx >= 0) notesCache[idx] = preview;
+    else notesCache.push(preview);
+    addToSearchIndex({ id, title: noteTitleFromId(id), body, mtime });
+    void persistIndex();
+    return preview;
+  } catch (err) {
+    // A single-file update should never strand the cache: fall back to the
+    // coarse rescan on any unexpected failure.
+    console.warn(`[note-change] incremental update for "${id}" failed; full rescan:`, err);
+    await refreshNotesFromStorage();
+    return getNoteById(id) ?? null;
+  }
+}
+
+/** Authoritative mtime for a single note from a metadata-only dir walk
+ *  (no body reads). Falls back to the existing cache mtime, then `Date.now()`,
+ *  so the sort never regresses if the file vanished between probe and walk. */
+async function mtimeForId(fs: ReturnType<typeof getFS>, id: string): Promise<number> {
+  try {
+    const files = await fs.listNoteFiles();
+    const target = `${id}.md`;
+    for (const f of files) {
+      if (f.name.replace(/\\/g, '/') === target) return f.mtime;
+    }
+  } catch {
+    // fall through to cache/now
+  }
+  return getNoteById(id)?.modificationTime ?? Date.now();
 }
 
 export { readNote, noteExists, getUniqueNoteId } from './fileSystem';

@@ -412,7 +412,7 @@ async fn run_loop(
         let ctx2 = ctx.clone();
         tokio::task::spawn_blocking(move || {
             let _ = splade_trace(b"run_loop: phase 1 spawn_blocking started\n");
-            reconcile_bm25(&ctx2, &notes_root, &indices, &progress_arc, &status_arc);
+            let _ = reconcile_bm25(&ctx2, &notes_root, &indices, &progress_arc, &status_arc);
             let _ = splade_trace(b"run_loop: reconcile_bm25 returned\n");
         })
         .await
@@ -479,7 +479,7 @@ async fn run_loop(
                 let status_arc = status.clone();
                 let ctx2 = ctx.clone();
                 tokio::task::spawn_blocking(move || {
-                    reconcile_bm25(&ctx2, &notes_root, &indices, &progress, &status_arc);
+                    let _ = reconcile_bm25(&ctx2, &notes_root, &indices, &progress, &status_arc);
                     backfill_splade(&ctx2, &notes_root, &indices, &progress, &status_arc);
                 })
                 .await
@@ -632,48 +632,71 @@ fn apply_pending(
 /// affects both writers — without this pass, notes deleted while the app
 /// was closed would leave stale rows in both indices and ghost nodes in
 /// any downstream graph view.
+///
+/// Returns the number of notes actually re-read + re-indexed this pass. On a
+/// warm second launch with no edits this is 0 (the mtime gate skips the whole
+/// vault); tests assert on it to pin the gate.
 fn reconcile_bm25(
     ctx: &Ctx,
     notes_root: &Path,
     indices: &Arc<Mutex<TantivyIndices>>,
     progress: &Arc<Mutex<Progress>>,
     status: &Arc<Mutex<SearchStatus>>,
-) {
+) -> u32 {
     use std::collections::HashSet;
     let files = walk_md_files(notes_root);
     let total = files.len() as u32;
     let on_disk: HashSet<String> = files.iter().map(|(rel, _, _)| rel_to_note_id(rel)).collect();
     let mut deleted: Vec<String> = Vec::new();
+    let mut reindexed: u32 = 0;
     {
         let mut idx = match indices.lock() {
             Ok(g) => g,
-            Err(_) => return,
+            Err(_) => return 0,
         };
-        // Enumerate the *currently-committed* index before any writes from
-        // this run land. Anything in the index but not on disk was deleted
-        // while we were offline; tombstone it in both BM25 and SPLADE.
-        match idx.list_bm25_note_ids() {
-            Ok(indexed) => {
-                for note_id in indexed {
-                    if !on_disk.contains(&note_id) {
-                        idx.delete_note(&note_id);
-                        deleted.push(note_id);
-                    }
-                }
-            }
+        // Enumerate the *currently-committed* index (note_id → mtime) before any
+        // writes from this run land. One walk serves two purposes:
+        //   1. Deletion reconcile: anything in the index but not on disk was
+        //      deleted while we were offline; tombstone it in BM25 + SPLADE.
+        //   2. The mtime gate (F16): the BM25 index already stores a per-note
+        //      mtime, so we skip the `read_to_string` + delete+add for any note
+        //      whose file mtime hasn't moved past what's indexed. Without this,
+        //      reconcile re-reads + re-indexes the ENTIRE vault every launch.
+        //      Mirrors SPLADE's `Progress::should_skip` semantics, but reads the
+        //      authoritative mtime straight from the index (no extra sidecar).
+        let indexed_mtimes = match idx.bm25_note_mtimes() {
+            Ok(m) => m,
             Err(e) => {
-                eprintln!("[search/indexer] list_bm25_note_ids failed (continuing): {e}");
+                eprintln!("[search/indexer] bm25_note_mtimes failed (full reindex): {e}");
+                HashMap::new()
+            }
+        };
+        for (note_id, _) in indexed_mtimes.iter() {
+            if !on_disk.contains(note_id) {
+                idx.delete_note(note_id);
+                deleted.push(note_id.clone());
             }
         }
         for (rel, abs, mtime_ms) in &files {
+            let note_id = rel_to_note_id(rel);
+            // Skip notes already indexed at a mtime ≥ the file's. `mtime_ms > 0`
+            // guard matches `Progress::should_skip`: a 0 mtime means we couldn't
+            // stat the file, so never trust the gate and always re-read.
+            if *mtime_ms > 0 {
+                if let Some(&stored) = indexed_mtimes.get(&note_id) {
+                    if stored >= *mtime_ms {
+                        continue;
+                    }
+                }
+            }
             let Ok(body) = fs::read_to_string(abs) else {
                 continue;
             };
-            let note_id = rel_to_note_id(rel);
             let title = note_title(&note_id);
             let folder = folder_of(&note_id);
             let tags = extract_tags_inline(&body);
             idx.upsert_note_bm25(&note_id, &title, &body, &tags, &folder, *mtime_ms);
+            reindexed += 1;
         }
         if let Err(e) = idx.commit_bm25() {
             eprintln!("[search/indexer] bm25 commit failed: {e}");
@@ -702,12 +725,17 @@ fn reconcile_bm25(
             deleted.len()
         );
     }
+    eprintln!(
+        "[search/indexer] BM25 reconcile: {reindexed} new/changed of {total} total ({} skipped via mtime gate)",
+        total.saturating_sub(reindexed)
+    );
     if let Ok(mut s) = status.lock() {
         s.keyword = KeywordStatus { ready: true };
         s.splade.total = total;
     }
     let snap = status.lock().map(|s| s.clone()).unwrap_or_default();
     ctx.emit_status(&snap);
+    reindexed
 }
 
 fn backfill_splade(
@@ -1219,5 +1247,196 @@ fn extract_tags_inline(body: &str) -> String {
 fn cleanup_legacy(notes_root: &Path) {
     let _ = fs::remove_file(notes_root.join(".search-index-v1.json"));
     let _ = fs::remove_file(notes_root.join(".search-splade-v1.bin"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SpladeModelVariant;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    struct ScopedTempDir(PathBuf);
+    impl ScopedTempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!("futo-search-reconcile-{tag}-{ms}-{n}"));
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// BM25-only Ctx (no SPLADE model) + the Arc-wrapped state `reconcile_bm25`
+    /// needs. Opens fresh indices against `index_root`.
+    fn make_state(
+        index_root: &Path,
+    ) -> (
+        Ctx,
+        Arc<Mutex<TantivyIndices>>,
+        Arc<Mutex<Progress>>,
+        Arc<Mutex<SearchStatus>>,
+    ) {
+        let ctx = Ctx::new(Arc::new(|_| {}), None, None, SpladeModelVariant::Int8Dynamic);
+        let indices = Arc::new(Mutex::new(
+            TantivyIndices::open(index_root).expect("open indices"),
+        ));
+        let progress = Arc::new(Mutex::new(Progress::load(index_root)));
+        let status = Arc::new(Mutex::new(SearchStatus::default()));
+        (ctx, indices, progress, status)
+    }
+
+    fn run_reconcile(notes_root: &Path, index_root: &Path) -> u32 {
+        let (ctx, indices, progress, status) = make_state(index_root);
+        reconcile_bm25(&ctx, notes_root, &indices, &progress, &status)
+    }
+
+    /// F16 regression: the second BM25 reconcile over an unchanged vault must
+    /// re-index ZERO notes (the mtime gate skips the whole corpus). Before the
+    /// fix this re-read + re-indexed every note on every launch.
+    #[test]
+    fn warm_reconcile_skips_unchanged_vault() {
+        let vault = ScopedTempDir::new("vault");
+        let index = ScopedTempDir::new("index");
+        for i in 0..50 {
+            std::fs::write(
+                vault.path().join(format!("note-{i}.md")),
+                format!("body of note {i} with some words"),
+            )
+            .unwrap();
+        }
+
+        // First (cold) launch: every note is new → all re-indexed.
+        let cold = run_reconcile(vault.path(), index.path());
+        assert_eq!(cold, 50, "cold launch indexes the whole vault");
+
+        // Second (warm) launch against the same committed index: nothing changed
+        // on disk, so the gate skips everything.
+        let warm = run_reconcile(vault.path(), index.path());
+        assert_eq!(warm, 0, "warm launch must skip every unchanged note");
+    }
+
+    /// F16: a single edited note (newer mtime) is re-indexed; everything else
+    /// stays gated. Deleted notes are tombstoned without re-reading survivors.
+    #[test]
+    fn warm_reconcile_only_reindexes_changed_and_handles_deletion() {
+        let vault = ScopedTempDir::new("vault");
+        let index = ScopedTempDir::new("index");
+        for i in 0..20 {
+            std::fs::write(vault.path().join(format!("n{i}.md")), format!("v0 {i}")).unwrap();
+        }
+        assert_eq!(run_reconcile(vault.path(), index.path()), 20);
+
+        // Edit one note + bump its mtime past the indexed value.
+        let edited = vault.path().join("n7.md");
+        std::fs::write(&edited, "v1 changed body").unwrap();
+        let future = SystemTime::now() + std::time::Duration::from_secs(120);
+        filetime_set(&edited, future);
+
+        // Delete another note entirely.
+        std::fs::remove_file(vault.path().join("n3.md")).unwrap();
+
+        let warm = run_reconcile(vault.path(), index.path());
+        assert_eq!(warm, 1, "only the edited note is re-read + re-indexed");
+
+        // The deletion was reconciled: n3 is gone, the rest survive.
+        let idx = TantivyIndices::open(index.path()).unwrap();
+        let mut ids = idx.list_bm25_note_ids().unwrap();
+        ids.sort();
+        assert!(!ids.contains(&"n3".to_string()), "deleted note tombstoned");
+        assert_eq!(ids.len(), 19, "19 survivors");
+    }
+
+    /// Set a file's mtime to `when` so the gate sees a newer value. Uses a
+    /// short sleep + rewrite fallback if direct mtime control isn't available
+    /// (no filetime crate dep — we drive it through the OS via `utimes`).
+    fn filetime_set(path: &Path, when: SystemTime) {
+        let dur = when
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or(std::time::Duration::ZERO);
+        set_mtime_secs(path, dur.as_secs() as i64);
+    }
+
+    #[cfg(unix)]
+    fn set_mtime_secs(path: &Path, secs: i64) {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+        let times = [
+            libc_timeval { tv_sec: secs, tv_usec: 0 },
+            libc_timeval { tv_sec: secs, tv_usec: 0 },
+        ];
+        unsafe {
+            utimes(c.as_ptr(), times.as_ptr());
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn set_mtime_secs(path: &Path, _secs: i64) {
+        // Non-unix fallback: rewrite bumps mtime to "now", which is newer than
+        // the indexed value, satisfying the gate.
+        let body = std::fs::read(path).unwrap_or_default();
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[repr(C)]
+    struct libc_timeval {
+        tv_sec: i64,
+        tv_usec: i64,
+    }
+    #[cfg(unix)]
+    extern "C" {
+        fn utimes(path: *const std::os::raw::c_char, times: *const libc_timeval) -> i32;
+    }
+
+    /// Measurement harness (ignored by default — run with
+    /// `cargo test -p futo-notes-search measure_warm_reconcile_5k -- --ignored --nocapture`).
+    /// Generates a 5k-note vault with varied sizes (incl. a few multi-MB notes),
+    /// then times the cold vs warm BM25 reconcile. Cleans up after itself.
+    #[test]
+    #[ignore]
+    fn measure_warm_reconcile_5k() {
+        let vault = ScopedTempDir::new("measure-vault");
+        let index = ScopedTempDir::new("measure-index");
+        let n = 5000usize;
+        for i in 0..n {
+            // Varied sizes: most small, some medium, a handful multi-MB.
+            let body = if i % 1000 == 0 {
+                "lorem ipsum dolor ".repeat(120_000) // ~2.2 MB
+            } else if i % 50 == 0 {
+                "medium note body ".repeat(2_000) // ~34 KB
+            } else {
+                format!("note {i} body with #tag{i} and a few searchable words")
+            };
+            std::fs::write(vault.path().join(format!("note-{i}.md")), body).unwrap();
+        }
+
+        let t0 = Instant::now();
+        let cold = run_reconcile(vault.path(), index.path());
+        let cold_ms = t0.elapsed().as_millis();
+
+        let t1 = Instant::now();
+        let warm = run_reconcile(vault.path(), index.path());
+        let warm_ms = t1.elapsed().as_millis();
+
+        println!(
+            "[measure] 5k vault: cold reindexed={cold} in {cold_ms}ms; warm reindexed={warm} in {warm_ms}ms"
+        );
+        assert_eq!(cold, n as u32);
+        assert_eq!(warm, 0, "warm launch must skip everything");
+    }
 }
 

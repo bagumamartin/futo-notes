@@ -5,6 +5,7 @@
 //! expansion tokens with frequency = `round(weight * SPLADE_SCALE)`. The custom
 //! `WeightedSpladeQuery` scorer reads `term_freq` to recover the weight.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use tantivy::collector::{Collector, TopDocs};
@@ -281,8 +282,10 @@ impl TantivyIndices {
 
     /// All note_ids currently visible in the committed BM25 index. Reads the
     /// `note_id` stored field on every doc — one doc per note, so cost is
-    /// proportional to corpus size. Used for startup deletion reconciliation:
-    /// compare against the on-disk filesystem set and delete the difference.
+    /// proportional to corpus size. Retained as a focused id-only sibling to
+    /// [`Self::bm25_note_mtimes`] (which startup reconcile now uses); kept for
+    /// tests and any caller that needs the id set without the mtime map.
+    #[allow(dead_code)]
     pub fn list_bm25_note_ids(&self) -> Result<Vec<String>, String> {
         use tantivy::collector::DocSetCollector;
         use tantivy::query::AllQuery;
@@ -297,6 +300,33 @@ impl TantivyIndices {
                 .map_err(|e| format!("bm25 doc fetch: {e}"))?;
             if let Some(note_id) = read_stored_text(&doc, self.bm25_schema.note_id) {
                 out.push(note_id);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Committed `note_id → mtime_ms` for every note in the BM25 index. Reads
+    /// the stored `note_id` + `mtime` fields on every doc — one doc per note, so
+    /// cost is proportional to corpus size and it shares the same single index
+    /// walk as [`Self::list_bm25_note_ids`]. Used at startup to skip the
+    /// `read_to_string` + delete+add for notes whose file mtime hasn't moved
+    /// past what's already indexed (the BM25 equivalent of SPLADE's
+    /// `should_skip` gate) — without it every launch re-indexes the whole vault.
+    pub fn bm25_note_mtimes(&self) -> Result<HashMap<String, i64>, String> {
+        use tantivy::collector::DocSetCollector;
+        use tantivy::query::AllQuery;
+        let searcher = self.bm25_reader.searcher();
+        let doc_addrs = searcher
+            .search(&AllQuery, &DocSetCollector)
+            .map_err(|e| format!("list bm25 docs: {e}"))?;
+        let mut out = HashMap::with_capacity(doc_addrs.len());
+        for addr in doc_addrs {
+            let doc: TantivyDocument = searcher
+                .doc(addr)
+                .map_err(|e| format!("bm25 doc fetch: {e}"))?;
+            if let Some(note_id) = read_stored_text(&doc, self.bm25_schema.note_id) {
+                let mtime = read_stored_i64(&doc, self.bm25_schema.mtime).unwrap_or(0);
+                out.insert(note_id, mtime);
             }
         }
         Ok(out)
@@ -420,6 +450,11 @@ fn read_stored_text(doc: &TantivyDocument, field: Field) -> Option<String> {
         .and_then(|v| v.as_str().map(|s| s.to_string()))
 }
 
+fn read_stored_i64(doc: &TantivyDocument, field: Field) -> Option<i64> {
+    use tantivy::schema::Value;
+    doc.get_first(field).and_then(|v| v.as_i64())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,6 +533,24 @@ mod tests {
         let mut after = idx.list_bm25_note_ids().unwrap();
         after.sort();
         assert_eq!(after, vec!["alpha".to_string(), "beta".to_string()]);
+    }
+
+    #[test]
+    fn bm25_note_mtimes_returns_committed_mtimes() {
+        let (_dir, mut idx) = open_indices_in_tempdir();
+        idx.upsert_note_bm25("alpha", "Alpha", "body", "", "", 1_000);
+        idx.upsert_note_bm25("beta", "Beta", "body", "", "", 2_000);
+        // Uncommitted: invisible to the reader.
+        assert!(idx.bm25_note_mtimes().unwrap().is_empty());
+        idx.commit_bm25().unwrap();
+        let m = idx.bm25_note_mtimes().unwrap();
+        assert_eq!(m.get("alpha"), Some(&1_000));
+        assert_eq!(m.get("beta"), Some(&2_000));
+        assert_eq!(m.len(), 2);
+        // Re-upsert with a newer mtime; reflected after commit.
+        idx.upsert_note_bm25("alpha", "Alpha", "body2", "", "", 5_000);
+        idx.commit_bm25().unwrap();
+        assert_eq!(idx.bm25_note_mtimes().unwrap().get("alpha"), Some(&5_000));
     }
 
     #[test]
