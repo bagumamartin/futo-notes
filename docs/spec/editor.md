@@ -60,13 +60,19 @@ this file states the behaviors a human cares about.
 
 - Body edits autosave on a debounce (~400 ms). The save re-reads the current
   note id at fire time, so a save landing **after** a rename writes to the
-  renamed note, not a stale id. → NoteEditorScreen.kt
-- Title edits debounce (~500 ms) into a rename. Before the file moves, any
-  pending body save is flushed to the *current* id and the in-flight save is
-  cancelled — otherwise a stale save recreates a ghost note at the old id (data
-  loss). → NoteEditorScreen.kt
+  renamed note, not a stale id. → NoteEditorScreen.kt / NoteEditorView.swift
+  `scheduleSave`
+- Title edits debounce (~500 ms) into a rename (iOS commits via the rename
+  dialog instead). Before the file moves, any pending body save is flushed to
+  the *current* id and the in-flight save is cancelled — otherwise a stale save
+  recreates a ghost note at the old id (data loss). → NoteEditorScreen.kt /
+  NoteEditorView.swift `commitRename`
 - Leaving the editor flushes a pending save only if the content changed and the
   note still exists.
+- Backgrounding the app flushes the open editor's pending edit before the OS
+  can jetsam the process, so an edit caught inside the autosave debounce is not
+  lost. → FutoNotesApp scenePhase `.inactive`/`.background` → NotesStore
+  `flushPendingEditor` *(iOS)*
 - An empty title shows the placeholder "Untitled"; the title field strips
   newlines.
 

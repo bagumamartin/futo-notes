@@ -15,5 +15,7 @@ the Svelte router and is not described here.)*
 - Creating a note pushes the editor with the title autofocused; opening an
   existing note pushes it without autofocus. → MainActivity.kt
 - The editor WebView is pre-warmed while the list is showing, so opening a note
-  is a warm mount, not a cold Chromium renderer boot. → MainActivity.kt /
-  EditorHost *(Android)*
+  is a warm mount, not a cold renderer boot. Both native shells keep ONE shared
+  pre-warmed WebView and swap content via `setContent` on open. →
+  MainActivity.kt / EditorHost *(Android)*; FutoNotesApp
+  `EditorHost.prewarm()` / EditorWebView `EditorHost.shared` *(iOS)*
