@@ -33,8 +33,11 @@ futo-notes-sync = { path = "../../../crates/futo-notes-sync" }
 futo-notes-model = { path = "../../../crates/futo-notes-model" }
 # Platform-agnostic on-device search engine (Tantivy BM25 + SPLADE). Thin
 # Tauri shim in src/search.rs over this; ORT linking selected per-target by
-# the futo-notes-inference feature flags below.
-futo-notes-search = { path = "../../../crates/futo-notes-search" }
+# the futo-notes-inference feature flags below. default-features = false is
+# load-bearing: Cargo UNIONS features across declarations, so leaving the
+# default (download-binaries) on here would force it onto every target,
+# including the ones that pick the mutually-exclusive load-dynamic below.
+futo-notes-search = { path = "../../../crates/futo-notes-search", default-features = false }
 rand = "0.9"
 rand_chacha = "0.9"
 rayon = "1.11.0"
@@ -72,6 +75,9 @@ trash = "5"
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tauri-plugin-single-instance = "2"
 futo-notes-inference = { path = "../../../crates/futo-notes-inference" }
+# Match the inference ORT linking mode for the search engine's encoder (the
+# base declaration is default-features = false, so each target picks here).
+futo-notes-search = { path = "../../../crates/futo-notes-search", features = ["download-binaries"] }
 
 # Linux: ORT ships as a separate libonnxruntime.so in
 # apps/tauri/src-tauri/gen/linux/, fetched by `scripts/fetch-ort-linux.mjs`
