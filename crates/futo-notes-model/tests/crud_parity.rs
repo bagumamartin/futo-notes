@@ -165,6 +165,57 @@ fn rename_and_move_behavior() {
     fs::remove_dir_all(&root).ok();
 }
 
+// ── F3: case-only rename on a case-insensitive filesystem (APFS) ─────────
+// Renaming `note` → `Note` must land at `Note.md`, NOT `Note-2.md`. The old
+// code called `get_unique_note_id(base, "Note", None)`, whose `.exists()`
+// probe sees the case-variant `note.md` as occupying `Note.md` on a
+// case-insensitive FS and bumps to `Note-2`, losing the requested
+// capitalization. The two-step temp-hop rename forces the kernel to update
+// the stored case. (No-ops where bytes are identical still early-return.)
+#[test]
+fn case_only_rename_keeps_requested_case() {
+    let root = temp_root();
+    model::write_note(&root, "note", "body").unwrap();
+
+    let renamed = model::rename_note(&root, "note", "Note").unwrap();
+    assert_eq!(renamed, "Note", "case-only rename must keep requested case, not bump");
+
+    // The note is reachable under the new id with its content intact.
+    assert_eq!(model::read_note(&root, "Note"), "body");
+
+    // Exactly one note file exists in the dir (no duplicate, no `-2`).
+    let md_count = fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".md"))
+        .count();
+    assert_eq!(md_count, 1, "case-only rename must not create a second file");
+
+    fs::remove_dir_all(&root).ok();
+}
+
+// ── F3: case-only rename inside a folder + move-to-case-variant ──────────
+#[test]
+fn case_only_rename_in_folder_and_move() {
+    let root = temp_root();
+    model::write_note(&root, "Specs/readme", "x").unwrap();
+    let renamed = model::rename_note(&root, "Specs/readme", "Specs/README").unwrap();
+    assert_eq!(renamed, "Specs/README");
+    assert_eq!(model::read_note(&root, "Specs/README"), "x");
+    fs::remove_dir_all(&root).ok();
+}
+
+// ── F3: byte-identical rename is still a fast no-op ──────────────────────
+#[test]
+fn identical_rename_is_noop() {
+    let root = temp_root();
+    model::write_note(&root, "Note", "body").unwrap();
+    let same = model::rename_note(&root, "Note", "Note").unwrap();
+    assert_eq!(same, "Note");
+    assert_eq!(model::read_note(&root, "Note"), "body");
+    fs::remove_dir_all(&root).ok();
+}
+
 // ── delete: idempotent, no prune (empty folder still surfaces) ───────────
 #[test]
 fn delete_is_idempotent_and_keeps_empty_folder() {

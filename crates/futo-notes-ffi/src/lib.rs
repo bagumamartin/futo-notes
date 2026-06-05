@@ -272,8 +272,9 @@ impl From<futo_notes_app::sync::orchestrator::SyncSummary> for SyncSummary {
 ///
 /// IMPORTANT: these methods fire on a tokio worker thread, NOT the UI thread.
 /// Implementations must be cheap and must marshal to the main thread before
-/// touching UI state — and must NOT call back into `SyncClient::status()` (its
-/// `blocking_lock` would deadlock a runtime worker).
+/// touching UI state. Calling back into `SyncClient::status()` is safe — it
+/// uses `try_lock` and degrades to a disconnected snapshot on contention
+/// rather than blocking or panicking a runtime worker.
 #[uniffi::export(callback_interface)]
 pub trait SyncEventListener: Send + Sync {
     /// A live pull completed; `summary` carries its counts.
@@ -344,34 +345,35 @@ impl SyncClient {
         Ok(info)
     }
 
-    /// Run one full sync cycle: pull peer changes, then push local changes.
+    /// Run one full sync cycle: PUSH local changes first, then pull peer
+    /// changes (push-first `run_sync`, identical to the desktop orchestrator).
+    ///
+    /// Push-first is the data-safety invariant: a dirty local edit is PUT
+    /// before any pull writes to disk, so a peer edit can never silently
+    /// clobber a locally-edited-but-unpushed note. On a 409 the push side runs
+    /// the 3-way merge / conflict-copy machinery; the subsequent pull starts
+    /// from the pre-push cursor so the just-pushed edit is never re-downloaded.
+    /// (The old pull-then-push order let `run_pull`'s atomic write overwrite an
+    /// unpushed local edit with no conflict copy — F1.)
     ///
     /// Holds the sync-gate for the whole cycle (serializing against the live
-    /// loop's pulls) but locks the session only briefly — to clone it up front
-    /// and commit the result at the end — so a concurrent `status()` never
-    /// blocks behind network I/O.
+    /// loop) but locks the session only briefly — to clone it up front and
+    /// commit the result at the end — so a concurrent `status()` never blocks
+    /// behind network I/O.
     pub async fn sync_now(&self) -> Result<SyncSummary, SyncError> {
         let _gate = self.session.lock_sync_gate().await;
         let snapshot = self.session.snapshot().await.ok_or(SyncError::NotConnected)?;
 
-        let (pull_summary, after_pull) = sync::orchestrator::run_pull(
+        let (summary, after) = sync::orchestrator::run_sync(
             &snapshot,
             &self.notes_root,
-            snapshot.max_version,
             &no_progress,
             &no_pre_write,
         )
         .await?;
-        let (push_summary, after_push) =
-            sync::orchestrator::run_push(&after_pull, &self.notes_root, &no_progress, &no_pre_write)
-                .await?;
 
-        let mut total = SyncCounts::default();
-        total.add(&(&pull_summary).into());
-        total.add(&(&push_summary).into());
-
-        self.session.set_connected(after_push).await;
-        Ok(total.into())
+        self.session.set_connected(after).await;
+        Ok(summary.into())
     }
 
     /// Synchronous status snapshot. Never blocks on I/O.
@@ -443,18 +445,24 @@ impl SyncClient {
                         let sync_gate = Arc::clone(&sync_gate);
                         let notes_root = notes_root.clone();
                         Box::pin(async move {
-                            // Gate first, then brief inner locks — same
-                            // discipline as `sync_now`, so the cursor can't
-                            // regress.
+                            // A live SSE event ("a peer changed something") runs
+                            // a full push-first cycle, NOT a bare pull. Bare
+                            // `run_pull` here would let a peer's edit overwrite a
+                            // locally-edited-but-unpushed note on disk with no
+                            // conflict copy (F1). `run_sync` PUSHes our dirty
+                            // edits first (clean 3-way merge or conflict copy on
+                            // 409), then pulls from the pre-push cursor — so a
+                            // local edit can never silently vanish. Gate first,
+                            // then brief inner locks — same discipline as
+                            // `sync_now`, so the cursor can't regress.
                             let _gate = sync_gate.lock().await;
                             let snap = match inner.lock().await.clone() {
                                 Some(s) => s,
                                 None => return Ok(None),
                             };
-                            let (summary, after) = sync::orchestrator::run_pull(
+                            let (summary, after) = sync::orchestrator::run_sync(
                                 &snap,
                                 &notes_root,
-                                snap.max_version,
                                 &no_progress,
                                 &no_pre_write,
                             )
@@ -474,14 +482,18 @@ impl SyncClient {
                         let sync_gate = Arc::clone(&sync_gate);
                         let notes_root = notes_root.clone();
                         Box::pin(async move {
-                            // Same gate as `pull`: a debounced local push can't
-                            // race a live pull's cursor.
+                            // A debounced local edit also runs a full push-first
+                            // cycle: push our edit, then pull. Using `run_sync`
+                            // (not bare `run_push`) keeps the auto-push branch on
+                            // the same data-safe path as the SSE branch and the
+                            // manual `sync_now`. Same gate as `pull`: a debounced
+                            // local push can't race a live pull's cursor.
                             let _gate = sync_gate.lock().await;
                             let snap = match inner.lock().await.clone() {
                                 Some(s) => s,
                                 None => return Ok(None),
                             };
-                            let (summary, after) = sync::orchestrator::run_push(
+                            let (summary, after) = sync::orchestrator::run_sync(
                                 &snap,
                                 &notes_root,
                                 &no_progress,

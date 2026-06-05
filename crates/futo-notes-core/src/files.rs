@@ -378,6 +378,41 @@ fn park_case_variants(parent: &Path, path: &Path) -> Vec<(PathBuf, PathBuf)> {
     parked
 }
 
+/// Rename `src` to `dst` via a hidden temporary name (`src` → `.sf-tmp-…` →
+/// `dst`). Used for a case-only / NFC-vs-NFD rename on a case-insensitive,
+/// normalization-insensitive filesystem (default APFS on macOS/iOS, NTFS on
+/// Windows), where `fs::rename(src, dst)` is a no-op or fails because the
+/// kernel treats `dst` as already being `src` — so the stored case/normal
+/// form never changes. The temp hop forces the kernel to drop the old
+/// directory entry and create a fresh one with the requested bytes.
+///
+/// The temp name is a dotfile with no `.md` suffix, so the scanner, watcher,
+/// and sync inventory all ignore it if we crash mid-rename. On a failed
+/// second hop we roll the temp file back to `src` so the note is never lost.
+pub fn rename_through_temp(src: &Path, dst: &Path) -> Result<(), String> {
+    let parent = src
+        .parent()
+        .ok_or_else(|| "invalid source path".to_string())?;
+    if let Some(dparent) = dst.parent() {
+        fs::create_dir_all(dparent).map_err(|e| e.to_string())?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".sf-tmp-{}-{}", now_ms(), seq));
+    fs::rename(src, &tmp).map_err(|e| {
+        format!("{e} (renaming {} -> temp {})", src.display(), tmp.display())
+    })?;
+    if let Err(e) = fs::rename(&tmp, dst) {
+        // Roll back so the note survives — keeping the source beats losing it.
+        let _ = fs::rename(&tmp, src);
+        return Err(format!(
+            "{e} (renaming temp {} -> {})",
+            tmp.display(),
+            dst.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Extract a note ID from a filename by stripping the `.md` extension.
 /// Returns `None` for non-`.md` files or if the resulting ID is empty.
 pub fn note_id_from_filename(name: &str) -> Option<String> {
@@ -582,6 +617,36 @@ mod tests {
             })
             .collect();
         assert!(leftovers.is_empty(), "temp/backup files left: {leftovers:?}");
+        cleanup(&dir);
+    }
+
+    // F3: rename_through_temp must rewrite the stored bytes of a case-only
+    // rename even on a case-insensitive FS, where a plain fs::rename is a
+    // no-op. After the hop, exactly one entry exists with the requested case
+    // and the original content; no temp litter remains.
+    #[test]
+    fn rename_through_temp_case_only() {
+        let dir = temp_dir();
+        let src = dir.join("note.md");
+        fs::write(&src, "body").unwrap();
+        let dst = dir.join("Note.md");
+        rename_through_temp(&src, &dst).expect("temp-hop rename");
+
+        // Exactly one .md entry remains, readable via the new path.
+        let md: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".md"))
+            .collect();
+        assert_eq!(md.len(), 1, "case-only rename must not duplicate");
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "body");
+        // No temp litter.
+        let leftover: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".sf-tmp-"))
+            .collect();
+        assert!(leftover.is_empty(), "temp files left: {leftover:?}");
         cleanup(&dir);
     }
 

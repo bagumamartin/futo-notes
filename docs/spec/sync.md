@@ -108,6 +108,56 @@ client uploads opaque encrypted blobs — note content is encrypted before uploa
 - A legacy `.app-state.json` is migrated on first run. → migration plan Phase 5
 - Concurrent moves of the same note dedup to a single winner
   (`pick_duplicate_move_losers`). → migration plan Phase 5
+- **Sync is push-first on every client and every trigger.** The native (iOS /
+  Android) FFI `sync_now`, the SSE live loop, and the debounced auto-push all
+  run the full push-first `run_sync` cycle — identical to the desktop
+  orchestrator. A locally-edited-but-unpushed note is therefore PUT before any
+  pull writes to disk, so a peer edit arriving via SSE can never silently
+  overwrite it (the push 409 path runs the 3-way merge / conflict-copy, and the
+  subsequent pull starts from the pre-push cursor so the just-pushed edit is
+  never re-downloaded). The pre-fix native path ran pull-then-push, so a pulled
+  peer edit clobbered the unpushed local edit on disk before push could detect
+  the conflict — silent data loss, `conflicts == 0` (F1). → futo-notes-ffi
+  `SyncClient::sync_now` + live `pull`/`push` closures, both calling
+  `orchestrator::run_sync`; regression test
+  `f1_native_sync_is_push_first_no_silent_overwrite`
+- **A pure case-only / NFC-vs-NFD rename keeps its requested form.** Renaming
+  `note` → `Note` (or a composed↔decomposed accent) on a
+  case/normalization-insensitive filesystem (default APFS on macOS/iOS, NTFS)
+  is routed through a hidden temp name (`src` → `.sf-tmp-…` → `dst`) so the
+  kernel actually rewrites the stored bytes, and the false uniqueness bump
+  (which used to land the rename at `Note-2.md`) is skipped. A byte-identical
+  rename is still a fast no-op (F3). → futo-notes-model `crud::rename_note`
+  (`collides_but_differs` + `files::rename_through_temp`); regression tests
+  `case_only_rename_keeps_requested_case`, `case_only_rename_in_folder_and_move`,
+  `rename_through_temp_case_only`
+- **Two distinct notes whose filenames collide on a case/normalization-
+  insensitive FS no longer lose a note.** On apply (both incremental `run_pull`
+  and the empty-map reconcile) a path collision is detected over the UNION of
+  this pull's downloads, the persisted object_map, and on-disk files sharing
+  the collision key (`nfc(name).to_lowercase()`). The object with the
+  lexicographically smallest `object_id` keeps the canonical name; every other
+  colliding object is materialized as `name (conflict <oid8>).md`, where
+  `<oid8>` is the first 8 chars of the loser's globally-unique object_id. The
+  winner key (`object_id`) and the loser name are pure functions of immutable,
+  globally-unique inputs that every union member carries — so resolution is
+  idempotent (editing the winner can't flip it), convergent (every client mints
+  the identical loser name and the fleet lands on `{canonical, name (conflict
+  <oid8>)}`), and safe even when the rival is already on disk / in the map and
+  is NOT in the current incremental batch (F4 same-name; F5 NFC-vs-NFD). →
+  futo-notes-sync `orchestrator::resolve_pull_collisions` (used by `run_pull`
+  and `reconcile_empty_map`), futo-notes-core `sync::{collision_key,
+  collision_conflict_filename}`; regression tests
+  `f4_same_filename_two_clients_no_note_lost`,
+  `f5_nfc_nfd_collision_no_note_lost`, the `collision_*` unit tests
+- **The empty-map reconcile no longer lets local silently overwrite an unseen
+  remote.** When a local file diverges from a server object on a fresh empty
+  map (no common ancestor ⇒ no safe 3-way merge), the remote is adopted on the
+  canonical name and the local edits are parked in a deterministic `name
+  (conflict <remote-oid8>).md` copy that the next push uploads as its own new
+  object — instead of recording a divergence entry that the next push pushed
+  over the never-reconciled remote (F6). → futo-notes-sync
+  `orchestrator::reconcile_empty_map` diverged branch
 - `write_atomic_text` overwrites a destination that differs only in **filename
   case** from an existing file instead of failing. On case-insensitive
   filesystems (default APFS on macOS/iOS, NTFS) `fs::rename` returns EEXIST for
@@ -142,14 +192,19 @@ client uploads opaque encrypted blobs — note content is encrypted before uploa
   `touch_without_content_change_restores_server_mtime`,
   `reconcile_identical_content_converges_mtime_to_server`
 
-> **Gap:** reconciliation of two *distinct* notes whose filenames differ only by
-> case (e.g. `welcome.md` on a case-sensitive vault vs `Welcome.md` on a
-> case-insensitive one) is undefined. Observed during mixed-vault convergence
-> (2026-06-04, mac ↔ iOS sim ↔ Android emu): the rename/hash reconciliation
-> tombstoned **both** objects on the server, deleting the note from every
-> client — silent data loss of one note. The EEXIST crash is fixed (above), but
-> a case-collision policy (conflict-copy mint, e.g. `welcome (conflict).md`)
-> is still needed.
+- **Closed (2026-06-05):** reconciliation of two *distinct* notes whose
+  filenames collide only by case (`welcome.md` vs `Welcome.md`) or by Unicode
+  normalization (NFC vs NFD) on a case/normalization-insensitive FS no longer
+  double-tombstones or loses a note. The original failure (observed 2026-06-04,
+  mac ↔ iOS sim ↔ Android emu: the rename/hash reconciliation tombstoned
+  **both** objects, deleting the note from every client) is replaced by the
+  deterministic conflict-copy policy above: winner = smallest `object_id` keeps
+  the canonical name, every other colliding object is materialized at `name
+  (conflict <oid8>).md`. The collision detector ranks the union of the current
+  pull batch, the persisted object_map, and on-disk files, so the rival being
+  already-present (not in the incremental batch) is handled — the exact
+  double-tombstone path is gone. → futo-notes-sync
+  `orchestrator::resolve_pull_collisions`; F4/F5 regression tests.
 
 ## Polling
 

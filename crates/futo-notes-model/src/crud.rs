@@ -10,8 +10,10 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use futo_notes_core::files::{
-    file_mtime_ms, get_unique_note_id, safe_note_path, sanitize_title, write_atomic_text,
+    file_mtime_ms, get_unique_note_id, rename_through_temp, safe_note_path, sanitize_title,
+    write_atomic_text,
 };
+use futo_notes_core::sync::collides_but_differs;
 
 use crate::tags::extract_tags;
 
@@ -262,6 +264,29 @@ pub fn rename_note(base: &Path, old_id: &str, new_id: &str) -> Result<String, St
     if old_id == new_id {
         return Ok(old_id.to_string());
     }
+
+    // F3: a case-only / NFC-vs-NFD rename (e.g. `note` → `Note`, or `café`
+    // composed → decomposed). On a case/normalization-insensitive filesystem
+    // (default APFS on macOS/iOS, NTFS on Windows) the source and dest resolve
+    // to the SAME directory entry, so:
+    //   1. `get_unique_note_id(base, new_id, None)` sees the dest as occupied
+    //      (its `.exists()` probe matches the existing case-variant) and bumps
+    //      to `new_id-2`, silently losing the requested capitalization; and
+    //   2. a plain `fs::rename(src, dst)` is a kernel no-op that never rewrites
+    //      the stored bytes.
+    // Route these through a temp hop instead. We do NOT run
+    // `get_unique_note_id` here: its `.exists()` probe (and its exact-string
+    // `exclude`) is case-sensitive, so on APFS it would still see `new_id` as
+    // occupied by the case-variant `old_id` and bump to `new_id-2`. Because the
+    // collision is exclusively with `old_id` (which is being renamed away), the
+    // requested `new_id` is the correct, final id.
+    if collides_but_differs(old_id, new_id) {
+        let src = safe_note_path(base, old_id)?;
+        let dst = safe_note_path(base, new_id)?;
+        rename_through_temp(&src, &dst)?;
+        return Ok(new_id.to_string());
+    }
+
     let final_id = get_unique_note_id(base, new_id, None)?;
     let src = safe_note_path(base, old_id)?;
     let dst = safe_note_path(base, &final_id)?;

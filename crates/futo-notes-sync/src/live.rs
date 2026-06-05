@@ -77,9 +77,11 @@ pub struct LiveHandle {
     /// disconnected; `Err` ⇒ a (non-fatal) failure.
     pub pull: Box<dyn Fn() -> LiveFuture<Result<Option<SyncCounts>, String>> + Send + Sync>,
     /// The gated push driving the auto-push-on-edit branch: acquire the
-    /// sync-gate, snapshot, `run_push`, commit. `Ok(None)` ⇒ disconnected (the
-    /// no-op case); `Err` ⇒ a (non-fatal) failure. Same gate as `pull`, so a
-    /// debounced local push can never race a live pull's cursor.
+    /// sync-gate, snapshot, `run_push` (or the adapter's full push-first
+    /// `run_sync` cycle — both desktop and native FFI run the full cycle so a
+    /// peer edit can't clobber an unpushed local edit), commit. `Ok(None)` ⇒
+    /// disconnected (the no-op case); `Err` ⇒ a (non-fatal) failure. Same gate
+    /// as `pull`, so a debounced local push can never race a live pull's cursor.
     pub push: Box<dyn Fn() -> LiveFuture<Result<Option<SyncCounts>, String>> + Send + Sync>,
     /// Lifecycle listener (synced / connected / error / stopped).
     pub listener: Arc<dyn SyncSessionListener>,

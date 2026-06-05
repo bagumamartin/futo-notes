@@ -28,7 +28,10 @@ use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
-use futo_notes_core::e2ee::{self, conflict_filename, KeyMaterial, MergeResult, KEY_BYTES};
+use futo_notes_core::e2ee::{
+    self, collision_conflict_filename, collision_key, conflict_filename, KeyMaterial, MergeResult,
+    KEY_BYTES,
+};
 use futo_notes_core::files::{
     file_mtime_ms, now_ms, safe_note_path, set_file_mtime_ms, write_atomic_text,
 };
@@ -756,6 +759,158 @@ async fn download_and_decrypt(
     })
 }
 
+// ── Path-collision resolution (F4 / F5) ──────────────────────────────────
+
+/// One member of a path-collision group. A group is the set of DISTINCT
+/// objects whose filenames share a [`collision_key`] (case- and
+/// normalization-folded), i.e. that collapse to one entry on a
+/// case/normalization-insensitive filesystem.
+#[derive(Debug, Clone)]
+struct CollisionCandidate {
+    /// The WINNER KEY. `object_id` is globally unique, server-assigned, and
+    /// immutable after create, so it is the only stable identifier present on
+    /// BOTH downloads and map-only rivals — which is exactly what lets the
+    /// detector rank a rival that isn't in this incremental batch (closing the
+    /// scope hole) and stay idempotent (editing the winner can't change its
+    /// object_id, so the winner never flips).
+    object_id: String,
+    /// The object's own (canonical) filename as it wants to appear on disk.
+    filename: String,
+    source: CandidateSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CandidateSource {
+    /// A note downloaded this cycle (index into the `downloaded` vec).
+    Download(usize),
+    /// An object already present in the persisted object_map (filename key).
+    MapEntry(String),
+}
+
+/// The actions a resolved collision implies.
+#[derive(Debug, Default)]
+struct CollisionPlan {
+    /// Download index → the conflict filename it must be written under instead
+    /// of its canonical filename (this download lost the collision).
+    download_overrides: HashMap<usize, String>,
+    /// A map-only object that lost: rename it on disk + in the map from
+    /// `old_filename` to `new_filename`.
+    map_renames: Vec<MapRename>,
+}
+
+#[derive(Debug, Clone)]
+struct MapRename {
+    old_filename: String,
+    new_filename: String,
+}
+
+/// Decide, over the UNION of this pull's downloads and the persisted
+/// object_map, how to place objects whose filenames collide on a
+/// case/normalization-insensitive filesystem so NO object is lost (F4: same
+/// name on two clients; F5: NFC vs NFD).
+///
+/// Winner rule: the object with the lexicographically smallest `object_id`
+/// keeps the canonical filename; every other object in the group is parked at
+/// [`collision_conflict_filename`]`(winner_canonical, loser_object_id)`. The
+/// winner key is `object_id` (globally unique, immutable, present on BOTH
+/// downloads and map entries) — never `change_seq` (per-edit, would thrash)
+/// and never a per-cycle name set (would diverge across clients). This makes
+/// the result:
+///   • idempotent — running it again with the same object set yields the same
+///     placement, and editing the winner can't flip the winner;
+///   • convergent — every client computes the identical winner and identical
+///     loser names, so the fleet lands on `{canonical, name (conflict <oid8>)}`;
+///   • scope-hole-safe — a rival that is map-only (already on disk, not in this
+///     incremental batch) still participates, so a freshly-pulled loser is
+///     parked at its conflict name instead of clobbering the on-disk winner,
+///     and a freshly-pulled winner re-homes the map-only loser via a disk
+///     rename rather than silently colliding.
+///
+/// `tombstoned` is the set of object_ids being deleted this cycle; they take
+/// no part in collision resolution.
+fn resolve_pull_collisions(
+    downloaded: &[DownloadedNote],
+    object_map: &HashMap<String, E2eeObjectMapEntry>,
+    tombstoned_filenames: &HashSet<String>,
+) -> CollisionPlan {
+    // object_ids arriving in this batch — used to skip the map entry that is
+    // simply the prior state of a downloaded object (same object_id), and to
+    // skip a map entry that is being renamed-in-place by its own download.
+    let downloaded_ids: HashSet<&str> =
+        downloaded.iter().map(|d| d.object_id.as_str()).collect();
+
+    // Group candidates by collision_key.
+    let mut groups: HashMap<String, Vec<CollisionCandidate>> = HashMap::new();
+
+    for (idx, d) in downloaded.iter().enumerate() {
+        groups
+            .entry(collision_key(&d.filename))
+            .or_default()
+            .push(CollisionCandidate {
+                object_id: d.object_id.clone(),
+                filename: d.filename.clone(),
+                source: CandidateSource::Download(idx),
+            });
+    }
+
+    for (filename, entry) in object_map {
+        // Skip entries that are the prior state of a downloaded object (same
+        // object_id) — the download already represents them — and skip entries
+        // whose file is being deleted this cycle.
+        if downloaded_ids.contains(entry.object_id.as_str()) {
+            continue;
+        }
+        if tombstoned_filenames.contains(filename) {
+            continue;
+        }
+        groups
+            .entry(collision_key(filename))
+            .or_default()
+            .push(CollisionCandidate {
+                object_id: entry.object_id.clone(),
+                filename: filename.clone(),
+                source: CandidateSource::MapEntry(filename.clone()),
+            });
+    }
+
+    let mut plan = CollisionPlan::default();
+
+    for (_key, mut members) in groups {
+        // Distinct object_ids only — multiple candidates for the SAME object_id
+        // (shouldn't happen post-filter, but be defensive) aren't a collision.
+        members.sort_by(|a, b| a.object_id.cmp(&b.object_id));
+        members.dedup_by(|a, b| a.object_id == b.object_id);
+        if members.len() < 2 {
+            continue;
+        }
+
+        // Winner = smallest object_id (already sorted). It keeps its canonical
+        // filename. Everyone else is a loser parked at a deterministic name
+        // derived from the WINNER's canonical name + the LOSER's object_id.
+        let winner_filename = members[0].filename.clone();
+        for loser in &members[1..] {
+            let conflict_name =
+                collision_conflict_filename(&winner_filename, &loser.object_id);
+            match &loser.source {
+                CandidateSource::Download(idx) => {
+                    plan.download_overrides.insert(*idx, conflict_name);
+                }
+                CandidateSource::MapEntry(old_filename) => {
+                    // A map-only loser is already materialized on disk under
+                    // its old (canonical-colliding) name; move it aside so the
+                    // freshly-pulled winner can take the canonical name.
+                    plan.map_renames.push(MapRename {
+                        old_filename: old_filename.clone(),
+                        new_filename: conflict_name,
+                    });
+                }
+            }
+        }
+    }
+
+    plan
+}
+
 // ── Pull / reconcile orchestrator ────────────────────────────────────────
 
 /// Run the pull side of a sync from a specific `since` cursor. The
@@ -835,6 +990,61 @@ pub async fn run_pull(
     let mut updated_ids: Vec<String> = Vec::with_capacity(downloaded.len());
     let mut deleted_ids: Vec<String> = immediate_deletes.iter().map(|f| filename_to_id(f)).collect();
 
+    // F4/F5: resolve filename collisions across the UNION of this pull's
+    // downloads AND the persisted object_map BEFORE materializing anything, so
+    // a freshly-pulled object can never overwrite a same-key object that is
+    // already on disk (case variant, or NFC-vs-NFD). The plan tells us which
+    // downloads must be parked at a conflict name and which already-on-disk
+    // map entries must be moved aside. Tombstoned files (immediate deletes +
+    // in-place rename sources) are excluded from the collision set.
+    let mut tombstoned: HashSet<String> = immediate_deletes.iter().cloned().collect();
+    for note in &downloaded {
+        if let Some(prev) = filename_by_object_id.get(&note.object_id) {
+            if prev != &note.filename {
+                tombstoned.insert(prev.clone());
+            }
+        }
+    }
+    let collision_plan =
+        resolve_pull_collisions(&downloaded, &state_cell.object_map, &tombstoned);
+
+    // The effective on-disk filename for each download: its conflict-copy name
+    // if it lost a collision, else its canonical filename.
+    let effective_filename = |idx: usize, note: &DownloadedNote| -> String {
+        collision_plan
+            .download_overrides
+            .get(&idx)
+            .cloned()
+            .unwrap_or_else(|| note.filename.clone())
+    };
+
+    // Move aside any already-on-disk map-only collision losers. We read the
+    // loser's current bytes and re-write them under the conflict name, then
+    // delete the old name — all through the shared apply path so watcher
+    // suppression fires. Done before the download writes so the canonical name
+    // is free for the winner.
+    let mut collision_conflict_updates: Vec<V2IncomingUpdate> = Vec::new();
+    for mv in &collision_plan.map_renames {
+        let path = match safe_relative_md_path(notes_root_path, &mv.old_filename) {
+            Ok(p) => p,
+            Err(_) => continue,
+        };
+        let content = tokio::task::spawn_blocking(move || std::fs::read_to_string(&path).ok())
+            .await
+            .map_err(task_join_err)?;
+        let Some(content) = content else { continue };
+        let hash = hash_sha256(&content);
+        collision_conflict_updates.push(V2IncomingUpdate {
+            filename: mv.new_filename.clone(),
+            content,
+            // 0 ⇒ keep the filesystem's own mtime for the moved-aside copy.
+            modified_at: 0,
+            hash,
+        });
+        deletes.insert(mv.old_filename.clone());
+        deleted_ids.push(filename_to_id(&mv.old_filename));
+    }
+
     // Rename detection for the pull side. `deleted_hashes` covers
     // tombstones we just observed (look up the soon-to-be-removed map
     // entry's hash) and `created_hashes` covers everything we just
@@ -851,10 +1061,11 @@ pub async fn run_pull(
     let mut created_hashes: HashMap<String, String> = HashMap::new();
     let mut hash_to_filenames: HashMap<String, Vec<HashFilenameEntry>> = HashMap::new();
 
-    for note in &downloaded {
+    for (idx, note) in downloaded.iter().enumerate() {
+        let on_disk = effective_filename(idx, note);
         let previous_filename = filename_by_object_id.get(&note.object_id);
         if let Some(prev) = previous_filename {
-            if prev != &note.filename {
+            if prev != &on_disk {
                 deletes.insert(prev.clone());
                 deleted_ids.push(filename_to_id(prev));
                 // In-place rename (same objectId, new filename): record
@@ -867,20 +1078,28 @@ pub async fn run_pull(
             }
         }
         updates.push(V2IncomingUpdate {
-            filename: note.filename.clone(),
+            filename: on_disk.clone(),
             content: note.content.clone(),
             hash: note.hash.clone(),
             modified_at: note.modified_at_ms,
         });
-        updated_ids.push(filename_to_id(&note.filename));
-        created_hashes.insert(note.hash.clone(), note.filename.clone());
+        updated_ids.push(filename_to_id(&on_disk));
+        created_hashes.insert(note.hash.clone(), on_disk.clone());
         add_hash_filename(
             &mut hash_to_filenames,
             note.hash.clone(),
-            note.filename.clone(),
+            on_disk.clone(),
             note.change_seq,
         );
     }
+
+    // The moved-aside conflict copies must be written but NOT re-deleted by
+    // any download targeting the same canonical name; they live at distinct
+    // conflict names, so order them after the deletes and before/with the
+    // update writes. apply_delta deletes first, then writes updates, so a
+    // delete of `old_filename` followed by a write of the winner at the
+    // canonical name (and the conflict copy at its own name) is safe.
+    updates.extend(collision_conflict_updates.iter().cloned());
 
     let apply_input = V2SyncApplyInput {
         update: updates,
@@ -903,15 +1122,31 @@ pub async fn run_pull(
     for filename in &deletes {
         next.object_map.remove(filename);
     }
-    for note in &downloaded {
+    // Re-home moved-aside map-only losers: insert their conflict-name entry
+    // carrying the SAME object_id (so the loser round-trips as itself on the
+    // next push, never as a new object). The old key was removed via `deletes`.
+    for mv in &collision_plan.map_renames {
+        if let Some(entry) = state_cell.object_map.get(&mv.old_filename) {
+            let mut moved = entry.clone();
+            // The packed `path` field changed, so the on-disk hash/mtime/size
+            // bookkeeping must be re-derived on the next push: clear the
+            // fast-path fields so push re-reads and re-uploads under the new
+            // path.
+            moved.mtime_ms = None;
+            moved.size_bytes = None;
+            next.object_map.insert(mv.new_filename.clone(), moved);
+        }
+    }
+    for (idx, note) in downloaded.iter().enumerate() {
+        let on_disk = effective_filename(idx, note);
         // Sweep stale rename source from the map too.
         if let Some(prev) = filename_by_object_id.get(&note.object_id) {
-            if prev != &note.filename {
+            if prev != &on_disk {
                 next.object_map.remove(prev);
             }
         }
         next.object_map.insert(
-            note.filename.clone(),
+            on_disk.clone(),
             E2eeObjectMapEntry {
                 object_id: note.object_id.clone(),
                 version: note.version,
@@ -2168,6 +2403,17 @@ async fn reconcile_empty_map(
         }
     }
 
+    // F4/F5: two distinct server objects can carry names that collide on a
+    // case/normalization-insensitive FS (same name from two clients; NFC vs
+    // NFD). On a fresh empty-map reconcile they would BOTH adopt the same
+    // on-disk path and the second write would clobber the first — one note
+    // lost. Resolve collisions over the download set first: the smallest
+    // object_id keeps the canonical name; the rest are parked at deterministic
+    // conflict copies. (The map is empty here, so only download_overrides can
+    // be produced.)
+    let collision_plan =
+        resolve_pull_collisions(&downloaded, &state_cell.object_map, &HashSet::new());
+
     // For each remote note: compare to local (if any) and decide
     // whether to write, skip, or omit mtime/size to flag divergence.
     let mut updates: Vec<V2IncomingUpdate> = Vec::new();
@@ -2178,10 +2424,17 @@ async fn reconcile_empty_map(
     // the TS rescan gate fires and the `downloaded` count is honest.
     let mut adopted: Vec<String> = Vec::new();
     let mut new_max_version: u64 = 0;
-    for note in downloaded {
+    for (idx, note) in downloaded.iter().enumerate() {
         if note.change_seq > new_max_version {
             new_max_version = note.change_seq;
         }
+        // The on-disk name this object lands at: its conflict copy if it lost a
+        // collision, else its canonical name.
+        let target_name = collision_plan
+            .download_overrides
+            .get(&idx)
+            .cloned()
+            .unwrap_or_else(|| note.filename.clone());
         let remote_size = note.content.as_bytes().len() as u64;
         let entry_common = |mtime: Option<i64>, size: Option<u64>| E2eeObjectMapEntry {
             object_id: note.object_id.clone(),
@@ -2192,24 +2445,25 @@ async fn reconcile_empty_map(
             size_bytes: size,
         };
 
-        match local_by_name.get(&note.filename) {
+        match local_by_name.get(&target_name) {
             None => {
-                // No local file → adopt the remote.
+                // No local file → adopt the remote at its (collision-resolved)
+                // target name.
                 updates.push(V2IncomingUpdate {
-                    filename: note.filename.clone(),
+                    filename: target_name.clone(),
                     content: note.content.clone(),
                     hash: note.hash.clone(),
                     modified_at: note.modified_at_ms,
                 });
                 upserts.push((
-                    note.filename.clone(),
+                    target_name.clone(),
                     entry_common(Some(note.modified_at_ms), Some(remote_size)),
                 ));
-                adopted.push(note.filename.clone());
+                adopted.push(target_name.clone());
             }
             Some(_) => {
                 // Local file present — read its content to compare.
-                let path = notes_root_path.join(&note.filename);
+                let path = notes_root_path.join(&target_name);
                 let local_content = tokio::task::spawn_blocking(move || {
                     std::fs::read_to_string(&path).ok()
                 })
@@ -2223,35 +2477,68 @@ async fn reconcile_empty_map(
                         // note ordering matches every other device (the
                         // local mtime is a pre-relink artifact, not an edit).
                         upserts.push((
-                            note.filename.clone(),
+                            target_name.clone(),
                             entry_common(Some(note.modified_at_ms), Some(remote_size)),
                         ));
-                        timestamps.insert(note.filename.clone(), note.modified_at_ms);
+                        timestamps.insert(target_name.clone(), note.modified_at_ms);
                     }
-                    Some(_) => {
-                        // Diverged — record the entry but omit mtime/size so
-                        // the next push re-hashes and uploads local as an
-                        // update against the server's recorded version.
+                    Some(content) => {
+                        // F6: local diverges from an UNSEEN remote (empty map).
+                        // The old code recorded the entry with no mtime/size so
+                        // the next push would re-upload LOCAL as an update —
+                        // silently clobbering the remote we never reconciled
+                        // against (no common ancestor ⇒ no safe 3-way merge).
+                        // Instead, adopt the remote on the canonical name AND
+                        // park the local edits in a deterministic conflict copy
+                        // so NEITHER side is lost. The conflict name is derived
+                        // from the REMOTE object_id (every client sees the same
+                        // remote object, so all clients mint the identical copy
+                        // name and converge — see collision_conflict_filename).
+                        let copy_name = collision_conflict_filename(
+                            &target_name,
+                            &note.object_id,
+                        );
+                        // Write the local edits to the conflict copy.
+                        let local_hash = hash_sha256(&content);
+                        updates.push(V2IncomingUpdate {
+                            filename: copy_name.clone(),
+                            content,
+                            hash: local_hash,
+                            // 0 ⇒ keep the filesystem mtime for the copy.
+                            modified_at: 0,
+                        });
+                        // Adopt the remote content on the canonical name.
+                        updates.push(V2IncomingUpdate {
+                            filename: target_name.clone(),
+                            content: note.content.clone(),
+                            hash: note.hash.clone(),
+                            modified_at: note.modified_at_ms,
+                        });
+                        // Map: canonical name → remote object (fast-path
+                        // primed); conflict copy gets no map entry, so the next
+                        // push uploads it as its OWN new object (it has no
+                        // server identity yet — the local edits are net-new).
                         upserts.push((
-                            note.filename.clone(),
-                            entry_common(None, None),
+                            target_name.clone(),
+                            entry_common(Some(note.modified_at_ms), Some(remote_size)),
                         ));
+                        adopted.push(target_name.clone());
                     }
                     None => {
                         // Local file disappeared between the dir scan and
                         // the read (deleted concurrently). Treat as "no
-                        // local" and adopt the remote.
+                        // local" and adopt the remote at its target name.
                         updates.push(V2IncomingUpdate {
-                            filename: note.filename.clone(),
+                            filename: target_name.clone(),
                             content: note.content.clone(),
                             hash: note.hash.clone(),
                             modified_at: note.modified_at_ms,
                         });
                         upserts.push((
-                            note.filename.clone(),
+                            target_name.clone(),
                             entry_common(Some(note.modified_at_ms), Some(remote_size)),
                         ));
-                        adopted.push(note.filename.clone());
+                        adopted.push(target_name.clone());
                     }
                 }
             }
@@ -3155,5 +3442,188 @@ mod tests {
         assert_eq!(&date[4..5], "-");
         assert_eq!(&date[7..8], "-");
         assert!(date[0..4].chars().all(|c| c.is_ascii_digit()));
+    }
+
+    // ── resolve_pull_collisions (F4 / F5) ──────────────────────────────
+
+    fn dnote(object_id: &str, filename: &str) -> DownloadedNote {
+        DownloadedNote {
+            object_id: object_id.to_owned(),
+            version: 1,
+            change_seq: 1,
+            blob_key: "bk".to_owned(),
+            filename: filename.to_owned(),
+            content: "x".to_owned(),
+            hash: "h".to_owned(),
+            modified_at_ms: 1,
+        }
+    }
+
+    fn map_entry_oid(object_id: &str) -> E2eeObjectMapEntry {
+        E2eeObjectMapEntry {
+            object_id: object_id.to_owned(),
+            version: 1,
+            blob_key: "bk".to_owned(),
+            hash: Some("h".to_owned()),
+            mtime_ms: Some(1),
+            size_bytes: Some(1),
+        }
+    }
+
+    // F4: two distinct objects land in the SAME pull batch under names that
+    // collide by case. Winner = smaller object_id keeps the canonical name;
+    // the other download is parked at a deterministic conflict copy.
+    #[test]
+    fn collision_both_in_batch_parks_loser() {
+        let dl = vec![dnote("obj-bbb", "Welcome.md"), dnote("obj-aaa", "welcome.md")];
+        let map = HashMap::new();
+        let plan = resolve_pull_collisions(&dl, &map, &HashSet::new());
+        // obj-aaa < obj-bbb → idx 1 (welcome.md) wins, idx 0 is parked.
+        assert!(plan.map_renames.is_empty());
+        assert_eq!(plan.download_overrides.len(), 1);
+        assert_eq!(
+            plan.download_overrides.get(&0).unwrap(),
+            "welcome (conflict objbbb).md"
+        );
+    }
+
+    // F4 scope-hole: the WINNER is already on disk + in the map (a prior sync);
+    // only the rival arrives in this incremental pull. The freshly-pulled
+    // loser must be parked, NOT written over the on-disk winner.
+    #[test]
+    fn collision_rival_is_map_only_loser_download_parked() {
+        // Map already holds the winner welcome.md (obj-aaa). The pull brings
+        // Welcome.md (obj-bbb), a distinct object that collides.
+        let dl = vec![dnote("obj-bbb", "Welcome.md")];
+        let mut map = HashMap::new();
+        map.insert("welcome.md".to_owned(), map_entry_oid("obj-aaa"));
+        let plan = resolve_pull_collisions(&dl, &map, &HashSet::new());
+        // obj-aaa (map) wins; obj-bbb (download) is parked at the conflict name
+        // derived from the WINNER's canonical filename (welcome.md).
+        assert!(plan.map_renames.is_empty(), "winner stays put on disk");
+        assert_eq!(
+            plan.download_overrides.get(&0).unwrap(),
+            "welcome (conflict objbbb).md"
+        );
+    }
+
+    // F4 scope-hole, other direction: the freshly-pulled object WINS and the
+    // map-only object loses → the on-disk loser is moved aside via a rename.
+    #[test]
+    fn collision_map_only_loser_is_renamed_on_disk() {
+        // Map holds the loser Welcome.md (obj-bbb). The pull brings welcome.md
+        // (obj-aaa) which wins (smaller object_id).
+        let dl = vec![dnote("obj-aaa", "welcome.md")];
+        let mut map = HashMap::new();
+        map.insert("Welcome.md".to_owned(), map_entry_oid("obj-bbb"));
+        let plan = resolve_pull_collisions(&dl, &map, &HashSet::new());
+        assert!(plan.download_overrides.is_empty(), "winner download keeps its name");
+        assert_eq!(plan.map_renames.len(), 1);
+        let mv = &plan.map_renames[0];
+        assert_eq!(mv.old_filename, "Welcome.md");
+        // Conflict name derived from the WINNER's canonical name (welcome.md)
+        // + the LOSER's object_id (obj-bbb).
+        assert_eq!(mv.new_filename, "welcome (conflict objbbb).md");
+    }
+
+    // F5: NFC vs NFD spellings of the same accented name are distinct objects
+    // that collapse to one file on APFS — must be detected as a collision.
+    #[test]
+    fn collision_nfc_vs_nfd_detected() {
+        let nfc = "caf\u{00E9}.md";
+        let nfd = "cafe\u{0301}.md";
+        let dl = vec![dnote("obj-z", nfc), dnote("obj-a", nfd)];
+        let plan = resolve_pull_collisions(&dl, &HashMap::new(), &HashSet::new());
+        // obj-a wins (nfd, idx 1); obj-z parked.
+        assert_eq!(plan.download_overrides.len(), 1);
+        assert!(plan.download_overrides.contains_key(&0));
+    }
+
+    // OBJ-1 idempotency: the SAME object set yields the SAME placement on a
+    // re-run, and bumping the winner's change_seq does NOT flip the winner.
+    #[test]
+    fn collision_is_idempotent_under_winner_edit() {
+        let map = HashMap::new();
+        let dl1 = vec![dnote("obj-aaa", "welcome.md"), dnote("obj-bbb", "Welcome.md")];
+        let plan1 = resolve_pull_collisions(&dl1, &map, &HashSet::new());
+
+        // Simulate a later cycle where the winner (obj-aaa) was edited: bump
+        // its change_seq. The winner key is object_id, not change_seq, so the
+        // placement must be byte-identical.
+        let mut w = dnote("obj-aaa", "welcome.md");
+        w.change_seq = 999;
+        let dl2 = vec![w, dnote("obj-bbb", "Welcome.md")];
+        let plan2 = resolve_pull_collisions(&dl2, &map, &HashSet::new());
+
+        assert_eq!(plan1.download_overrides, plan2.download_overrides);
+        // obj-aaa wins both times; obj-bbb (idx 1) is parked both times.
+        assert_eq!(
+            plan2.download_overrides.get(&1).unwrap(),
+            "welcome (conflict objbbb).md"
+        );
+    }
+
+    // OBJ-2 cross-client convergence: two clients with DIFFERENT local state
+    // resolving the same collision mint the byte-identical loser name (it is a
+    // pure function of the winner's canonical name + the loser's object_id,
+    // independent of any per-client name set).
+    #[test]
+    fn collision_loser_name_is_client_independent() {
+        // Client X: both objects arrive in one batch.
+        let dl_x = vec![dnote("obj-aaa", "welcome.md"), dnote("obj-bbb", "Welcome.md")];
+        let plan_x = resolve_pull_collisions(&dl_x, &HashMap::new(), &HashSet::new());
+
+        // Client Y: the winner is already on disk (map-only); only the loser
+        // arrives this cycle.
+        let dl_y = vec![dnote("obj-bbb", "Welcome.md")];
+        let mut map_y = HashMap::new();
+        map_y.insert("welcome.md".to_owned(), map_entry_oid("obj-aaa"));
+        let plan_y = resolve_pull_collisions(&dl_y, &map_y, &HashSet::new());
+
+        // Both clients place obj-bbb at the identical conflict name.
+        assert_eq!(
+            plan_x.download_overrides.get(&1).unwrap(),
+            plan_y.download_overrides.get(&0).unwrap(),
+        );
+        assert_eq!(
+            plan_y.download_overrides.get(&0).unwrap(),
+            "welcome (conflict objbbb).md"
+        );
+    }
+
+    // A downloaded object that is simply the new version of an already-mapped
+    // object (same object_id) is NOT a self-collision.
+    #[test]
+    fn collision_same_object_id_is_not_a_collision() {
+        let dl = vec![dnote("obj-aaa", "welcome.md")];
+        let mut map = HashMap::new();
+        // Same object_id, prior name — this is the prior state of the download.
+        map.insert("welcome.md".to_owned(), map_entry_oid("obj-aaa"));
+        let plan = resolve_pull_collisions(&dl, &map, &HashSet::new());
+        assert!(plan.download_overrides.is_empty());
+        assert!(plan.map_renames.is_empty());
+    }
+
+    // No collision when keys genuinely differ.
+    #[test]
+    fn collision_distinct_names_no_action() {
+        let dl = vec![dnote("obj-aaa", "alpha.md"), dnote("obj-bbb", "beta.md")];
+        let plan = resolve_pull_collisions(&dl, &HashMap::new(), &HashSet::new());
+        assert!(plan.download_overrides.is_empty());
+        assert!(plan.map_renames.is_empty());
+    }
+
+    // Tombstoned filenames don't participate (a deleted file isn't a rival).
+    #[test]
+    fn collision_ignores_tombstoned_map_entry() {
+        let dl = vec![dnote("obj-bbb", "Welcome.md")];
+        let mut map = HashMap::new();
+        map.insert("welcome.md".to_owned(), map_entry_oid("obj-aaa"));
+        let mut tomb = HashSet::new();
+        tomb.insert("welcome.md".to_owned());
+        let plan = resolve_pull_collisions(&dl, &map, &tomb);
+        // The map rival is being deleted, so no collision remains.
+        assert!(plan.download_overrides.is_empty());
+        assert!(plan.map_renames.is_empty());
     }
 }

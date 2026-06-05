@@ -91,12 +91,19 @@ impl SyncSession {
         self.inner.lock().await.is_some()
     }
 
-    /// Synchronous status snapshot. Never blocks on network I/O (the inner
-    /// mutex is only ever held for a clone/commit). Used by FFI's synchronous
-    /// `status()`; the `blocking_lock` is safe because the lock is never held
-    /// across an `.await`.
+    /// Synchronous status snapshot. NEVER panics or blocks, so it is safe to
+    /// call from any thread — including a tokio worker, where the old
+    /// `blocking_lock()` would `panic!` (and abort the native app) per tokio's
+    /// "no blocking_lock inside a runtime" rule. The inner mutex is only ever
+    /// held briefly for a clone/commit, so a `try_lock` miss is rare and
+    /// transient; on a miss we degrade to `None` (a momentary
+    /// disconnected-shaped snapshot) rather than aborting the process. FFI's
+    /// `status()` already maps `None` to the disconnected status.
     pub fn status_blocking(&self) -> Option<ConnectedState> {
-        self.inner.blocking_lock().clone()
+        match self.inner.try_lock() {
+            Ok(guard) => guard.clone(),
+            Err(_) => None,
+        }
     }
 
     /// The inner `Arc<Mutex<Option<ConnectedState>>>` — adapters clone it into
@@ -228,17 +235,55 @@ mod tests {
 
     #[test]
     fn status_blocking_matches_async_snapshot() {
-        // `status_blocking` uses `blocking_lock`, which panics if called from
-        // within a runtime worker — exactly how FFI's synchronous `status()`
-        // calls it (outside any runtime). So this is a plain `#[test]`; we use
-        // a scoped runtime only to drive the async `set_connected`, then call
-        // `status_blocking` from the (non-runtime) test thread.
+        // `status_blocking` now uses `try_lock` and never panics, so it is safe
+        // from any thread. We use a scoped runtime only to drive the async
+        // `set_connected`, then read the snapshot back.
         let rt = tokio::runtime::Runtime::new().unwrap();
         let s = SyncSession::new();
         assert!(s.status_blocking().is_none());
         rt.block_on(s.set_connected(make_connected()));
         let snap = s.status_blocking().unwrap();
         assert_eq!(snap.max_version, 10);
+    }
+
+    // F2 regression: the old `status_blocking` used `tokio::sync::Mutex::
+    // blocking_lock`, which `panic!`s when called from inside a tokio runtime
+    // worker thread — the native shell's `SyncEventListener` callbacks fire on
+    // exactly such a worker, so a status() call from a listener aborted the
+    // whole app. `try_lock` must degrade gracefully instead of panicking.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_blocking_does_not_panic_on_runtime_worker() {
+        let s = SyncSession::new();
+        s.set_connected(make_connected()).await;
+        // Called from within a runtime worker. The OLD code panics here; the
+        // new try_lock-based code returns a real snapshot (uncontended) without
+        // aborting.
+        let snap = tokio::task::spawn_blocking({
+            let s2 = Arc::new(s);
+            move || s2.status_blocking()
+        })
+        .await
+        .expect("status_blocking must not panic on a runtime worker");
+        assert!(snap.is_some());
+    }
+
+    // F2 regression: when the inner mutex is held (e.g. a sync is mid-commit),
+    // `status_blocking` must return None rather than block/panic.
+    #[tokio::test]
+    async fn status_blocking_returns_none_while_inner_locked() {
+        let s = Arc::new(SyncSession::new());
+        s.set_connected(make_connected()).await;
+        // Hold the inner guard for the whole probe so status_blocking's
+        // try_lock is guaranteed to miss.
+        let guard = s.inner_arc().lock_owned().await;
+        let probe = tokio::task::spawn_blocking({
+            let s2 = Arc::clone(&s);
+            move || s2.status_blocking()
+        })
+        .await
+        .expect("probe must not panic");
+        assert!(probe.is_none(), "held inner lock must yield None, not block");
+        drop(guard);
     }
 
     #[test]
