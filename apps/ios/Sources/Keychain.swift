@@ -13,7 +13,15 @@ import Security
 /// `kSecAttrAccessibleWhenUnlocked` (readable only while the device is unlocked).
 /// Cleared on explicit `disconnect()`.
 enum Keychain {
+    // Config-separated service string so dev and prod sync credentials never
+    // collide (F10). Debug builds (FUTO_DEBUG_BUILD, set only by the Debug config
+    // in project.yml) use the .dev service; Release uses the prod string
+    // unchanged. Mirrors the dev/prod bundle-id + data-root + entitlement split.
+    #if FUTO_DEBUG_BUILD
+    private static let service = "com.futo.notes.native.dev.sync"
+    #else
     private static let service = "com.futo.notes.native.sync"
+    #endif
     private static let account = "syncPassword"
 
     /// The persisted sync password, or `nil` if none is stored. Setting `nil`

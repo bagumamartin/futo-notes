@@ -253,9 +253,11 @@ struct FolderContentsView: View {
     }
 
     private func createNote() {
-        if let id = store.createNote(title: newNoteTitle, folder: folder) {
-            // .newNote → editor opens focused with the keyboard up.
-            navPath.append(.newNote(id))
+        Task {
+            if let id = await store.createNote(title: newNoteTitle, folder: folder) {
+                // .newNote → editor opens focused with the keyboard up.
+                navPath.append(.newNote(id))
+            }
         }
     }
 
@@ -349,7 +351,7 @@ struct MoveToFolderSheet: View {
     }
 
     private func move(to folder: String) {
-        store.moveNote(note.id, toFolder: folder)
+        Task { await store.moveNote(note.id, toFolder: folder) }
         dismiss()
     }
 
@@ -357,8 +359,12 @@ struct MoveToFolderSheet: View {
         let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return }
         let dest = currentFolder.isEmpty ? name : currentFolder + "/" + name
-        store.createFolder(dest)
-        store.moveNote(note.id, toFolder: dest)
+        // Create the folder then move into it — ordered so the destination
+        // exists before the move. createFolder is fire-and-forget (Task-wrapped
+        // internally); the move must observe its result, so chain explicitly.
+        Task {
+            _ = await store.moveNoteCreatingFolder(note.id, folder: dest)
+        }
         dismiss()
     }
 }

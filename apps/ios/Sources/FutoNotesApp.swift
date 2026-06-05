@@ -22,6 +22,11 @@ struct FutoNotesApp: App {
                     // the live loop, which debounces and pushes to peers (no-op
                     // when not connected). Mirrors Android's MainActivity wiring.
                     store.onLocalChange = { sync.noteChanged() }
+                    // Pre-warm the shared editor WebView once at app start so the
+                    // first note-open doesn't pay the WebKit-boot + bundle-parse
+                    // cost on the navigation critical path (F11). Mirrors
+                    // Android's EditorHost.prewarm in MainActivity.
+                    EditorHost.prewarm()
                     await sync.restoreSession(notesRoot: store.notesRoot.path)
                 }
         }
@@ -30,9 +35,24 @@ struct FutoNotesApp: App {
         // onStart/onStop.
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
-            case .active: sync.resumeLiveAsync()
-            case .background: sync.pauseLive()
-            default: break
+            case .active:
+                sync.resumeLiveAsync()
+            case .inactive:
+                // Flush the open editor's pending edit at the FIRST leave-active
+                // signal — an edit caught inside the 400 ms autosave debounce
+                // would otherwise be lost to jetsam (F8). `.inactive` precedes
+                // `.background`, so flushing here gives the write the most time to
+                // land. Idempotent: a no-op when the draft is clean. Live sync is
+                // left alone (a brief inactive — banner / control center — must
+                // not tear down the SSE stream).
+                store.flushPendingEditor()
+            case .background:
+                // Belt-and-suspenders flush (a phase can jump straight to
+                // background), then pause the SSE stream.
+                store.flushPendingEditor()
+                sync.pauseLive()
+            @unknown default:
+                break
             }
         }
     }
