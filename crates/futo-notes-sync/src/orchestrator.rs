@@ -1248,10 +1248,15 @@ async fn push_one_file(
     let size = content.as_bytes().len() as u64;
 
     // Hash matches the recorded entry — content didn't change despite the
-    // mtime/size fast-path miss. Stamp the new mtime/size so next push
-    // skips this file entirely. Skip this short-circuit for local moves:
-    // the path changed, so even though the content didn't, the encrypted
-    // blob's packed `path` field needs to update.
+    // mtime/size fast-path miss (a content-identical touch: editor re-save,
+    // relink rewrite, `touch`). Keep the recorded server-authoritative
+    // mtime; the StampOnly handler feeds it into the timestamp-correction
+    // pass, which restores the file's on-disk mtime. Adopting the local
+    // mtime here would permanently diverge this device's note ordering
+    // from every other device. Fall back to the local mtime only when the
+    // entry has none recorded (diverged marker). Skip this short-circuit
+    // for local moves: the path changed, so even though the content
+    // didn't, the encrypted blob's packed `path` field needs to update.
     if !is_local_move {
         if let Some(e) = &existing {
             if e.hash.as_deref() == Some(hash.as_str()) {
@@ -1260,7 +1265,7 @@ async fn push_one_file(
                     version: e.version,
                     blob_key: e.blob_key.clone(),
                     hash: Some(hash),
-                    mtime_ms: Some(file.mtime_ms),
+                    mtime_ms: e.mtime_ms.or(Some(file.mtime_ms)),
                     size_bytes: Some(size),
                 };
                 return Ok(PushOutcome::StampOnly { filename, entry });
@@ -2084,7 +2089,9 @@ fn combine_summaries(
 ///   2. Decrypt + unpack each blob in parallel.
 ///   3. For each remote (filename, content):
 ///        - no local file → write to disk, record entry.
-///        - local content matches → just record entry (no write).
+///        - local content matches → record entry (no content write) and
+///          correct the file mtime to the server's modified_at so note
+///          ordering converges across devices.
 ///        - local content differs → record entry WITHOUT mtime/size so
 ///          the next push uploads the local content as an update. We
 ///          trust local when we have no common ancestor for a 3-way
@@ -2164,6 +2171,7 @@ async fn reconcile_empty_map(
     // For each remote note: compare to local (if any) and decide
     // whether to write, skip, or omit mtime/size to flag divergence.
     let mut updates: Vec<V2IncomingUpdate> = Vec::new();
+    let mut timestamps: HashMap<String, i64> = HashMap::new();
     let mut upserts: Vec<(String, E2eeObjectMapEntry)> = Vec::new();
     // Filenames adopted from the server (written to disk) — these are
     // genuine peer-driven downloads and must be surfaced in the summary so
@@ -2199,7 +2207,7 @@ async fn reconcile_empty_map(
                 ));
                 adopted.push(note.filename.clone());
             }
-            Some(&(local_mtime, local_size)) => {
+            Some(_) => {
                 // Local file present — read its content to compare.
                 let path = notes_root_path.join(&note.filename);
                 let local_content = tokio::task::spawn_blocking(move || {
@@ -2210,12 +2218,15 @@ async fn reconcile_empty_map(
                 match local_content {
                     Some(content) if hash_sha256(&content) == note.hash => {
                         // Identical content — stamp the map so push fast-paths
-                        // past this file forever. Local mtime/size win
-                        // (they reflect the on-disk truth).
+                        // past this file forever, and converge the on-disk
+                        // mtime to the server-authoritative modified_at so
+                        // note ordering matches every other device (the
+                        // local mtime is a pre-relink artifact, not an edit).
                         upserts.push((
                             note.filename.clone(),
-                            entry_common(Some(local_mtime), Some(local_size)),
+                            entry_common(Some(note.modified_at_ms), Some(remote_size)),
                         ));
+                        timestamps.insert(note.filename.clone(), note.modified_at_ms);
                     }
                     Some(_) => {
                         // Diverged — record the entry but omit mtime/size so
@@ -2247,14 +2258,15 @@ async fn reconcile_empty_map(
         }
     }
 
-    // Apply file writes for remote-only adoptions via the shared
-    // apply path so watcher suppressions are recorded.
-    if !updates.is_empty() {
+    // Apply file writes for remote-only adoptions — plus mtime corrections
+    // for identical-content matches — via the shared apply path so watcher
+    // suppressions are recorded.
+    if !updates.is_empty() || !timestamps.is_empty() {
         let apply_input = V2SyncApplyInput {
             update: updates,
             delete: Vec::new(),
             conflicts: Vec::new(),
-            timestamps: HashMap::new(),
+            timestamps,
         };
         apply_delta(notes_root_path, pre_write, apply_input)?;
     }

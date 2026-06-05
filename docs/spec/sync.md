@@ -121,6 +121,19 @@ client uploads opaque encrypted blobs — note content is encrypted before uploa
   via a dev HMR swap; the same teardown race exists on note-switch/quit).
   → editorContentSync `readDocContent`, MarkdownEditor `getContent`
 
+- A note's modified time is **server-authoritative** so note-list ordering is
+  identical on every device: a real push restamps the local file to the
+  server's `updated_at`, every pull/download stamps it, and a
+  content-identical local touch (editor re-save, relink rewrite, `touch`) is
+  corrected back to the recorded server timestamp on the next sync rather
+  than adopted. The empty-map reconcile likewise converges matching-content
+  files to the server timestamp. (Observed 2026-06-05: a content-identical
+  rewrite on the Mac left `Markdown demo` sorted minutes newer than on
+  Android/iOS.) → futo-notes-sync orchestrator (`push_one_file` StampOnly
+  short-circuit, `reconcile_empty_map`); regression tests
+  `touch_without_content_change_restores_server_mtime`,
+  `reconcile_identical_content_converges_mtime_to_server`
+
 > **Gap:** reconciliation of two *distinct* notes whose filenames differ only by
 > case (e.g. `welcome.md` on a case-sensitive vault vs `Welcome.md` on a
 > case-insensitive one) is undefined. Observed during mixed-vault convergence
