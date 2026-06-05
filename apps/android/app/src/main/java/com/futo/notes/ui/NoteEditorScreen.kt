@@ -68,17 +68,33 @@ fun NoteEditorScreen(
 
     var noteId by remember(initialNoteId) { mutableStateOf(initialNoteId) }
     var title by remember(initialNoteId) { mutableStateOf(splitId(initialNoteId).title) }
-    var content by remember(initialNoteId) { mutableStateOf(store.read(initialNoteId)) }
-    var savedContent by remember(initialNoteId) { mutableStateOf(content) }
+    // CRITICAL: never block the editor's first frame on a disk read. Start empty
+    // and load the note body off the main thread; the WebView mounts immediately
+    // and receives the content reactively once the read lands.
+    var content by remember(initialNoteId) { mutableStateOf("") }
+    var savedContent by remember(initialNoteId) { mutableStateOf("") }
+    var loaded by remember(initialNoteId) { mutableStateOf(false) }
     var saveJob by remember { mutableStateOf<Job?>(null) }
     val theme = if (darkTheme) "dark" else "light"
     val wordCount = remember(content) { content.split(Regex("\\s+")).count { it.isNotBlank() } }
 
-    // Flush a pending save when leaving (only if changed + still exists).
+    // Off-main initial load of the note body. Until it lands, `loaded` is false,
+    // which gates the live-sync adopt + onChange save so an empty placeholder is
+    // never written back over the real note (data-loss guard).
+    LaunchedEffect(initialNoteId) {
+        val disk = store.read(initialNoteId)
+        content = disk
+        savedContent = disk
+        loaded = true
+    }
+
+    // Flush a pending save when leaving (only if loaded + changed). The exists
+    // check and write run off the main thread on the store's scope, which
+    // outlives this composable — a composable's onDispose can't suspend.
     DisposableEffect(noteId) {
         onDispose {
             saveJob?.cancel()
-            if (content != savedContent && store.exists(noteId)) store.write(noteId, content)
+            if (loaded && content != savedContent) store.flushAsync(noteId, content)
         }
     }
 
@@ -154,7 +170,10 @@ fun NoteEditorScreen(
                             onClick = {
                                 menu = false
                                 saveJob?.cancel()
-                                store.delete(noteId)
+                                // `delete` is suspend (FFI on IO); fire it on the
+                                // store's scope so the file removal can't block the
+                                // UI thread, then pop back immediately.
+                                scope.launch { store.delete(noteId) }
                                 onBack()
                             },
                         )
@@ -195,15 +214,22 @@ fun NoteEditorScreen(
                     autoFocus = false,
                     modifier = Modifier.fillMaxSize(),
                     onChange = { newContent ->
-                        content = newContent
-                        saveJob?.cancel()
-                        saveJob = scope.launch {
-                            delay(400)
-                            // Re-read noteId at fire time so a save that lands
-                            // after a rename writes to the renamed note, not the
-                            // stale id.
-                            store.write(noteId, newContent)
-                            savedContent = newContent
+                        // Data-loss guard: ignore editor change events until the
+                        // off-main initial read has landed (`loaded`). The WebView
+                        // mounts with "" and can emit a setContent echo before the
+                        // real body loads; saving that empty echo would clobber the
+                        // note on disk. Once loaded, all edits flow through.
+                        if (loaded) {
+                            content = newContent
+                            saveJob?.cancel()
+                            saveJob = scope.launch {
+                                delay(400)
+                                // Re-read noteId at fire time so a save that lands
+                                // after a rename writes to the renamed note, not the
+                                // stale id.
+                                store.write(noteId, newContent)
+                                savedContent = newContent
+                            }
                         }
                     },
                 )

@@ -135,7 +135,10 @@ fun NoteListScreen(
                 FloatingActionButton(
                     onClick = {
                         val folder = if (currentFolder == ALL) "" else currentFolder
-                        store.createNote("Untitled", folder)?.let(onCreate)
+                        // `createNote` is suspend (FFI write on IO). Launch on the
+                        // composable's main scope; the navigate callback runs after
+                        // it returns (resumes on Main, safe for Compose state).
+                        scope.launch { store.createNote("Untitled", folder)?.let(onCreate) }
                     },
                     interactionSource = interaction,
                     containerColor = c.accent,

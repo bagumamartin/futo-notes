@@ -67,6 +67,22 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // Regression guard for F12/F13 (never gate render on disk I/O; no
+        // blocking FFI on the main thread). StrictMode flags any disk read/write
+        // that lands on the main thread on the hot paths — if the note scan or a
+        // CRUD FFI call ever slips back onto the UI thread it shows up in logcat
+        // (tag "StrictMode"). Debug-only; release builds keep the default policy.
+        if (BuildConfig.DEBUG) {
+            android.os.StrictMode.setThreadPolicy(
+                android.os.StrictMode.ThreadPolicy.Builder()
+                    .detectDiskReads()
+                    .detectDiskWrites()
+                    .penaltyLog()
+                    .build()
+            )
+            android.util.Log.i("FutoStartup", "onCreate begin (pre-scan)")
+        }
+
         super.onCreate(savedInstanceState)
 
         // Edge-to-edge; Compose Scaffold/TopAppBar handle the system-bar insets.
@@ -77,16 +93,28 @@ class MainActivity : ComponentActivity() {
         window.navigationBarColor = android.graphics.Color.TRANSPARENT
 
         // Vault under app-private storage: /data/data/com.futo.notes/files/futo-notes.
-        val notesRoot = File(filesDir, "futo-notes")
+        // `filesDir` and `getSharedPreferences` each do a one-time framework disk
+        // stat to resolve/seed the app's private dirs. These are NOT note-domain
+        // hot paths (the scan + CRUD FFI calls all run off-main, see NotesStore);
+        // they're unavoidable cold-start path resolution that every Android app
+        // pays once. Permit them inside a narrow window so the debug StrictMode
+        // policy below stays a clean, meaningful tripwire for note I/O that ever
+        // slips back onto the UI thread, without false-positive startup noise.
+        val (notesRoot, prefs) = android.os.StrictMode.allowThreadDiskReads().let { saved ->
+            try {
+                File(filesDir, "futo-notes") to getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            } finally {
+                android.os.StrictMode.setThreadPolicy(saved)
+            }
+        }
         val store = NotesStore(notesRoot)
         sync = SyncManager()
         // Refresh the note list when a live pull brings in remote changes (sync +
         // note store are separate objects). Mirrors the iOS FutoNotesApp wiring.
-        sync.onLivePull = { store.reload() }
+        sync.onLivePull = { store.reloadAsync() }
         // Auto-push local edits: every NotesStore mutation signals the live loop,
         // which debounces and pushes to peers (no-op when not connected).
         store.onLocalChange = { sync.noteChanged() }
-        val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
         // Pre-warm the editor WebView (Chromium renderer + ~2 MB bundle parse +
         // CodeMirror mount) while the list screen is up, so opening a note is a
@@ -94,6 +122,9 @@ class MainActivity : ComponentActivity() {
         EditorHost.prewarm(this)
 
         setContent {
+            if (BuildConfig.DEBUG) {
+                LaunchedEffect(Unit) { android.util.Log.i("FutoStartup", "first composition reached") }
+            }
             var themeMode by remember {
                 mutableStateOf(runCatching { ThemeMode.valueOf(prefs.getString(KEY_THEME, "AUTO")!!) }.getOrDefault(ThemeMode.AUTO))
             }

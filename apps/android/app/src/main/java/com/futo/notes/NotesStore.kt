@@ -3,6 +3,11 @@ package com.futo.notes
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import uniffi.futo_notes_ffi.NoteStore
 import uniffi.futo_notes_ffi.NoteMetadata
 import java.io.File
@@ -38,36 +43,87 @@ class NotesStore(notesRoot: File) {
      *  auto-pushes the edit to peers. Mirrors the iOS `NotesStore.onLocalChange`. */
     var onLocalChange: (() -> Unit)? = null
 
-    /** The Rust-owned vault — the single source of truth for the rules. */
-    private val core: NoteStore = NoteStore(notesRoot.absolutePath)
+    /** The Rust-owned vault — the single source of truth for the rules.
+     *
+     *  LAZY ON PURPOSE: the Rust ctor does no I/O, but the *first* FFI touch
+     *  triggers JNA's one-time `libfuto_notes_ffi.so` load (a disk read). Making
+     *  `core` lazy defers that load to the first access — and every access is
+     *  inside `withContext(Dispatchers.IO)`, so the native-lib load lands off the
+     *  main thread instead of in the field initializer during `onCreate`. Mirrors
+     *  the iOS `NoteVault` actor (the handle only ever lives off-main). */
+    private val core: NoteStore by lazy { NoteStore(rootPath) }
+
+    /** Owns the background scan + every FFI mutation. State writes hop back to
+     *  [Dispatchers.Main.immediate] (this scope's dispatcher) so Compose state is
+     *  only ever touched on the main thread — same discipline as [SyncManager]. */
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     init {
-        notesRoot.mkdirs()
-        seedIfEmpty()
-        reload()
+        // CRITICAL: never gate render on disk I/O. The constructor touches NO
+        // disk on the main thread — `core` is lazy (its first JNA lib-load is
+        // deferred to the IO block below) and the `mkdirs()` + first vault scan
+        // + seed all run off the main thread, populating `notes`/`folders`
+        // reactively. The list shows empty state until the scan lands — the
+        // shell never waits. Mirrors the Tauri never-gate-render rule
+        // (App.svelte fires `notes_scan` un-awaited).
+        scope.launch {
+            withContext(Dispatchers.IO) {
+                File(rootPath).mkdirs()
+                seedIfEmpty() // first `core` touch → JNA lib-load happens here, off-main
+            }
+            reload()
+            if (BuildConfig.DEBUG) {
+                android.util.Log.i("FutoStartup", "initial scan complete: ${notes.size} notes")
+            }
+        }
     }
 
-    fun reload() {
-        notes = core.scanNotes().map { it.toItem() }
-        folders = core.scanFolders()
+    /** Fire-and-forget rescan for non-coroutine callers (e.g. the [SyncManager]
+     *  live-pull callback, which is a plain lambda). Launches on the store's
+     *  main-immediate scope; the scan itself still runs on IO inside [reload]. */
+    fun reloadAsync() {
+        scope.launch { reload() }
     }
 
-    fun read(id: String): String = core.read(id)
-    fun exists(id: String): Boolean = core.exists(id)
+    /** Rescan the vault off the main thread, then publish on the main thread. */
+    suspend fun reload() {
+        val scanned = withContext(Dispatchers.IO) {
+            core.scanNotes().map { it.toItem() } to core.scanFolders()
+        }
+        notes = scanned.first
+        folders = scanned.second
+    }
+
+    suspend fun read(id: String): String = withContext(Dispatchers.IO) { core.read(id) }
+    suspend fun exists(id: String): Boolean = withContext(Dispatchers.IO) { core.exists(id) }
+
+    /** Fire-and-forget flush for the editor's `onDispose`: a composable's dispose
+     *  callback can't suspend, and the editor's own scope is gone by then, so the
+     *  final save runs on the store's scope (which outlives the screen). The
+     *  exists-check + write happen on IO; `write` keeps `notes` in sync. */
+    fun flushAsync(id: String, content: String) {
+        scope.launch {
+            if (withContext(Dispatchers.IO) { core.exists(id) }) write(id, content)
+        }
+    }
 
     /** Write a note, updating the in-memory row in place (no full rescan) so the
      *  list's identity/order stays stable while typing — mirrors the iOS
-     *  in-place optimization. Preview + tags come from the same Rust rules. */
-    fun write(id: String, content: String) {
+     *  in-place optimization. Preview + tags come from the same Rust rules. The
+     *  FFI write + preview/tag derivation run on IO; the state swap is on main. */
+    suspend fun write(id: String, content: String) {
         try {
-            core.write(id, content)
+            val derived = withContext(Dispatchers.IO) {
+                core.write(id, content)
+                uniffi.futo_notes_ffi.makePreview(content) to uniffi.futo_notes_ffi.extractTags(content)
+            }
             val idx = notes.indexOfFirst { it.id == id }
             if (idx >= 0) {
                 val old = notes[idx]
                 val updated = old.copy(
                     modifiedMs = System.currentTimeMillis(),
-                    preview = uniffi.futo_notes_ffi.makePreview(content),
-                    tags = uniffi.futo_notes_ffi.extractTags(content),
+                    preview = derived.first,
+                    tags = derived.second,
                 )
                 notes = notes.toMutableList().also { it[idx] = updated }
             } else {
@@ -79,8 +135,8 @@ class NotesStore(notesRoot: File) {
         }
     }
 
-    fun createNote(title: String, folder: String = ""): String? = try {
-        val id = core.createNote(title, folder)
+    suspend fun createNote(title: String, folder: String = ""): String? = try {
+        val id = withContext(Dispatchers.IO) { core.createNote(title, folder) }
         reload()
         onLocalChange?.invoke()
         id
@@ -88,25 +144,33 @@ class NotesStore(notesRoot: File) {
         android.util.Log.e("NotesStore", "createNote failed", e); null
     }
 
-    fun delete(id: String) {
-        try { core.delete(id); onLocalChange?.invoke() } catch (e: Exception) { android.util.Log.e("NotesStore", "delete failed", e) }
+    suspend fun delete(id: String) {
+        try {
+            withContext(Dispatchers.IO) { core.delete(id) }
+            onLocalChange?.invoke()
+        } catch (e: Exception) { android.util.Log.e("NotesStore", "delete failed", e) }
         reload()
     }
 
-    fun rename(oldId: String, newId: String): String = try {
-        val finalId = core.rename(oldId, newId); reload(); onLocalChange?.invoke(); finalId
+    suspend fun rename(oldId: String, newId: String): String = try {
+        val finalId = withContext(Dispatchers.IO) { core.rename(oldId, newId) }
+        reload(); onLocalChange?.invoke(); finalId
     } catch (e: Exception) {
         android.util.Log.e("NotesStore", "rename failed", e); oldId
     }
 
-    fun moveNote(id: String, toFolder: String): String = try {
-        val finalId = core.moveNote(id, toFolder); reload(); onLocalChange?.invoke(); finalId
+    suspend fun moveNote(id: String, toFolder: String): String = try {
+        val finalId = withContext(Dispatchers.IO) { core.moveNote(id, toFolder) }
+        reload(); onLocalChange?.invoke(); finalId
     } catch (e: Exception) {
         android.util.Log.e("NotesStore", "moveNote failed", e); id
     }
 
-    fun createFolder(path: String) {
-        try { core.createFolder(path); reload(); onLocalChange?.invoke() } catch (e: Exception) {
+    suspend fun createFolder(path: String) {
+        try {
+            withContext(Dispatchers.IO) { core.createFolder(path) }
+            reload(); onLocalChange?.invoke()
+        } catch (e: Exception) {
             android.util.Log.e("NotesStore", "createFolder failed", e)
         }
     }
