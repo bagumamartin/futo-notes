@@ -14,8 +14,7 @@ use futo_notes_core::files::{
     write_atomic_text,
 };
 use futo_notes_core::sync::collides_but_differs;
-
-use crate::tags::extract_tags;
+use rayon::prelude::*;
 
 /// One note's list-level metadata. Mirrors the Swift `NoteItem`:
 /// `id` is the path relative to the notes root WITHOUT `.md`; `title` is the
@@ -66,24 +65,87 @@ pub fn make_id(folder: &str, title: &str) -> String {
 }
 
 /// Canonical tag names for a note's content, WITHOUT the leading `#`
-/// (display/search form used by `NoteMetadata.tags`). Built from the canonical
-/// `extract_tags` (which returns `#tag`) by stripping the prefix.
+/// (display/search form used by `NoteMetadata.tags`). Same rule as the
+/// canonical `extract_tags` (which returns `#tag`), but emits the bare names
+/// directly instead of allocating `#tag` strings and stripping the prefix back
+/// off — a per-tag allocation saved on every scanned note.
 pub fn note_tags(content: &str) -> Vec<String> {
-    extract_tags(content)
-        .into_iter()
-        .map(|t| t.trim_start_matches('#').to_string())
-        .collect()
+    crate::tags::extract_tag_names(content)
 }
+
+/// Maximum preview length in Unicode scalar values (code points). Matches the
+/// canonical TS `PREVIEW_MAX_CHARS` (`packages/editor/src/preview.ts`).
+const PREVIEW_MAX_CHARS: usize = 100;
 
 /// ~100-char preview with CR/LF/TAB collapsed to single spaces, trimmed.
 /// Mirrors `NotesStore.makePreview` (no multi-space collapse).
+///
+/// Behaviour is byte-for-byte identical to the reference
+/// `content.replace("\r\n"," ").replace('\n'," ").replace('\t'," ").trim().chars().take(100)`
+/// but in a SINGLE pass with no full-body allocations and early-out once the
+/// 100-code-point budget is reached — so a multi-MB note costs O(prefix), not
+/// three full-body copies. The reference order is `collapse → trim → take`, so
+/// trailing whitespace is removed from the WHOLE collapsed string BEFORE the
+/// 100-char cut; this implementation reproduces that exactly (see the unit
+/// tests in `tests/scan_perf.rs` for the truncation×trim boundary cases).
 pub fn make_preview(content: &str) -> String {
-    let collapsed = content
-        .replace("\r\n", " ")
-        .replace('\n', " ")
-        .replace('\t', " ");
-    let trimmed = collapsed.trim();
-    trimmed.chars().take(100).collect()
+    // Conceptually transform `content` into the "collapsed" char stream:
+    //   "\r\n" → ' ', '\n' → ' ', '\t' → ' ', everything else unchanged
+    //   (a bare '\r' is left as-is, like the reference).
+    // We then take the trimmed first 100 code points without materializing the
+    // full collapsed string.
+    let mut out = String::new();
+    let mut committed = 0usize;
+    let mut started = false; // have we passed the leading-trim whitespace?
+    let mut saw_content_past_limit = false;
+
+    let mut chars = content.chars().peekable();
+    while let Some(c) = chars.next() {
+        // Collapse step (matches replace order: CRLF before bare LF).
+        let mapped = match c {
+            '\r' if chars.peek() == Some(&'\n') => {
+                chars.next(); // consume the '\n' of the CRLF
+                ' '
+            }
+            '\n' | '\t' => ' ',
+            other => other,
+        };
+
+        if !started {
+            // Leading trim: skip whitespace until the first non-whitespace
+            // mapped char (`char::is_whitespace` matches `str::trim`).
+            if mapped.is_whitespace() {
+                continue;
+            }
+            started = true;
+        }
+
+        if committed < PREVIEW_MAX_CHARS {
+            out.push(mapped);
+            committed += 1;
+        } else {
+            // Budget reached. The only thing left to decide is whether the
+            // collapsed-trimmed string was LONGER than 100 code points (i.e. a
+            // non-whitespace char follows) — if so, trailing whitespace inside
+            // the first 100 is internal and must be kept; otherwise the tail is
+            // all whitespace and `trim()` would have dropped it.
+            if !mapped.is_whitespace() {
+                saw_content_past_limit = true;
+                break;
+            }
+            // Pathological all-whitespace tail: keep scanning (rare).
+        }
+    }
+
+    // Trailing trim applies only when the collapsed-trimmed string is <= 100
+    // code points (we exhausted content under budget, or the tail past the
+    // budget was pure whitespace). When real content followed the budget, the
+    // first 100 code points are returned verbatim.
+    if !saw_content_past_limit {
+        let trimmed_len = out.trim_end().len();
+        out.truncate(trimmed_len);
+    }
+    out
 }
 
 // ── Scanning ─────────────────────────────────────────────────────────────
@@ -97,8 +159,15 @@ pub fn scan_notes(base: &Path) -> Vec<NoteMetadata> {
     if base.exists() {
         collect_md_files(base, base, &mut files);
     }
+    // The per-file work (read + UTF-8 decode + preview + tag extraction) is the
+    // dominant per-note cost and is fully independent across files, so it runs
+    // in parallel (rayon). The directory walk above stays serial — it's cheap
+    // and ordering is irrelevant because the explicit sort below is the only
+    // thing that fixes output order. The sort key `(modified_ms desc, id asc)`
+    // is total and deterministic, so the result is identical to a serial scan
+    // regardless of how the parallel work is scheduled.
     let mut out: Vec<NoteMetadata> = files
-        .into_iter()
+        .into_par_iter()
         .filter_map(|(rel_id, path)| {
             let meta = std::fs::metadata(&path).ok()?;
             let content = std::fs::read_to_string(&path).unwrap_or_default();

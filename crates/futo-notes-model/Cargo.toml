@@ -18,6 +18,11 @@ serde = { version = "1", features = ["derive"] }
 # lookbehind for whitespace-or-start and a lookahead for the terminator, so we
 # need `fancy-regex` (already in the tree via the inference tokenizer).
 fancy-regex = "0.14"
+# Parallelizes the per-file work in `scan_notes` (read + decode + preview + tag
+# extraction is independent per note and the dominant per-note cost). Already
+# in the workspace tree (futo-notes-core/-inference/tauri), so this adds no new
+# transitive dependency — only this crate's edge to it is new. F19.
+rayon = "1"
 
 [dev-dependencies]
 serde_json = "1"

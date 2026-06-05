@@ -11,6 +11,7 @@
 //! ASCII (which every conformance fixture is); for non-ASCII the offset is
 //! representation-correct on each side and callers slice their own string.
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use fancy_regex::Regex;
@@ -106,7 +107,29 @@ pub fn normalize_tag_name(name: &str) -> String {
 /// Blank out regions inside fenced code blocks (``` / ~~~) and inline code
 /// (backticks), replacing them with spaces while preserving newlines and byte
 /// offsets. Port of TS `stripCodeRegions`.
-fn strip_code_regions(content: &str) -> String {
+///
+/// Returns `Cow::Borrowed` unchanged when the note contains no backtick at all
+/// (no fences, no inline code) — the overwhelmingly common case for prose
+/// notes. That fast path skips the two full-body copies (`bytes.to_vec()` +
+/// the inline-pass result string) the general algorithm needs, which on a
+/// multi-MB note is the difference between two megabyte allocations per scan
+/// and none. The slow path below is byte-for-byte unchanged.
+fn strip_code_regions(content: &str) -> Cow<'_, str> {
+    // A code region can only exist if there is a backtick (inline code, and the
+    // only fence markers that can interact with the TAG_REGEX terminator set).
+    // `~~~` fences contain no tag-eligible `#...` differently than a plain line
+    // would, but the reference still blanks them — so we must NOT short-circuit
+    // on `~`-only content. We short-circuit only when there is no backtick AND
+    // no tilde-fence marker.
+    if !content.contains('`') && !content.contains('~') {
+        return Cow::Borrowed(content);
+    }
+    Cow::Owned(strip_code_regions_full(content))
+}
+
+/// The full (allocating) `stripCodeRegions` port. Always correct; the public
+/// `strip_code_regions` only calls this when a code marker is actually present.
+fn strip_code_regions_full(content: &str) -> String {
     let bytes = content.as_bytes();
     let mut buf = bytes.to_vec();
 
@@ -195,16 +218,32 @@ fn strip_code_regions(content: &str) -> String {
 /// blocks/fences. Returns canonical tags WITH the `#` prefix, in first-seen
 /// order. Matches TS `extractTags`.
 pub fn extract_tags(content: &str) -> Vec<String> {
+    extract_tag_names(content)
+        .into_iter()
+        .map(|name| {
+            let mut tag = String::with_capacity(name.len() + 1);
+            tag.push('#');
+            tag.push_str(&name);
+            tag
+        })
+        .collect()
+}
+
+/// Same rule as [`extract_tags`] but returns the canonical tag names WITHOUT
+/// the leading `#`, in first-seen order. This is the form `NoteMetadata.tags`
+/// (the list/search display form) needs, so the scan path uses it directly
+/// instead of building `#tag` strings only to strip the `#` back off per note.
+pub fn extract_tag_names(content: &str) -> Vec<String> {
     let cleaned = strip_code_regions(content);
     let mut seen = std::collections::HashSet::new();
-    let mut tags = Vec::new();
-    for name in tag_regex_matches(&cleaned) {
-        let tag = format!("#{}", normalize_tag_name(&name));
-        if seen.insert(tag.clone()) {
-            tags.push(tag);
+    let mut names = Vec::new();
+    for raw in tag_regex_matches(&cleaned) {
+        let name = normalize_tag_name(&raw);
+        if seen.insert(name.clone()) {
+            names.push(name);
         }
     }
-    tags
+    names
 }
 
 /// Result of `extract_header_tag_block`: the canonical tags and the byte
