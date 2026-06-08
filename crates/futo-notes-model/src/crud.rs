@@ -77,8 +77,11 @@ pub fn note_tags(content: &str) -> Vec<String> {
 /// canonical TS `PREVIEW_MAX_CHARS` (`packages/editor/src/preview.ts`).
 const PREVIEW_MAX_CHARS: usize = 100;
 
-/// ~100-char preview with CR/LF/TAB collapsed to single spaces, trimmed.
-/// Mirrors `NotesStore.makePreview` (no multi-space collapse).
+/// ~100-char preview with CR/LF/TAB collapsed to single spaces, then trimmed.
+/// This is the single source of truth for the preview rule; the TS
+/// `makePreview()` and Swift `NotesStore.makePreview` are kept identical to it
+/// (the TS copy is conformance-locked — see `tests/conformance/preview.json`).
+/// Runs of regular spaces are preserved — only CR/LF/TAB collapse.
 ///
 /// Behaviour is byte-for-byte identical to the reference
 /// `content.replace("\r\n"," ").replace('\n'," ").replace('\t'," ").trim().chars().take(100)`

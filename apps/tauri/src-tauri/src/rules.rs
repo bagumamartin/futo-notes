@@ -106,10 +106,11 @@ pub fn rules_is_image_filename(filename: String) -> bool {
 }
 
 /// ~100-char list preview (CR/LF/TAB → single spaces, trimmed). The single
-/// source of truth for the preview rule — the TS `makePreview()` is kept
-/// bit-for-bit identical to this for the synchronous hot path. Routed through
-/// `rules.rs` (not `notes.rs`) because it is a pure deterministic rule, not a
-/// CRUD command.
+/// source of truth for the preview rule — the TS `makePreview()` mirrors this
+/// and is held identical by the conformance harness
+/// (`tests/conformance/preview.json`), so the synchronous hot path needs no IPC
+/// round-trip. Routed through `rules.rs` (not `notes.rs`) because it is a pure
+/// deterministic rule, not a CRUD command.
 #[tauri::command]
 #[specta::specta]
 pub fn rules_make_preview(content: String) -> String {
