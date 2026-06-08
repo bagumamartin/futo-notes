@@ -88,9 +88,6 @@ export interface AndroidFutoBridgeHost {
   postMessage(json: string): void;
 }
 
-/** Back-compat alias for the iOS sink. */
-export type FutoBridgeHost = IosFutoBridgeHost;
-
 /**
  * Post an outbound message to whichever host transport is present — iOS
  * (WKScriptMessageHandler, structured object) or Android (`@JavascriptInterface`,

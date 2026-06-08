@@ -126,12 +126,10 @@ export function notifySavedV2(filename?: string): void {
   if (!autoPaused) void notifyNoteChanged();
 }
 
-// Dirty journal stubs — E2EE sync compares local files against the object map
-// directly, so per-file dirty tracking is not needed. These are kept as no-ops
-// to satisfy callers in notes.svelte.ts and syncManager.
+// Dirty journal stub — E2EE sync compares local files against the object map
+// directly, so per-file dirty tracking is not needed. Kept as a no-op to
+// satisfy the `notifySavedV2` caller above.
 async function markDirtyUpsert(_filename: string): Promise<void> {}
-export async function markDirtyDelete(_filename: string): Promise<void> {}
-export async function markDirtyRename(_oldFilename: string, _newFilename: string): Promise<void> {}
 
 export function pauseSyncV2(): void { paused = true; }
 export function resumeSyncV2(): void { paused = false; }
