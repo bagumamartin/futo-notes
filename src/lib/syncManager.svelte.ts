@@ -229,9 +229,9 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
     }
 
     await handleExternalFileChange(filename);
-    if (type === 'add' || type === 'change') {
-      scheduleExternalRescan();
-    }
+    // handleExternalFileChange already applied the single-note cache+index
+    // update (with a full-rescan fallback on error), so a coarse
+    // scheduleExternalRescan() here is redundant double work (F18 follow-up).
     if (type === 'add' || type === 'change') {
       notifySaved();
     }
