@@ -1,18 +1,20 @@
 /**
  * The futoBridge contract — the versioned interface between the embedded
  * CodeMirror editor (`editor.html`, built from `src/editor-embed/main.ts`) and
- * its three native/desktop hosts:
+ * the two native WebView hosts that load it:
  *
  *   - iOS    — WKWebView, `loadHTMLString(editor.html)`, calls `window.FutoEditor`
  *              via `evaluateJavaScript`, receives messages on the
  *              `futoBridge` `WKScriptMessageHandler`.
- *   - Android (Phase 4) — Android WebView hosting the same `editor.html`, calls
+ *   - Android — Android WebView hosting the same `editor.html`, calls
  *              `window.FutoEditor` via `evaluateJavascript`, receives messages
  *              through a `@JavascriptInterface` named `futoBridge`.
- *   - Tauri  — embeds `editor.html` in the Svelte frontend; bridges through the
- *              same surface.
  *
- * This file is the SINGLE SOURCE OF TRUTH for that contract. All three hosts
+ * The Tauri desktop app does NOT use this bridge: it edits with
+ * `MarkdownEditor.svelte` (CodeMirror in Svelte) directly, no embedded
+ * `editor.html`. Only the native iOS/Android shells load the bundle.
+ *
+ * This file is the SINGLE SOURCE OF TRUTH for that contract. Both WebView hosts
  * depend on it. Bump {@link BRIDGE_VERSION} on any breaking change to the
  * message shapes or the {@link FutoEditorApi} surface, and have hosts assert
  * the version they received in the `ready` message.
