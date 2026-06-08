@@ -18,7 +18,8 @@
 //! `CoreState.suppressed_watcher_events` BEFORE the disk write so the watcher
 //! echo for our own write is swallowed by `core::emit_fs_change`. The
 //! optimistic cache update in `notes.svelte.ts` is then the only refresh for a
-//! local edit. This mirrors what `core_apply_sync_delta_v2` already does.
+//! local edit. This mirrors what the sync orchestrator's `apply_delta`
+//! (`futo-notes-sync`) already does.
 
 use std::collections::HashMap;
 use std::path::Path;
