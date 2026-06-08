@@ -14,5 +14,4 @@ name = "futo_notes_app"
 [dependencies]
 futo-notes-core = { path = "../futo-notes-core" }
 futo-notes-model = { path = "../futo-notes-model" }
-futo-notes-index = { path = "../futo-notes-index" }
 futo-notes-sync = { path = "../futo-notes-sync" }
