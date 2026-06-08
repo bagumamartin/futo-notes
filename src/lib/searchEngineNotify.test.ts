@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach, afterAll, vi } from 'vitest';
 
 vi.mock('$lib/platform');
-vi.mock('./rustCore');
 // Spy on the Rust-engine shim so we can assert mutations keep it fresh.
 // engineQuery/engineStatus default to undefined here, which is falsy, so
 // search() cleanly falls through to MiniSearch — matching the !isTauri path.

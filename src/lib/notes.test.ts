@@ -1,7 +1,6 @@
 import { describe, it, expect, beforeEach, afterAll, vi } from 'vitest';
 
 vi.mock('$lib/platform');
-vi.mock('./rustCore');
 
 import { testFS } from '$lib/platform';
 

@@ -289,7 +289,6 @@ fn specta_builder() -> tauri_specta::Builder<tauri::Wry> {
         notes_dir_override_load,
         notes_dir_override_save,
         resolve_default_notes_root,
-        core_apply_sync_delta_v2,
         sync::e2ee_connect,
         sync::e2ee_resume,
         sync::e2ee_disconnect,

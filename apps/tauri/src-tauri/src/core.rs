@@ -159,142 +159,6 @@ pub(crate) fn notes_root(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(root)
 }
 
-// ── V2 Sync apply (write path for E2EE sync) ───────────────────────────
-
-#[derive(Debug, Deserialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct V2SyncApplyInput {
-    pub update: Vec<V2IncomingUpdate>,
-    pub delete: Vec<String>,
-    pub conflicts: Vec<V2IncomingConflict>,
-    #[serde(default)]
-    pub timestamps: HashMap<String, i64>,
-}
-
-#[derive(Debug, Clone, Deserialize, specta::Type)]
-pub struct V2IncomingUpdate {
-    pub filename: String,
-    pub content: String,
-    pub hash: String,
-    pub modified_at: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, specta::Type)]
-pub struct V2IncomingConflict {
-    pub filename: String,
-    pub content: String,
-}
-
-#[derive(Debug, Serialize, specta::Type)]
-#[serde(rename_all = "camelCase")]
-pub struct V2SyncApplyOutput {
-    pub updated_filenames: Vec<String>,
-    pub deleted_filenames: Vec<String>,
-    pub conflict_filenames: Vec<String>,
-    // u64 (not u128): specta-typescript has no u128 mapping, and elapsed
-    // milliseconds never approach u64::MAX.
-    pub elapsed_ms: u64,
-}
-
-/// Validate that `rel` is a safe relative path under the notes root: no
-/// absolute roots, no `..` traversal, no empty components, must end in
-/// `.md`. Returns the validated joined path.
-fn safe_relative_md_path(base: &Path, rel: &str) -> Result<PathBuf, String> {
-    if rel.is_empty() {
-        return Err("empty path".into());
-    }
-    let normalized = rel.replace('\\', "/");
-    if normalized.starts_with('/') || normalized.ends_with('/') {
-        return Err("invalid relative path".into());
-    }
-    let mut path = base.to_path_buf();
-    for component in normalized.split('/') {
-        if component.is_empty() || component == "." || component == ".." {
-            return Err("invalid path component".into());
-        }
-        path.push(component);
-    }
-    if !normalized.ends_with(".md") {
-        return Err("path must end in .md".into());
-    }
-    Ok(path)
-}
-
-pub(crate) fn apply_sync_delta_v2_impl(
-    base: &Path,
-    suppressed_watcher_events: &Arc<Mutex<HashMap<String, i64>>>,
-    input: V2SyncApplyInput,
-) -> Result<V2SyncApplyOutput, String> {
-    let started = Instant::now();
-
-    let mut updated_filenames = Vec::new();
-    let mut deleted_filenames = Vec::new();
-    let mut conflict_filenames = Vec::new();
-
-    let suppress_filename = |filename: &str| suppress_filename(suppressed_watcher_events, filename);
-
-    // Delete files
-    for filename in &input.delete {
-        suppress_filename(filename);
-        let path = match safe_relative_md_path(base, filename) {
-            Ok(p) => p,
-            Err(_) => continue,
-        };
-        let _ = fs::remove_file(&path);
-        // Best-effort: prune now-empty parent folders so the sidebar
-        // doesn't keep ghost folders after a peer-driven note delete.
-        prune_empty_parent_dirs(base, &path);
-        deleted_filenames.push(filename.clone());
-    }
-
-    // Write updates
-    for update in &input.update {
-        suppress_filename(&update.filename);
-        let path = safe_relative_md_path(base, &update.filename)?;
-        // write_atomic_text already calls fs::create_dir_all on the parent.
-        write_atomic_text(&path, &update.content)?;
-
-        // 0 means "no timestamp from server" — keep the filesystem's own mtime
-        if update.modified_at > 0 {
-            let _ = set_file_mtime_ms(&path, update.modified_at);
-        }
-
-        updated_filenames.push(update.filename.clone());
-    }
-
-    // Write conflict copies
-    for conflict in &input.conflicts {
-        suppress_filename(&conflict.filename);
-        let path = safe_relative_md_path(base, &conflict.filename)?;
-        write_atomic_text(&path, &conflict.content)?;
-        conflict_filenames.push(conflict.filename.clone());
-    }
-
-    // Correct local file mtimes from server-authoritative timestamps.
-    // This fixes files that were already up-to-date (same hash) but had wrong mtimes.
-    for (filename, server_mtime) in &input.timestamps {
-        if *server_mtime > 0 {
-            let path = match safe_relative_md_path(base, filename) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            if let Ok(meta) = fs::metadata(&path) {
-                if file_mtime_ms(&meta) != *server_mtime {
-                    suppress_filename(filename);
-                    let _ = set_file_mtime_ms(&path, *server_mtime);
-                }
-            }
-        }
-    }
-
-    Ok(V2SyncApplyOutput {
-        updated_filenames,
-        deleted_filenames,
-        conflict_filenames,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    })
-}
-
 /// Walk up from `path` removing empty directories until we hit `base` or
 /// a non-empty directory. Skips removal of `base` itself.
 pub(crate) fn prune_empty_parent_dirs(base: &Path, path: &Path) {
@@ -327,23 +191,6 @@ pub(crate) fn prune_empty_parent_dirs(base: &Path, path: &Path) {
         cursor = parent;
     }
 }
-
-#[tauri::command]
-#[specta::specta]
-pub async fn core_apply_sync_delta_v2(
-    app: AppHandle,
-    state: State<'_, CoreState>,
-    input: V2SyncApplyInput,
-) -> Result<V2SyncApplyOutput, String> {
-    let suppressed = state.suppressed_watcher_events.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let base = notes_root(&app)?;
-        apply_sync_delta_v2_impl(&base, &suppressed, input)
-    })
-    .await
-    .map_err(task_join_err)?
-}
-
 
 /// Classify a notify event into a UI-facing change type. Rename events
 /// are surfaced separately by the watcher loop using the cookie-pairing
@@ -1604,32 +1451,6 @@ mod tests {
         assert!(!names.iter().any(|n| n.starts_with(".git/")));
         assert!(!names.iter().any(|n| n.starts_with(".obsidian/")));
         cleanup_temp_dir(&dir);
-    }
-
-    // ── safe_relative_md_path ─────────────────────────────────────────
-
-    #[test]
-    fn safe_relative_md_path_accepts_nested() {
-        let base = temp_notes_dir();
-        let p = safe_relative_md_path(&base, "Specs/folder.md").unwrap();
-        assert_eq!(p, base.join("Specs/folder.md"));
-        cleanup_temp_dir(&base);
-    }
-
-    #[test]
-    fn safe_relative_md_path_rejects_traversal() {
-        let base = std::path::PathBuf::from("/tmp/test");
-        assert!(safe_relative_md_path(&base, "../escape.md").is_err());
-        assert!(safe_relative_md_path(&base, "a/../b.md").is_err());
-        assert!(safe_relative_md_path(&base, "/abs.md").is_err());
-        assert!(safe_relative_md_path(&base, "a//b.md").is_err());
-    }
-
-    #[test]
-    fn safe_relative_md_path_requires_md() {
-        let base = std::path::PathBuf::from("/tmp/test");
-        assert!(safe_relative_md_path(&base, "foo.txt").is_err());
-        assert!(safe_relative_md_path(&base, "foo").is_err());
     }
 
     // ── folder ops ─────────────────────────────────────────────────────

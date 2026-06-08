@@ -140,14 +140,6 @@ async resolveDefaultNotesRoot() : Promise<Result<string, string>> {
     else return { status: "error", error: e  as any };
 }
 },
-async coreApplySyncDeltaV2(input: V2SyncApplyInput) : Promise<Result<V2SyncApplyOutput, string>> {
-    try {
-    return { status: "ok", data: await TAURI_INVOKE("core_apply_sync_delta_v2", { input }) };
-} catch (e) {
-    if(e instanceof Error) throw e;
-    else return { status: "error", error: e  as any };
-}
-},
 async e2eeConnect(input: E2eeConnectInput) : Promise<Result<E2eeConnectOutput, string>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("e2ee_connect", { input }) };
@@ -568,10 +560,6 @@ fallbackReason: string | null }
  * the count + id-list + rename fields out of it.
  */
 export type SyncSummary = { uploaded: number; downloaded: number; deleted: number; conflicts: number; updatedIds: string[]; deletedIds: string[]; peerUpdatedIds: string[]; peerDeletedIds: string[]; renamed: RenamePair[] }
-export type V2IncomingConflict = { filename: string; content: string }
-export type V2IncomingUpdate = { filename: string; content: string; hash: string; modified_at: number }
-export type V2SyncApplyInput = { update: V2IncomingUpdate[]; delete: string[]; conflicts: V2IncomingConflict[]; timestamps?: Partial<{ [key in string]: number }> }
-export type V2SyncApplyOutput = { updatedFilenames: string[]; deletedFilenames: string[]; conflictFilenames: string[]; elapsedMs: number }
 
 /** tauri-specta globals **/
 
