@@ -1185,6 +1185,279 @@ mod inference_dev {
 
 pub use inference_dev::inference_test_embed;
 
+// ---------------------------------------------------------------------------
+// On-device voice transcription — Whisper
+// ---------------------------------------------------------------------------
+//
+// `voice_transcribe` is the production-facing command for the mobile voice
+// recording feature (spike). The JS side records audio via getUserMedia,
+// resamples to 16 kHz mono f32 in the webview, and ships the raw bytes here.
+// We cast back to `&[f32]`, lazy-download the ggml-tiny.en model on first
+// call, then run a one-shot Whisper transcription.
+//
+// Model file is cached in the same `inference/` directory as the embedder.
+// Both ship through the existing ORT plumbing (no separate runtime artifact
+// per platform — whisper.cpp is built from source via cmake).
+pub mod voice {
+    use std::sync::Mutex;
+    use std::time::Instant;
+
+    use serde::Serialize;
+    use tauri::{AppHandle, Emitter, Manager, State};
+
+    use futo_notes_inference::{
+        download_to, download_to_with_progress, DownloadTarget, Transcriber,
+        WHISPER_SAMPLE_RATE, WHISPER_TINY_EN_FILENAME, WHISPER_TINY_EN_URL,
+    };
+
+    /// Event name emitted to the frontend so the recording overlay can
+    /// distinguish "we're downloading the model" from "we're running the
+    /// model." Payload is a snake_case phase string: `downloading_model`,
+    /// `loading_model`, `transcribing`.
+    pub const VOICE_STATUS_EVENT: &str = "voice-status";
+
+    /// Event name emitted as bytes arrive during the model download. Lets
+    /// the overlay paint a real progress bar instead of an indeterminate
+    /// spinner.
+    pub const VOICE_DOWNLOAD_PROGRESS_EVENT: &str = "voice-download-progress";
+
+    #[derive(Debug, Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct VoiceDownloadProgress {
+        pub bytes_downloaded: u64,
+        /// `None` when the server didn't return a `Content-Length`.
+        pub total_bytes: Option<u64>,
+    }
+
+    /// App-managed cache for the loaded Whisper model. Created lazily on the
+    /// first `voice_transcribe` call, reused for every subsequent call until
+    /// the process exits. Loading the model from disk + initial whisper.cpp
+    /// setup takes hundreds of ms on mobile, so amortizing across recordings
+    /// is the single biggest perceived-speed win.
+    #[derive(Default)]
+    pub struct VoiceCache(Mutex<Option<Transcriber>>);
+
+    #[derive(Debug, Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct VoiceTranscribeResult {
+        pub text: String,
+        pub transcribe_ms: u64,
+        /// Time spent loading the model from disk on this call. Zero when
+        /// the cached model was reused (i.e. every call after the first).
+        pub load_ms: u64,
+        /// True iff this call did the lazy-load. Useful for logging.
+        pub did_cold_load: bool,
+        pub model_path: String,
+    }
+
+    #[tauri::command]
+    pub async fn voice_transcribe(
+        app: AppHandle,
+        audio: Vec<u8>,
+        sample_rate: u32,
+    ) -> Result<VoiceTranscribeResult, String> {
+        if sample_rate != WHISPER_SAMPLE_RATE {
+            return Err(format!(
+                "expected {WHISPER_SAMPLE_RATE} Hz PCM, got {sample_rate}"
+            ));
+        }
+        if audio.len() % 4 != 0 {
+            return Err(format!(
+                "audio buffer length {} is not a multiple of 4 (f32 PCM expected)",
+                audio.len()
+            ));
+        }
+
+        tauri::async_runtime::spawn_blocking(move || {
+            // Same `inference/` dir the embedder uses, so users only have one
+            // model cache to manage. Honors FUTO_NOTES_DATA_DIR like the rest
+            // of core.rs.
+            let dir = if let Some(data_dir) = super::env_data_dir() {
+                data_dir.join("inference")
+            } else {
+                app.path()
+                    .app_data_dir()
+                    .map_err(|e| e.to_string())?
+                    .join("inference")
+            };
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+
+            let model_path = dir.join(WHISPER_TINY_EN_FILENAME);
+            if !model_path.exists() {
+                // Surface the download so the overlay can swap its "Transcribing…"
+                // copy for "Downloading model…" — without this the first-ever
+                // recording looks like a 5-to-30-second hang. Emit before
+                // download begins; the matching `transcribing` emit happens
+                // just before whisper runs.
+                let _ = app.emit(VOICE_STATUS_EVENT, "downloading_model");
+                download_to(&DownloadTarget {
+                    url: WHISPER_TINY_EN_URL.into(),
+                    dest: model_path.clone(),
+                    sha256: None,
+                })
+                .map_err(|e| format!("whisper model download: {e}"))?;
+            }
+            let _ = app.emit(VOICE_STATUS_EVENT, "transcribing");
+
+            let cache: State<VoiceCache> = app.state();
+            // Hold the mutex for the whole transcription. Whisper itself isn't
+            // safe to drive from multiple threads against the same context,
+            // and we don't expect concurrent recordings — the user has to stop
+            // one before starting another.
+            let mut guard = cache.0.lock().map_err(|e| format!("voice cache lock: {e}"))?;
+
+            let mut load_ms = 0u64;
+            let mut did_cold_load = false;
+            if guard.is_none() {
+                did_cold_load = true;
+                let load_start = Instant::now();
+                let transcriber = Transcriber::load(&model_path)
+                    .map_err(|e| format!("whisper load: {e}"))?;
+                load_ms = load_start.elapsed().as_millis() as u64;
+                *guard = Some(transcriber);
+            }
+            let transcriber = guard
+                .as_mut()
+                .expect("transcriber populated above when guard was None");
+
+            // Reinterpret the byte buffer as f32 PCM. The JS side wrote the
+            // Float32Array via Uint8Array, so the byte order matches the host
+            // (little-endian on every device we ship to).
+            let pcm: &[f32] = bytemuck::cast_slice(&audio);
+
+            let t_start = Instant::now();
+            let text = transcriber
+                .transcribe(pcm)
+                .map_err(|e| format!("whisper transcribe: {e}"))?;
+            let transcribe_ms = t_start.elapsed().as_millis() as u64;
+
+            Ok(VoiceTranscribeResult {
+                text,
+                transcribe_ms,
+                load_ms,
+                did_cold_load,
+                model_path: model_path.display().to_string(),
+            })
+        })
+        .await
+        .map_err(|e| format!("spawn_blocking join: {e}"))?
+    }
+
+    /// Make sure the Whisper model is on disk, loaded into the cache, and
+    /// fully warmed (Metal kernels JIT-compiled). Drives `VOICE_STATUS_EVENT`
+    /// (`downloading_model` → `loading_model`) plus
+    /// `VOICE_DOWNLOAD_PROGRESS_EVENT` so the overlay can render a real
+    /// progress bar before the user starts speaking. Returns when everything
+    /// is ready; the next `voice_transcribe` call hits the warm-cache path.
+    #[tauri::command]
+    pub async fn voice_ensure_model(app: AppHandle) -> Result<(), String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            let dir = if let Some(data_dir) = super::env_data_dir() {
+                data_dir.join("inference")
+            } else {
+                app.path()
+                    .app_data_dir()
+                    .map_err(|e| e.to_string())?
+                    .join("inference")
+            };
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let model_path = dir.join(WHISPER_TINY_EN_FILENAME);
+
+            if !model_path.exists() {
+                let _ = app.emit(VOICE_STATUS_EVENT, "downloading_model");
+                let app_for_cb = app.clone();
+                download_to_with_progress(
+                    &DownloadTarget {
+                        url: WHISPER_TINY_EN_URL.into(),
+                        dest: model_path.clone(),
+                        sha256: None,
+                    },
+                    |bytes_downloaded, total_bytes| {
+                        let _ = app_for_cb.emit(
+                            VOICE_DOWNLOAD_PROGRESS_EVENT,
+                            VoiceDownloadProgress {
+                                bytes_downloaded,
+                                total_bytes,
+                            },
+                        );
+                    },
+                )
+                .map_err(|e| format!("whisper model download: {e}"))?;
+            }
+
+            let _ = app.emit(VOICE_STATUS_EVENT, "loading_model");
+            let cache: State<VoiceCache> = app.state();
+            let mut guard = cache
+                .0
+                .lock()
+                .map_err(|e| format!("voice cache lock: {e}"))?;
+            if guard.is_none() {
+                let mut t = Transcriber::load(&model_path)
+                    .map_err(|e| format!("ensure load: {e}"))?;
+                // warmup is what actually pays the Metal kernel JIT cost.
+                // Doing it here means the user's mic capture starts against
+                // a fully-warm model.
+                t.warmup().map_err(|e| format!("ensure warmup: {e}"))?;
+                *guard = Some(t);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("spawn_blocking join: {e}"))?
+    }
+
+    /// Background warm-up: load the Whisper model into the app-managed cache
+    /// and JIT-compile the Metal kernels by running a brief silent
+    /// transcription. The UI fires this the moment the slide-to-record
+    /// popover appears so the user's actual transcription doesn't pay the
+    /// multi-second cold cost.
+    ///
+    /// No-op if the model file isn't downloaded yet — the real
+    /// `voice_transcribe` call owns network I/O.
+    #[tauri::command]
+    pub async fn voice_prewarm(app: AppHandle) -> Result<(), String> {
+        tauri::async_runtime::spawn_blocking(move || {
+            let cache: State<VoiceCache> = app.state();
+            // Cheap quick-check: already warm. Avoids contention with an
+            // in-flight transcribe.
+            if cache.0.lock().map(|g| g.is_some()).unwrap_or(false) {
+                return Ok(());
+            }
+            let dir = if let Some(data_dir) = super::env_data_dir() {
+                data_dir.join("inference")
+            } else {
+                app.path()
+                    .app_data_dir()
+                    .map_err(|e| e.to_string())?
+                    .join("inference")
+            };
+            let model_path = dir.join(WHISPER_TINY_EN_FILENAME);
+            if !model_path.exists() {
+                // Don't download here — that's a real network operation
+                // belonging to the actual transcribe call.
+                return Ok(());
+            }
+            let mut transcriber = Transcriber::load(&model_path)
+                .map_err(|e| format!("prewarm load: {e}"))?;
+            transcriber
+                .warmup()
+                .map_err(|e| format!("prewarm warmup: {e}"))?;
+            let mut guard = cache
+                .0
+                .lock()
+                .map_err(|e| format!("voice cache lock: {e}"))?;
+            if guard.is_none() {
+                *guard = Some(transcriber);
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("spawn_blocking join: {e}"))?
+    }
+}
+
+pub use voice::{voice_ensure_model, voice_prewarm, voice_transcribe};
+
 /// Raise the soft keyboard / IME for the focused web view.
 ///
 /// Mobile webviews don't always raise the IME for a programmatic

@@ -44,6 +44,8 @@
 	<string>FUTO Notes uses the camera to take photos and insert them into your notes.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>FUTO Notes accesses your photo library to insert images into your notes.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>FUTO Notes uses the microphone to transcribe voice memos into notes.</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>NSAppTransportSecurity</key>

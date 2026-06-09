@@ -136,7 +136,8 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_fs::init())
         .manage(CoreState::default())
-        .manage(sync_state::SyncState::default());
+        .manage(sync_state::SyncState::default())
+        .manage(core::voice::VoiceCache::default());
 
     #[cfg(debug_assertions)]
     let builder = builder.plugin(tauri_plugin_mcp_bridge::init());
@@ -249,6 +250,9 @@ pub fn run() {
             // the module level in core::inference_dev so the command only
             // exists in debug builds and non-iOS targets.
             inference_test_embed,
+            voice_transcribe,
+            voice_prewarm,
+            voice_ensure_model,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

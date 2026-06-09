@@ -24,6 +24,25 @@ ort = { version = "2.0.0-rc.10", default-features = false, features = [
 # pure-Rust `fancy-regex` backend so mobile builds have no C deps here.
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 
+# Whisper.cpp bindings for on-device voice transcription.
+#
+# CPU baseline already gets Accelerate.framework BLAS on Apple targets (the
+# whisper-rs-sys build script links it unconditionally on any Apple target).
+# The `metal` feature additionally enables GGML's Metal kernels — encoder
+# work moves to the Apple GPU, which dwarfs the BLAS path on iPhone hardware
+# where the GPU has way more headroom than the CPU. Bench numbers in
+# crates/futo-notes-inference/examples/bench_whisper.rs.
+#
+# We enable `metal` per-target rather than via a Cargo feature so consumers
+# don't have to remember to flip a flag. Linux and Windows builds intentionally
+# omit it (no Metal there); CoreML stays opt-in because it needs a per-model
+# .mlmodelc conversion step we don't ship yet.
+whisper-rs = { version = "0.13", default-features = false }
+
+# Zero-copy reinterpretation of byte slices as f32 slices — used to receive
+# PCM payloads from the Tauri voice_transcribe command without an extra copy.
+bytemuck = "1"
+
 # Error plumbing.
 thiserror = "2"
 
@@ -63,6 +82,27 @@ load-dynamic = ["ort/load-dynamic"]
 coreml = ["ort/coreml"]
 xnnpack = ["ort/xnnpack"]
 
+# Apple Metal kernels for whisper.cpp. Auto-enabled on macOS / iOS via the
+# target-specific dependency block below; left as a feature so the bench
+# example can opt in on non-Apple Mac runs too if we ever need that.
+whisper-metal = ["whisper-rs/metal"]
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+# Override the base `whisper-rs` entry on Apple targets to flip the `metal`
+# feature on. Cargo replaces the base entry with this one when the target
+# matches; on Linux/Windows the [dependencies] entry above wins (no Metal).
+whisper-rs = { version = "0.13", default-features = false, features = ["metal"] }
+
 [[example]]
 name = "embed_hello"
 path = "examples/embed_hello.rs"
+
+[[example]]
+name = "bench_whisper"
+path = "examples/bench_whisper.rs"
+required-features = []
+
+# WAV reader, only needed by the bench example. Pinned to the same version
+# whisper-rs's own examples use.
+[dev-dependencies]
+hound = "3.5"

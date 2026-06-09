@@ -27,6 +27,18 @@ pub struct DownloadTarget {
 /// Download `target.url` to `target.dest`. Resumes a previous `.part` if one
 /// exists. Verifies SHA-256 when provided.
 pub fn download_to(target: &DownloadTarget) -> crate::Result<()> {
+    download_to_with_progress(target, |_, _| {})
+}
+
+/// Same as [`download_to`] but fires `on_progress(bytes_so_far, total_bytes)`
+/// as bytes arrive. `total_bytes` may be `None` when the server doesn't
+/// return a `Content-Length` (rare on HF, but defensive). Callback is
+/// invoked at most every ~100 ms or every ~512 KB — whichever comes first —
+/// to avoid drowning the Tauri IPC bridge during a fast Wi-Fi download.
+pub fn download_to_with_progress<F: FnMut(u64, Option<u64>)>(
+    target: &DownloadTarget,
+    mut on_progress: F,
+) -> crate::Result<()> {
     if let Some(expected) = &target.sha256 {
         if target.dest.exists() && verify_sha256(&target.dest, expected)? {
             return Ok(());
@@ -64,11 +76,27 @@ pub fn download_to(target: &DownloadTarget) -> crate::Result<()> {
 
     // If the server returned 200 with no Range support, start over.
     let open_mode_append = existing_bytes > 0 && status.as_u16() == 206;
+    let starting_offset = if open_mode_append { existing_bytes } else { 0 };
     let mut file = if open_mode_append {
         OpenOptions::new().append(true).open(&part)?
     } else {
         File::create(&part)?
     };
+
+    // Total bytes the response will deliver. On a 206 with Range, the
+    // Content-Length is the *remaining* bytes; total = remaining + starting.
+    // On a 200 with Content-Length, total = Content-Length. Either way we
+    // get a clean number for the progress UI.
+    let total_bytes: Option<u64> = resp
+        .content_length()
+        .map(|cl| cl + if status.as_u16() == 206 { starting_offset } else { 0 });
+
+    let mut downloaded: u64 = starting_offset;
+    let mut last_emit_bytes: u64 = downloaded;
+    let mut last_emit = std::time::Instant::now();
+    // Emit the initial "we know the total" tick so the UI can render an empty
+    // bar of the right length even before bytes start flowing.
+    on_progress(downloaded, total_bytes);
 
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -79,9 +107,19 @@ pub fn download_to(target: &DownloadTarget) -> crate::Result<()> {
             break;
         }
         file.write_all(&buf[..n])?;
+        downloaded += n as u64;
+        let bytes_since = downloaded - last_emit_bytes;
+        let time_since = last_emit.elapsed();
+        if bytes_since >= 512 * 1024 || time_since >= Duration::from_millis(100) {
+            on_progress(downloaded, total_bytes);
+            last_emit_bytes = downloaded;
+            last_emit = std::time::Instant::now();
+        }
     }
     file.flush()?;
     drop(file);
+    // Final tick so the UI sees 100% before we hand back.
+    on_progress(downloaded, total_bytes);
 
     if let Some(expected) = &target.sha256 {
         if !verify_sha256(&part, expected)? {

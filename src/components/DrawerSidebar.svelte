@@ -19,6 +19,7 @@
   import { moveNote, moveNotesUnderPrefix, deleteNote, getAllNotes } from '$lib/notes.svelte';
   import { idLeaf } from '$lib/platform/pathSafety';
   import { ask } from '@tauri-apps/plugin-dialog';
+  import { invoke } from '@tauri-apps/api/core';
   import { showGlobalToast as showToast } from '$lib/toast';
 
   const appCtx = getContext<AppContext>(APP_CONTEXT_KEY);
@@ -33,7 +34,7 @@
     onsettings: () => void;
     onnewnote: () => void;
     onnewnoteinfolder?: (folderPath: string) => void;
-    oncreatetestnote: () => void;
+    onvoicerecord?: () => void;
     ontogglecollapse: (collapsed?: boolean) => void;
     drawerEl?: HTMLElement | undefined;
     sidebarResizing?: boolean;
@@ -49,7 +50,7 @@
     onsettings,
     onnewnote,
     onnewnoteinfolder,
-    oncreatetestnote,
+    onvoicerecord,
     ontogglecollapse,
     drawerEl = $bindable(undefined),
     sidebarResizing = $bindable(false),
@@ -383,43 +384,104 @@
     onselect('__home__');
   }
 
-  // FAB long-press
-  let fabPressTimer: number | null = null;
-  let ignoreFabClick = false;
+  // FAB gesture: short tap → new note. Long press + slide onto the mic
+  // popover → start a voice recording. The 500 ms timer reveals the popover;
+  // setPointerCapture on the FAB keeps subsequent moves/ups bound to it so we
+  // can hit-test the mic button's rect even when the finger has slid off the
+  // FAB itself.
+  let fabRef = $state<HTMLButtonElement | null>(null);
+  let voiceBtnRef = $state<HTMLButtonElement | null>(null);
+  let voicePopoverVisible = $state(false);
+  let voiceHovered = $state(false);
+  let fabPointerId: number | null = null;
+  let fabLongPressTimer: number | null = null;
+  let fabSuppressClick = false;
+  const VOICE_HOLD_MS = 500;
 
-  function handleFabTouchStart(): void {
-    fabPressTimer = window.setTimeout(() => {
-      oncreatetestnote();
-      fabPressTimer = null;
-    }, 500);
+  function cleanupFabGesture(): void {
+    if (fabLongPressTimer !== null) {
+      clearTimeout(fabLongPressTimer);
+      fabLongPressTimer = null;
+    }
+    if (fabPointerId !== null && fabRef) {
+      try {
+        fabRef.releasePointerCapture(fabPointerId);
+      } catch {
+        /* pointer may have been released already */
+      }
+    }
+    fabPointerId = null;
+    voicePopoverVisible = false;
+    voiceHovered = false;
   }
 
-  function handleFabTouchEnd(): void {
-    ignoreFabClick = true;
+  function isPointOver(el: HTMLElement | null, x: number, y: number): boolean {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
+  }
+
+  function handleFabPointerDown(e: PointerEvent): void {
+    // Desktop pointer (mouse) keeps the simple click path — no slide gesture.
+    if (e.pointerType === 'mouse') return;
+    if (fabPointerId !== null) return;
+    fabPointerId = e.pointerId;
+    try {
+      fabRef?.setPointerCapture(e.pointerId);
+    } catch {
+      /* not all environments support pointer capture; gesture still works */
+    }
+    fabLongPressTimer = window.setTimeout(() => {
+      voicePopoverVisible = true;
+      fabLongPressTimer = null;
+      // Fire-and-forget: load the Whisper model + JIT Metal kernels while
+      // the user is still deciding whether to slide onto the mic. By the
+      // time they release + finish talking, the model is warm and the
+      // transcribe call returns in well under a second instead of paying a
+      // multi-second cold cost. Errors are non-fatal — the real
+      // voice_transcribe call also handles loading.
+      void invoke('voice_prewarm').catch(() => { /* benign */ });
+    }, VOICE_HOLD_MS);
+  }
+
+  function handleFabPointerMove(e: PointerEvent): void {
+    if (e.pointerId !== fabPointerId) return;
+    if (!voicePopoverVisible) return;
+    voiceHovered = isPointOver(voiceBtnRef, e.clientX, e.clientY);
+  }
+
+  function handleFabPointerUp(e: PointerEvent): void {
+    if (e.pointerId !== fabPointerId) return;
+    const popoverWasShown = voicePopoverVisible;
+    const wantsVoice = popoverWasShown && voiceHovered;
+    const longPressFired = fabLongPressTimer === null;
+    cleanupFabGesture();
+
+    // Always swallow the synthetic click that follows a touch pointerup,
+    // even when we're just falling through to onnewnote — otherwise the
+    // click handler would double-fire.
+    fabSuppressClick = true;
     window.setTimeout(() => {
-      ignoreFabClick = false;
+      fabSuppressClick = false;
     }, 350);
-    if (fabPressTimer !== null) {
-      clearTimeout(fabPressTimer);
-      fabPressTimer = null;
+
+    if (wantsVoice) {
+      onvoicerecord?.();
+    } else if (!longPressFired) {
       onnewnote();
     }
+    // longPressFired && !wantsVoice → user revealed the popover but
+    // released off-target. Dismiss silently.
   }
 
-  function handleFabTouchCancel(): void {
-    ignoreFabClick = true;
-    window.setTimeout(() => {
-      ignoreFabClick = false;
-    }, 350);
-    if (fabPressTimer !== null) {
-      clearTimeout(fabPressTimer);
-      fabPressTimer = null;
-    }
+  function handleFabPointerCancel(e: PointerEvent): void {
+    if (e.pointerId !== fabPointerId) return;
+    cleanupFabGesture();
   }
 
   function handleFabClick(): void {
-    if (ignoreFabClick) return;
-    if (fabPressTimer !== null) return;
+    if (fabSuppressClick) return;
+    // Desktop / mouse path. Touch path runs through pointerup.
     onnewnote();
   }
 
@@ -537,20 +599,42 @@
     />
   {/if}
   <div class="fab-row">
-    <button
-      class="fab"
-      aria-label="New note"
-      ontouchstart={handleFabTouchStart}
-      ontouchend={handleFabTouchEnd}
-      ontouchcancel={handleFabTouchCancel}
-      onclick={handleFabClick}
-    >
-      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-        <line x1="12" y1="5" x2="12" y2="19"/>
-        <line x1="5" y1="12" x2="19" y2="12"/>
-      </svg>
-      New
-    </button>
+    <div class="fab-with-popover">
+      <button
+        bind:this={fabRef}
+        class="fab"
+        aria-label="New note"
+        onpointerdown={handleFabPointerDown}
+        onpointermove={handleFabPointerMove}
+        onpointerup={handleFabPointerUp}
+        onpointercancel={handleFabPointerCancel}
+        onclick={handleFabClick}
+      >
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="12" y1="5" x2="12" y2="19"/>
+          <line x1="5" y1="12" x2="19" y2="12"/>
+        </svg>
+        New
+      </button>
+      {#if voicePopoverVisible}
+        <div class="voice-popover" aria-hidden="true">
+          <button
+            bind:this={voiceBtnRef}
+            type="button"
+            tabindex="-1"
+            class="voice-mic-btn"
+            class:hovered={voiceHovered}
+            aria-label="Record voice note"
+          >
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="2" width="6" height="13" rx="3"/>
+              <path d="M5 11a7 7 0 0 0 14 0"/>
+              <line x1="12" y1="19" x2="12" y2="22"/>
+            </svg>
+          </button>
+        </div>
+      {/if}
+    </div>
     <button
       class="fab fab-folder"
       aria-label="New folder"
@@ -633,5 +717,51 @@
   :global(.notes-shell.desktop-layout .notes-drawer .fab-row) {
     bottom: 16px;
     right: 16px;
+  }
+
+  /* Wrap the "+" FAB so the slide-to-record popover can absolute-position
+     directly above it without breaking the flex layout of .fab-row. */
+  :global(.notes-drawer .fab-row .fab-with-popover) {
+    position: relative;
+    display: flex;
+  }
+
+  :global(.notes-drawer .voice-popover) {
+    position: absolute;
+    bottom: calc(100% + 14px);
+    left: 50%;
+    transform: translateX(-50%);
+    /* Pointer capture stays on the FAB while the gesture is in progress,
+       so the popover never needs to receive its own pointer events. We
+       hit-test in JS against its bounding rect. */
+    pointer-events: none;
+    z-index: 110;
+    animation: voice-popover-in 120ms ease-out;
+  }
+
+  :global(.notes-drawer .voice-mic-btn) {
+    width: 56px;
+    height: 56px;
+    border-radius: 999px;
+    background: var(--color-surface, #f3f4f6);
+    color: var(--color-text, #1f2937);
+    border: 1px solid var(--color-border, rgba(0, 0, 0, 0.1));
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.18);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: transform 130ms ease, background 130ms ease, color 130ms ease, box-shadow 130ms ease;
+  }
+  :global(.notes-drawer .voice-mic-btn.hovered) {
+    transform: scale(1.18);
+    background: #ef4444;
+    color: #fff;
+    box-shadow: 0 10px 28px rgba(239, 68, 68, 0.5);
+  }
+
+  @keyframes voice-popover-in {
+    from { opacity: 0; transform: translate(-50%, 6px); }
+    to   { opacity: 1; transform: translate(-50%, 0); }
   }
 </style>

@@ -29,6 +29,11 @@
   import FolderPickerModal from './FolderPickerModal.svelte';
   import DrawerSidebar from './DrawerSidebar.svelte';
   import TabsStrip from './TabsStrip.svelte';
+  // Lazy-loaded: VoiceRecordingOverlay only needed when the user starts a voice recording
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let VoiceRecordingOverlay: any = $state(null);
+  let voiceOverlayOpen = $state(false);
+  import { getNextAvailableTitle } from '$lib/noteSession.svelte';
   import { createSyncManager } from '$lib/syncManager.svelte';
   import { keyboard } from '$lib/keyboard.svelte';
   import { navigate, noteIdFromHash } from '../router';
@@ -332,16 +337,43 @@
     tabsStore.setPendingFolder(tab.id, folderPath);
   }
 
-  async function createTestNote(): Promise<void> {
+  async function handleVoiceRecord(): Promise<void> {
     if (!hasFileSystem) return;
-    const [{ GFM_TEST_CONTENT }, { SCROLL_TEST_NOTES }] = await Promise.all([
-      import('$lib/gfmTestContent'),
-      import('$lib/scrollTestNotes'),
-    ]);
-    await createNote(sanitizeFilename('Markdown test note'), GFM_TEST_CONTENT);
-    for (const note of SCROLL_TEST_NOTES) {
-      await createNote(sanitizeFilename(note.title), note.content);
+    if (!VoiceRecordingOverlay) {
+      VoiceRecordingOverlay = (await import('./VoiceRecordingOverlay.svelte')).default;
     }
+    if (isMobile) setDrawerOpen(false);
+    voiceOverlayOpen = true;
+  }
+
+  async function handleVoiceComplete(text: string): Promise<void> {
+    voiceOverlayOpen = false;
+    if (!hasFileSystem) return;
+    // Belt-and-suspenders: close the drawer before opening the new note so
+    // the user lands in a clean editor view. handleVoiceRecord already closed
+    // it when the gesture fired, but the drawer can re-open in edge cases
+    // (e.g. drawer state restored from elsewhere mid-recording).
+    if (isMobile) setDrawerOpen(false);
+    const body = (text ?? '').trim();
+    // Even an empty transcription still gets a note — gives the user a
+    // landing place for the visible feedback that something happened.
+    const base = `Voice recording ${formatLocalDate(new Date())}`;
+    const title = getNextAvailableTitle(base, getAllNotes());
+    const id = sanitizeFilename(title);
+    await session.flushSave();
+    const result = await createNote(id, body);
+    tabsStore.openNote(result.id, 'current');
+  }
+
+  function handleVoiceCancel(): void {
+    voiceOverlayOpen = false;
+  }
+
+  function formatLocalDate(d: Date): string {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
   }
 
   function handleEditorFocusOut(): void {
@@ -867,7 +899,7 @@
     onsettings={handleOpenSettings}
     onnewnote={createNewNote}
     onnewnoteinfolder={createNewNoteInFolder}
-    oncreatetestnote={createTestNote}
+    onvoicerecord={handleVoiceRecord}
     ontogglecollapse={toggleSidebar}
     bind:drawerEl={drawer}
     bind:sidebarResizing={sidebarResizing}
@@ -1044,6 +1076,13 @@
     notes={appCtx.notes}
     onpick={handleMovePick}
     oncancel={() => { movePickerOpen = false; movePickerNoteId = null; }}
+  />
+{/if}
+
+{#if voiceOverlayOpen && VoiceRecordingOverlay}
+  <VoiceRecordingOverlay
+    oncomplete={handleVoiceComplete}
+    oncancel={handleVoiceCancel}
   />
 {/if}
 

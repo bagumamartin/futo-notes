@@ -105,6 +105,18 @@ export function shouldWriteNoteToDisk(params: {
   return !(params.newTitle === params.savedTitle && params.newContent === params.content);
 }
 
+/**
+ * Pick the first available title in the form `${base}`, `${base} (1)`,
+ * `${base} (2)`, ... that isn't already taken by a note in `notes`.
+ */
+export function getNextAvailableTitle(base: string, notes: NotePreview[]): string {
+  const existingIds = new Set(notes.map(n => n.id));
+  if (!existingIds.has(sanitizeFilename(base))) return base;
+  let i = 1;
+  while (existingIds.has(sanitizeFilename(`${base} (${i})`))) i++;
+  return `${base} (${i})`;
+}
+
 // ---------------------------------------------------------------------------
 // Implementation
 // ---------------------------------------------------------------------------
@@ -133,13 +145,7 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
   // --- Helpers ---
 
   function getNextUntitledTitle(): string {
-    const base = 'Untitled';
-    const notes = deps.getNotes();
-    const existingIds = new Set(notes.map(n => n.id));
-    if (!existingIds.has(sanitizeFilename(base))) return base;
-    let i = 1;
-    while (existingIds.has(sanitizeFilename(`${base} (${i})`))) i++;
-    return `${base} (${i})`;
+    return getNextAvailableTitle('Untitled', deps.getNotes());
   }
 
   function hasDuplicateTitle(checkTitle: string): boolean {

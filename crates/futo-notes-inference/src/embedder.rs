@@ -53,6 +53,9 @@ pub enum Error {
 
     #[error("model output `last_hidden_state` missing or wrong dtype")]
     BadModelOutput,
+
+    #[error("whisper: {0}")]
+    Whisper(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
