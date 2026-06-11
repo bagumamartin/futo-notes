@@ -33,7 +33,7 @@
   }
   import { initNotes, createNote, getAllNotes, _injectTestNote, moveNote as moveNoteWithCollisionHandling } from '$lib/notes.svelte';
   import { loadPreferences, getCachedPreferences, savePreferences } from '$lib/appState';
-  import { applyThemePreference, watchSystemThemeTauri } from '$lib/theme';
+  import { applyCachedThemePreference, applyThemePreference, watchSystemThemeTauri } from '$lib/theme';
   import { flushCrashQueue, setAppVersion, type CrashReport } from '$lib/crashHandler';
   import { sendAllPendingReports, discardAllPendingReports, loadPendingReports, getLastSendError } from '$lib/crashReporter';
   import { installTestSync } from '$lib/testSync';
@@ -43,6 +43,7 @@
   // webview away from the app (required on Windows where dragDropEnabled is
   // off; see tauri.windows.conf.json and externalFileDropGuard.ts).
   installExternalFileDropGuard();
+  applyCachedThemePreference();
 
   let initialized = $state(false);
   let error: string | null = $state(null);

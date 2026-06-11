@@ -317,7 +317,10 @@ mod tests {
     #[test]
     fn ignores_comment_heartbeat() {
         // A `:` comment block must NOT dispatch.
-        assert_eq!(names(&[": keep-alive\n\nevent: ping\ndata: \n\n"]), vec!["ping"]);
+        assert_eq!(
+            names(&[": keep-alive\n\nevent: ping\ndata: \n\n"]),
+            vec!["ping"]
+        );
     }
 
     #[test]

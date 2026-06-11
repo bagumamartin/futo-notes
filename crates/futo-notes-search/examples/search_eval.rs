@@ -18,13 +18,7 @@ use std::time::{Duration, Instant};
 
 use futo_notes_search::{SearchConfig, SearchEngine, SpladeModelVariant};
 
-const KEYWORD_QUERIES: &[&str] = &[
-    "startup ideas",
-    "podcast",
-    "SQL query",
-    "meeting",
-    "colors",
-];
+const KEYWORD_QUERIES: &[&str] = &["startup ideas", "podcast", "SQL query", "meeting", "colors"];
 
 const ABSTRACT_QUERIES: &[&str] = &[
     "overcoming self-criticism and perfectionism",
@@ -35,7 +29,10 @@ const ABSTRACT_QUERIES: &[&str] = &[
 ];
 
 fn env_path(key: &str) -> Option<PathBuf> {
-    std::env::var(key).ok().map(PathBuf::from).filter(|p| p.exists())
+    std::env::var(key)
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
 }
 
 fn run_queries(engine: &SearchEngine, label: &str, queries: &[&str]) {
@@ -52,7 +49,10 @@ fn run_queries(engine: &SearchEngine, label: &str, queries: &[&str]) {
             best = best.min(t.elapsed());
         }
         let src = hits.first().map(|h| h.source.as_str()).unwrap_or("-");
-        println!("\nQ: {q:?}   [{:>6.2} ms, source={src}]", best.as_secs_f64() * 1000.0);
+        println!(
+            "\nQ: {q:?}   [{:>6.2} ms, source={src}]",
+            best.as_secs_f64() * 1000.0
+        );
         if hits.is_empty() {
             println!("   (no hits)");
         }
@@ -63,23 +63,26 @@ fn run_queries(engine: &SearchEngine, label: &str, queries: &[&str]) {
 }
 
 fn main() {
-    let notes_root = env_path("NOTES_ROOT")
-        .expect("set NOTES_ROOT to an existing notes directory");
+    let notes_root = env_path("NOTES_ROOT").expect("set NOTES_ROOT to an existing notes directory");
     let model_path = env_path("SPLADE_MODEL_PATH");
     let tokenizer_path = env_path("SPLADE_TOKENIZER_PATH");
 
-    let index_dir = std::env::temp_dir().join(format!(
-        "futo-search-eval-{}",
-        std::process::id()
-    ));
+    let index_dir = std::env::temp_dir().join(format!("futo-search-eval-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&index_dir);
 
     let note_count = walkdir_count(&notes_root);
-    println!("corpus:     {} ({} note files)", notes_root.display(), note_count);
+    println!(
+        "corpus:     {} ({} note files)",
+        notes_root.display(),
+        note_count
+    );
     println!("index dir:  {}", index_dir.display());
     println!(
         "splade:     model={} tokenizer={}",
-        model_path.as_ref().map(|_| "yes").unwrap_or("NONE (BM25-only)"),
+        model_path
+            .as_ref()
+            .map(|_| "yes")
+            .unwrap_or("NONE (BM25-only)"),
         tokenizer_path.as_ref().map(|_| "yes").unwrap_or("NONE"),
     );
 
@@ -97,7 +100,10 @@ fn main() {
     // Phase 1: keyword reconcile.
     let t0 = Instant::now();
     wait_until(&engine, |s| s.keyword.ready, Duration::from_secs(120));
-    println!("\nkeyword index ready in {:.1}s", t0.elapsed().as_secs_f64());
+    println!(
+        "\nkeyword index ready in {:.1}s",
+        t0.elapsed().as_secs_f64()
+    );
 
     // Snapshot BM25-only behavior before backfill completes.
     run_queries(&engine, "BM25-only (keyword)", KEYWORD_QUERIES);
@@ -120,12 +126,17 @@ fn main() {
         }
         if s.splade.indexed != last {
             let pct = 100.0 * s.splade.indexed as f64 / total as f64;
-            let rate = s.splade.indexed as f64 / backfill_started.elapsed().as_secs_f64().max(0.001);
+            let rate =
+                s.splade.indexed as f64 / backfill_started.elapsed().as_secs_f64().max(0.001);
             println!(
                 "  {}/{} ({pct:.0}%) — {rate:.1} notes/s{}",
                 s.splade.indexed,
                 s.splade.total,
-                if s.splade.compiling { "  [compiling model…]" } else { "" }
+                if s.splade.compiling {
+                    "  [compiling model…]"
+                } else {
+                    ""
+                }
             );
             last = s.splade.indexed;
         }
@@ -157,7 +168,11 @@ fn print_summary(started: Instant) {
     println!("total wall time: {:.1}s", started.elapsed().as_secs_f64());
 }
 
-fn wait_until(engine: &SearchEngine, pred: impl Fn(&futo_notes_search::SearchStatus) -> bool, timeout: Duration) {
+fn wait_until(
+    engine: &SearchEngine,
+    pred: impl Fn(&futo_notes_search::SearchStatus) -> bool,
+    timeout: Duration,
+) {
     let deadline = Instant::now() + timeout;
     while !pred(&engine.status()) {
         if Instant::now() > deadline {

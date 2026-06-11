@@ -1,9 +1,15 @@
 // @vitest-environment jsdom
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mount, unmount } from 'svelte';
+import { mount, tick, unmount } from 'svelte';
 import TabsStrip from './TabsStrip.svelte';
 import { tabsStore } from '$lib/tabsStore.svelte';
-import { APP_CONTEXT_KEY, createAppContext } from '$lib/appContext.svelte';
+import { APP_CONTEXT_KEY, createAppContext, type AppContext } from '$lib/appContext.svelte';
+import type { NotePreview } from '../types';
+import {
+  _replaceTestNoteForBench,
+  _replaceTestNotesForBench,
+  getAllNotes,
+} from '$lib/notes.svelte';
 
 describe('TabsStrip', () => {
   let target: HTMLDivElement;
@@ -11,10 +17,14 @@ describe('TabsStrip', () => {
   // here — just keep a handle so afterEach can unmount.
   let app: ReturnType<typeof mount> | null = null;
 
-  function mountStrip(): HTMLElement {
+  function note(id: string, title: string): NotePreview {
+    return { id, title, preview: '', modificationTime: Date.now(), tags: [] };
+  }
+
+  function mountStrip(appCtx = createAppContext()): HTMLElement {
     app = mount(TabsStrip, {
       target,
-      context: new Map([[APP_CONTEXT_KEY, createAppContext()]]),
+      context: new Map([[APP_CONTEXT_KEY, appCtx]]),
     });
     return target.querySelector('.tabs-strip') as HTMLElement;
   }
@@ -31,6 +41,7 @@ describe('TabsStrip', () => {
       app = null;
     }
     target.remove();
+    _replaceTestNotesForBench([]);
     document.documentElement.style.removeProperty('--macos-titlebar-inset');
     document.documentElement.style.removeProperty('--macos-traffic-lights-width');
   });
@@ -57,5 +68,23 @@ describe('TabsStrip', () => {
     const strip = mountStrip();
     expect(strip).not.toBeNull();
     expect(strip.hasAttribute('data-tauri-drag-region')).toBe(true);
+  });
+
+  it('renders and refreshes note titles through the notes lookup cache', async () => {
+    const appCtx: AppContext = createAppContext();
+    const original = note('note-a', 'Original');
+    _replaceTestNotesForBench([original]);
+    appCtx.notes = getAllNotes();
+    tabsStore.openNote('note-a', 'current');
+
+    mountStrip(appCtx);
+    const titleEl = target.querySelector('.tab-title') as HTMLSpanElement;
+    expect(titleEl.textContent).toBe('Original');
+
+    _replaceTestNoteForBench(0, { ...original, title: 'Updated' });
+    appCtx.notes = getAllNotes();
+    await tick();
+
+    expect(titleEl.textContent).toBe('Updated');
   });
 });

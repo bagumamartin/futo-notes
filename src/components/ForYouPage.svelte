@@ -1,7 +1,7 @@
 <script lang="ts">
   import { getContext } from 'svelte';
   import { APP_CONTEXT_KEY, type AppContext } from '$lib/appContext.svelte';
-  import { getForYouNotes } from '$lib/forYou';
+  import { getForYouNotesFromSortedNotes } from '$lib/forYou';
   import { isMobile } from '$lib/platform';
   import { PenLine } from '@lucide/svelte';
   import { navigate } from '../router';
@@ -16,7 +16,7 @@
 
   let { onbrowse, onquickcapture }: Props = $props();
 
-  const forYouNotes = $derived(getForYouNotes(appCtx.notes));
+  const forYouNotes = $derived(getForYouNotesFromSortedNotes(appCtx.notes));
 
   function handleCardClick(id: string): void {
     navigate(`/note/${encodeURIComponent(id)}`);

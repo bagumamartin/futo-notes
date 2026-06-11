@@ -20,9 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use futo_notes_search::{
-    SearchConfig, SearchEngine, SearchHit, SearchStatus, SpladeModelVariant,
-};
+use futo_notes_search::{SearchConfig, SearchEngine, SearchHit, SearchStatus, SpladeModelVariant};
 
 /// Search-subsystem state, `manage()`d on the Tauri app alongside `CoreState`.
 ///
@@ -236,7 +234,9 @@ pub async fn search_query(
     // The engine query is synchronous + does blocking Tantivy work; run it off
     // the async runtime's worker so the IPC executor isn't held.
     tauri::async_runtime::spawn_blocking(move || {
-        let guard = engine.lock().map_err(|_| "search lock poisoned".to_string())?;
+        let guard = engine
+            .lock()
+            .map_err(|_| "search lock poisoned".to_string())?;
         match guard.as_ref() {
             Some(engine) => engine.query(&query, limit),
             None => Ok(Vec::new()),
@@ -249,7 +249,10 @@ pub async fn search_query(
 /// Current indexing status: keyword readiness + SPLADE backfill progress.
 #[tauri::command]
 pub async fn search_status(state: State<'_, SearchState>) -> Result<SearchStatus, String> {
-    let guard = state.engine.lock().map_err(|_| "search lock poisoned".to_string())?;
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "search lock poisoned".to_string())?;
     Ok(guard.as_ref().map(|e| e.status()).unwrap_or_default())
 }
 
@@ -258,7 +261,10 @@ pub async fn search_status(state: State<'_, SearchState>) -> Result<SearchStatus
 /// affordance and tests — NOT for routine edits (use [`search_notify`]).
 #[tauri::command]
 pub async fn search_rebuild(state: State<'_, SearchState>) -> Result<(), String> {
-    let guard = state.engine.lock().map_err(|_| "search lock poisoned".to_string())?;
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "search lock poisoned".to_string())?;
     if let Some(engine) = guard.as_ref() {
         engine.rescan();
     }
@@ -278,7 +284,10 @@ pub async fn search_notify(
     rel_path: String,
     from: Option<String>,
 ) -> Result<(), String> {
-    let guard = state.engine.lock().map_err(|_| "search lock poisoned".to_string())?;
+    let guard = state
+        .engine
+        .lock()
+        .map_err(|_| "search lock poisoned".to_string())?;
     let Some(engine) = guard.as_ref() else {
         return Ok(());
     };

@@ -33,6 +33,7 @@ export {
   pathDepth,
   // tags
   TAG_REGEX,
+  TAG_LINE_RE,
   MAX_TAG_LENGTH,
   isValidTagName,
   normalizeTagName,

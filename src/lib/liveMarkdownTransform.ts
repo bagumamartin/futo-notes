@@ -9,7 +9,7 @@ import {
 } from '@codemirror/view';
 import { StateEffect, type Text } from '@codemirror/state';
 import { syntaxTree, ensureSyntaxTree } from '@codemirror/language';
-import { scanTags } from '$lib/rules';
+import { scanTags, TAG_LINE_RE } from '$lib/rules';
 import { shortestUniqueSuffix, resolveWikilink, WIKILINK_RE } from './wikilinks';
 import { getAllNotes } from './notes.svelte';
 
@@ -297,9 +297,6 @@ export function registerLocalImageUrl(filename: string, webUrl: string): void {
 export function setLocalImageBaseUrl(base: string): void {
   localImageBaseUrl = base;
 }
-
-/** Matches a line that consists only of tags and whitespace (header tag block detection). */
-const TAG_LINE_RE = /^\s*#[a-zA-Z][a-zA-Z0-9_-]{0,49}(\s+#[a-zA-Z][a-zA-Z0-9_-]{0,49})*\s*$/;
 
 const IMAGE_REGEX = /!\[[^\]]*\]\(([^\s)]+)(?:\s+"[^"]*")?\)/g;
 
@@ -697,6 +694,9 @@ class LiveMarkdownPlugin implements PluginValue {
   destroyed = false;
   private cachedHeaderDoc: Text | null = null;
   private cachedHeaderEndOffset: number = 0;
+  private wikilinkResolutionCache = new Map<string, { displayText: string; isBroken: boolean }>();
+  private wikilinkNoteIds: string[] | null = null;
+  private lastSelectionRevealSignature: string = '';
 
   constructor(view: EditorView) {
     // Force full parse so all decorations are present from the start,
@@ -706,6 +706,7 @@ class LiveMarkdownPlugin implements PluginValue {
     this.decorations = this.buildDecorations(view);
     this.lastCursorPos = view.state.selection.main.head;
     this.lastCursorLine = view.state.doc.lineAt(this.lastCursorPos).number;
+    this.lastSelectionRevealSignature = this.computeSelectionRevealSignature(view);
     this.scheduleParseRefresh(view);
   }
 
@@ -737,6 +738,7 @@ class LiveMarkdownPlugin implements PluginValue {
       this.lastTreeLength = syntaxTree(update.state).length;
       this.lastCursorPos = update.state.selection.main.head;
       this.lastCursorLine = update.state.doc.lineAt(this.lastCursorPos).number;
+      this.lastSelectionRevealSignature = this.computeSelectionRevealSignature(update.view);
       return;
     }
 
@@ -748,30 +750,53 @@ class LiveMarkdownPlugin implements PluginValue {
     const refreshRequested = update.transactions.some(
       (tr) => tr.effects.some((e) => e.is(liveMarkdownRefresh))
     );
+    if (refreshRequested) {
+      this.wikilinkResolutionCache.clear();
+      this.wikilinkNoteIds = null;
+    }
 
     if (treeGrew) {
       this.lastTreeLength = tree.length;
     }
 
-    // Only treat selectionSet as needing rebuild when the cursor's line changed,
-    // not on every keystroke (cursor moves within same line during typing)
-    let cursorLineChanged = false;
-    let selectionMovedWithinLine = false;
+    const canMapDocChange = update.docChanged &&
+      !update.focusChanged &&
+      !imageCacheChanged &&
+      !refreshRequested &&
+      this.canMapPlainTextChange(update) &&
+      this.selectionRevealSignatureCanMap(update.view);
+    if (canMapDocChange) {
+      this.decorations = this.decorations.map(update.changes);
+      this.mapStoredRangesThroughChanges(update);
+      this.updateCursorTracking(update);
+      this.lastSelectionRevealSignature = this.computeSelectionRevealSignature(update.view);
+      this.scheduleParseRefresh(update.view);
+      return;
+    }
+
+    // Selection changes only need a rebuild when they reveal or hide markdown
+    // source. Plain collapsed cursor movement, even across lines, can reuse the
+    // existing DecorationSet.
+    let selectionRevealChanged = false;
     if (update.selectionSet) {
-      const curPos = update.state.selection.main.head;
-      const curLine = update.state.doc.lineAt(curPos).number;
-      if (curLine !== this.lastCursorLine) {
-        this.lastCursorLine = curLine;
-        cursorLineChanged = true;
-      } else if (!update.docChanged && curPos !== this.lastCursorPos) {
-        selectionMovedWithinLine = true;
+      const previousCursorLine = this.lastCursorLine;
+      const previousCursorPos = this.lastCursorPos;
+      this.updateCursorTracking(update);
+      if (!update.docChanged && this.lastCursorPos !== previousCursorPos) {
+        if (update.state.selection.ranges.every((range) => range.from === range.to)) {
+          const nextSignature = this.computeSelectionRevealSignature(update.view);
+          selectionRevealChanged = nextSignature !== this.lastSelectionRevealSignature;
+          this.lastSelectionRevealSignature = nextSignature;
+        } else {
+          selectionRevealChanged = true;
+        }
+      } else if (update.docChanged && this.lastCursorLine !== previousCursorLine) {
+        selectionRevealChanged = true;
       }
-      this.lastCursorPos = curPos;
     }
 
     const shouldRebuild = update.docChanged ||
-      cursorLineChanged ||
-      selectionMovedWithinLine ||
+      selectionRevealChanged ||
       update.focusChanged ||
       treeGrew ||
       imageCacheChanged ||
@@ -779,6 +804,7 @@ class LiveMarkdownPlugin implements PluginValue {
 
     if (shouldRebuild) {
       this.decorations = this.buildDecorations(update.view);
+      this.lastSelectionRevealSignature = this.computeSelectionRevealSignature(update.view);
       this.scheduleParseRefresh(update.view);
     }
   }
@@ -801,6 +827,10 @@ class LiveMarkdownPlugin implements PluginValue {
   // that fall *inside* a `[[...]]` wikilink (Obsidian folds these into
   // the wikilink title rather than re-tokenizing them).
   private wikilinkRanges: Array<{ from: number; to: number }> = [];
+  // Code source ranges collected during the main syntax-tree walk. The
+  // line regex passes use this to avoid a syntax-tree point query for
+  // every tag or wikilink match.
+  private codeRanges: Array<{ from: number; to: number }> = [];
 
   private buildDecorations(view: EditorView): DecorationSet {
     if (view.composing || view.compositionStarted) {
@@ -811,6 +841,7 @@ class LiveMarkdownPlugin implements PluginValue {
     const selectionRanges = view.state.selection.ranges;
     this.quoteLinesProcessed = new Set();
     this.wikilinkRanges = this.collectWikilinkRanges(view.state.doc);
+    this.codeRanges = [];
 
     // Compute header tag block offset for skipping overlapping decorations
     const headerEndOffset = this.getHeaderEndOffset(view.state.doc);
@@ -824,6 +855,10 @@ class LiveMarkdownPlugin implements PluginValue {
         const nodeName = node.name;
         const from = node.from;
         const to = node.to;
+
+        if (MarkdownParser.isCode(nodeName)) {
+          this.codeRanges.push({ from, to });
+        }
 
         // Skip syntax nodes within the header tag block to avoid overlapping decorations
         if (headerEndOffset > 0 && from < headerEndOffset) return;
@@ -856,6 +891,7 @@ class LiveMarkdownPlugin implements PluginValue {
         this.processElement(nodeName, from, to, view, decorations);
       }
     });
+    this.normalizeCodeRanges();
 
     // Process wikilinks (not part of markdown syntax tree)
     this.processWikilinks(view, decorations);
@@ -903,11 +939,43 @@ class LiveMarkdownPlugin implements PluginValue {
       }
     }
     replaceRanges.sort((a, b) => a.from - b.from);
+    const replaceMaxTo: number[] = [];
+    let maxTo = -1;
+    for (let i = 0; i < replaceRanges.length; i++) {
+      maxTo = Math.max(maxTo, replaceRanges[i].to);
+      replaceMaxTo.push(maxTo);
+    }
+    const firstReplaceFromAtOrAfter = (pos: number): number => {
+      let low = 0;
+      let high = replaceRanges.length;
+      while (low < high) {
+        const mid = (low + high) >> 1;
+        if (replaceRanges[mid].from < pos) low = mid + 1;
+        else high = mid;
+      }
+      return low;
+    };
+    const firstReplaceWithMaxToAfter = (pos: number): number => {
+      let low = 0;
+      let high = replaceMaxTo.length;
+      while (low < high) {
+        const mid = (low + high) >> 1;
+        if (replaceMaxTo[mid] <= pos) low = mid + 1;
+        else high = mid;
+      }
+      return low;
+    };
     const clipMark = (
       d: { from: number; to: number; value: any },
     ): Array<{ from: number; to: number; value: any }> => {
       let pieces: Array<{ from: number; to: number }> = [{ from: d.from, to: d.to }];
-      for (const r of replaceRanges) {
+      const firstPotential = Math.min(
+        firstReplaceFromAtOrAfter(d.from),
+        firstReplaceWithMaxToAfter(d.from),
+      );
+      for (let i = firstPotential; i < replaceRanges.length; i++) {
+        const r = replaceRanges[i];
+        if (r.from >= d.to) break;
         if (r.to <= d.from || r.from >= d.to) continue;
         const next: Array<{ from: number; to: number }> = [];
         for (const p of pieces) {
@@ -1017,6 +1085,277 @@ class LiveMarkdownPlugin implements PluginValue {
 
   private isCursorInside(view: EditorView, from: number, to: number): boolean {
     return selectionTouchesRange(view.hasFocus, view.state.selection.ranges, from, to);
+  }
+
+  private updateCursorTracking(update: ViewUpdate): void {
+    const curPos = update.state.selection.main.head;
+    this.lastCursorPos = curPos;
+    this.lastCursorLine = update.state.doc.lineAt(curPos).number;
+  }
+
+  private lineIsDecorationNeutral(text: string): boolean {
+    return !(
+      /[#*_`~[\]!()<>|\\]/.test(text) ||
+      /^\s{0,3}(?:[-+]|\d+[.)])\s/.test(text) ||
+      /^\s{0,3}-{3,}\s*$/.test(text)
+    );
+  }
+
+  private textHasDecorationTrigger(text: string): boolean {
+    return /[#*_`~[\]!()<>|\\]/.test(text);
+  }
+
+  private lineHasUnmappableBlockSyntax(text: string): boolean {
+    return /^\s{0,3}(?:`{3,}|~{3,}|-{3,}\s*$)/.test(text) ||
+      /^(?: {4,}|\t)\S/.test(text) ||
+      text.includes('|');
+  }
+
+  private collectLineBlockMarkerRanges(line: { from: number; text: string }): Array<{ from: number; to: number; safeInsertAtEnd?: boolean }> {
+    const ranges: Array<{ from: number; to: number; safeInsertAtEnd?: boolean }> = [];
+    let offset = 0;
+    const text = line.text;
+
+    const headingMatch = text.match(/^\s{0,3}#{1,6}\s/);
+    if (headingMatch) {
+      ranges.push({ from: line.from, to: line.from + headingMatch[0].length, safeInsertAtEnd: true });
+      return ranges;
+    }
+
+    while (offset < text.length && text[offset] === '>') {
+      const start = offset;
+      offset += 1;
+      if (text[offset] === ' ') offset += 1;
+      ranges.push({ from: line.from + start, to: line.from + offset, safeInsertAtEnd: true });
+    }
+
+    const listMatch = text.slice(offset).match(/^\s{0,3}(?:(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s*)?)/);
+    if (listMatch) {
+      ranges.push({ from: line.from + offset, to: line.from + offset + listMatch[0].length, safeInsertAtEnd: true });
+    }
+
+    return ranges;
+  }
+
+  private collectLineWikilinkRanges(line: { from: number; text: string }): Array<{ from: number; to: number; safeInsertAtEnd?: boolean }> {
+    const ranges: Array<{ from: number; to: number; safeInsertAtEnd?: boolean }> = [];
+    const regex = new RegExp(WIKILINK_RE.source, 'g');
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(line.text)) !== null) {
+      ranges.push({
+        from: line.from + match.index,
+        to: line.from + match.index + match[0].length,
+        safeInsertAtEnd: true,
+      });
+    }
+    return ranges;
+  }
+
+  private collectSensitiveRangesInLine(
+    state: EditorView['state'],
+    line: { from: number; to: number; text: string },
+  ): Array<{ from: number; to: number; safeInsertAtEnd?: boolean }> {
+    const ranges: Array<{ from: number; to: number; safeInsertAtEnd?: boolean }> = [];
+    ranges.push(...this.collectLineBlockMarkerRanges(line));
+    const tree = syntaxTree(state);
+    tree.iterate({
+      from: line.from,
+      to: line.to,
+      enter: (node) => {
+        const nodeName = node.name;
+        if (
+          MarkdownParser.isEmphasis(nodeName) ||
+          MarkdownParser.isCode(nodeName) ||
+          MarkdownParser.isHeading(nodeName) ||
+          MarkdownParser.isStrikethrough(nodeName) ||
+          MarkdownParser.isLink(nodeName) ||
+          MarkdownParser.isImage(nodeName) ||
+          MarkdownParser.isTask(nodeName) ||
+          MarkdownParser.isHorizontalRule(nodeName)
+        ) {
+          ranges.push({
+            from: node.from,
+            to: node.to,
+            safeInsertAtEnd: MarkdownParser.isLink(nodeName) || MarkdownParser.isEmphasis(nodeName),
+          });
+        }
+      },
+    });
+
+    for (const range of this.collectLineWikilinkRanges(line)) {
+      ranges.push(range);
+    }
+    for (const match of scanTags(line.text)) {
+      ranges.push({ from: line.from + match.start, to: line.from + match.end });
+    }
+
+    return ranges;
+  }
+
+  private changeTouchesSensitiveRange(
+    state: EditorView['state'],
+    line: { from: number; to: number; text: string },
+    from: number,
+    to: number,
+    includeAdjacentBoundary = false,
+  ): boolean {
+    for (const range of this.collectSensitiveRangesInLine(state, line)) {
+      if (from === to) {
+        if (from >= range.from && from < range.to) return true;
+        if (from === range.to && !range.safeInsertAtEnd) return true;
+      } else if (from < range.to && to > range.from) {
+        return true;
+      } else if (includeAdjacentBoundary && (to === range.from || from === range.to)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private canMapPlainTextChange(update: ViewUpdate): boolean {
+    const oldDoc = update.startState.doc;
+    const newDoc = update.state.doc;
+    const oldHeaderEnd = this.getHeaderEndOffset(oldDoc);
+    const newHeaderEnd = this.getHeaderEndOffset(newDoc);
+    let safe = true;
+
+    update.changes.iterChanges((fromA, toA, fromB, toB, inserted) => {
+      if (!safe) return;
+      if (inserted.lines !== 1) {
+        safe = false;
+        return;
+      }
+
+      const oldStartLine = oldDoc.lineAt(fromA);
+      const oldEndLine = oldDoc.lineAt(toA);
+      const newStartLine = newDoc.lineAt(fromB);
+      const newEndLine = newDoc.lineAt(toB);
+      if (oldStartLine.number !== oldEndLine.number || newStartLine.number !== newEndLine.number) {
+        safe = false;
+        return;
+      }
+
+      if (
+        (oldHeaderEnd > 0 && oldStartLine.from < oldHeaderEnd) ||
+        (newHeaderEnd > 0 && newStartLine.from < newHeaderEnd)
+      ) {
+        safe = false;
+        return;
+      }
+
+      const deletedText = oldDoc.sliceString(fromA, toA);
+      const insertedText = inserted.sliceString(0);
+      if (this.textHasDecorationTrigger(deletedText) || this.textHasDecorationTrigger(insertedText)) {
+        safe = false;
+        return;
+      }
+
+      if (
+        this.lineHasUnmappableBlockSyntax(oldStartLine.text) ||
+        this.lineHasUnmappableBlockSyntax(newStartLine.text)
+      ) {
+        safe = false;
+        return;
+      }
+
+      if (
+        !this.lineIsDecorationNeutral(oldStartLine.text) ||
+        !this.lineIsDecorationNeutral(newStartLine.text)
+      ) {
+        safe = !this.changeTouchesSensitiveRange(update.startState, oldStartLine, fromA, toA, toA > fromA) &&
+          !this.changeTouchesSensitiveRange(update.state, newStartLine, fromB, toB);
+      } else {
+        safe = true;
+      }
+    });
+
+    return safe;
+  }
+
+  private mapStoredRangesThroughChanges(update: ViewUpdate): void {
+    const mapRanges = (ranges: Array<{ from: number; to: number }>) => {
+      const mapped: Array<{ from: number; to: number }> = [];
+      for (const range of ranges) {
+        const from = update.changes.mapPos(range.from, 1);
+        const to = update.changes.mapPos(range.to, -1);
+        if (from < to) mapped.push({ from, to });
+      }
+      return mapped;
+    };
+    this.wikilinkRanges = mapRanges(this.wikilinkRanges);
+    this.codeRanges = mapRanges(this.codeRanges);
+  }
+
+  private isRevealSignatureNode(nodeName: string): boolean {
+    return MarkdownParser.isHeading(nodeName) ||
+      MarkdownParser.isEmphasis(nodeName) ||
+      MarkdownParser.isCode(nodeName) ||
+      MarkdownParser.isStrikethrough(nodeName) ||
+      MarkdownParser.isLink(nodeName) ||
+      MarkdownParser.isImage(nodeName) ||
+      MarkdownParser.isTask(nodeName) ||
+      MarkdownParser.isHorizontalRule(nodeName);
+  }
+
+  private selectionRevealSignatureCanMap(view: EditorView): boolean {
+    return this.revealSignatureKinds(this.computeSelectionRevealSignature(view)) ===
+      this.revealSignatureKinds(this.lastSelectionRevealSignature);
+  }
+
+  private revealSignatureKinds(signature: string): string {
+    if (signature === '') return '';
+    return signature
+      .split('|')
+      .map((part) => part.split(':', 1)[0])
+      .join('|');
+  }
+
+  private computeSelectionRevealSignature(view: EditorView): string {
+    if (!view.hasFocus) return '';
+
+    const doc = view.state.doc;
+    const ranges = view.state.selection.ranges;
+    if (!ranges.every((range) => range.from === range.to)) return 'selection-range';
+
+    const parts: string[] = [];
+    const tree = syntaxTree(view.state);
+    const headerEndOffset = this.getHeaderEndOffset(doc);
+
+    for (const range of ranges) {
+      const line = doc.lineAt(range.from);
+
+      if (
+        headerEndOffset > 0 &&
+        selectionTouchesRange(view.hasFocus, ranges, 0, headerEndOffset)
+      ) {
+        parts.push(`header:0:${headerEndOffset}`);
+      }
+
+      if (/^\s*>/.test(line.text) && selectionTouchesRange(view.hasFocus, ranges, line.from, line.to)) {
+        parts.push(`blockquote-line:${line.from}:${line.to}`);
+      }
+
+      tree.iterate({
+        from: line.from,
+        to: line.to,
+        enter: (node) => {
+          const nodeName = node.name;
+          if (!this.isRevealSignatureNode(nodeName)) return;
+          if (selectionTouchesRange(view.hasFocus, ranges, node.from, node.to)) {
+            parts.push(`${nodeName}:${node.from}:${node.to}`);
+          }
+        }
+      });
+
+      for (const wikilink of this.wikilinkRanges) {
+        if (wikilink.to < line.from || wikilink.from > line.to) continue;
+        if (selectionTouchesRange(view.hasFocus, ranges, wikilink.from, wikilink.to)) {
+          parts.push(`wikilink:${wikilink.from}:${wikilink.to}`);
+        }
+      }
+    }
+
+    return parts.join('|');
   }
 
   private processElement(
@@ -1845,22 +2184,47 @@ class LiveMarkdownPlugin implements PluginValue {
     return false;
   }
 
+  private normalizeCodeRanges(): void {
+    this.codeRanges.sort((a, b) => a.from - b.from || a.to - b.to);
+    let write = 0;
+    for (const range of this.codeRanges) {
+      if (range.from >= range.to) continue;
+      const last = write > 0 ? this.codeRanges[write - 1] : null;
+      if (last && range.from <= last.to) {
+        last.to = Math.max(last.to, range.to);
+      } else {
+        this.codeRanges[write++] = { from: range.from, to: range.to };
+      }
+    }
+    this.codeRanges.length = write;
+  }
+
+  private isInsideCodeRange(pos: number): boolean {
+    let low = 0;
+    let high = this.codeRanges.length - 1;
+    let candidate = -1;
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+      if (this.codeRanges[mid].from <= pos) {
+        candidate = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+    return candidate >= 0 && pos < this.codeRanges[candidate].to;
+  }
+
   private processWikilinks(
     view: EditorView,
     decorations: Array<{ from: number; to: number; value: any }>
   ): void {
     const doc = view.state.doc;
-    const tree = syntaxTree(view.state);
     // Match `[[...]]` where the inner can contain anything except a
     // newline or a closing `]]`. Permissive on purpose — mirrors
     // Obsidian's parse, which folds `[link](url)` and other bracket
     // syntax into the wikilink title rather than re-tokenizing.
     const regex = new RegExp(WIKILINK_RE.source, 'g');
-
-    // Build the resolution context once per pass: the set of all
-    // current note IDs. Used both for shortest-unique-suffix display
-    // and to flag broken links via a CSS class.
-    const allNoteIds = getAllNotes().map((n) => n.id);
 
     for (let i = 1; i <= doc.lines; i++) {
       const line = doc.line(i);
@@ -1873,25 +2237,12 @@ class LiveMarkdownPlugin implements PluginValue {
         const title = match[1];
         const reveal = selectionTouchesRange(view.hasFocus, view.state.selection.ranges, from, to);
 
-        // Skip if inside code block or inline code
-        let inCode = false;
-        tree.iterate({
-          from, to: from + 1,
-          enter: (node) => {
-            if (MarkdownParser.isCode(node.name)) inCode = true;
-          }
-        });
-        if (inCode) continue;
+        if (this.isInsideCodeRange(from)) continue;
 
-        // Resolve the wikilink to a note ID so we can:
-        //   1. compute the shortest unique suffix to display, and
-        //   2. flag broken links visually.
-        const resolvedId = resolveWikilink(title, allNoteIds);
-        const displayText =
-          resolvedId !== null
-            ? shortestUniqueSuffix(resolvedId, allNoteIds)
-            : title;
-        const isBroken = resolvedId === null;
+        // Resolve once per title and reuse across rebuilds until the note
+        // index changes. The same wikilinks are reprocessed on every cursor
+        // move, while the note ID set only changes on explicit refresh.
+        const { displayText, isBroken } = this.resolveWikilinkForDisplay(title);
 
         if (!reveal) {
           // Hide the brackets when the cursor is elsewhere.
@@ -1940,6 +2291,27 @@ class LiveMarkdownPlugin implements PluginValue {
     }
   }
 
+  private getWikilinkNoteIds(): string[] {
+    if (this.wikilinkNoteIds === null) {
+      this.wikilinkNoteIds = getAllNotes().map((n) => n.id);
+    }
+    return this.wikilinkNoteIds;
+  }
+
+  private resolveWikilinkForDisplay(title: string): { displayText: string; isBroken: boolean } {
+    const cached = this.wikilinkResolutionCache.get(title);
+    if (cached) return cached;
+
+    const allNoteIds = this.getWikilinkNoteIds();
+    const resolvedId = resolveWikilink(title, allNoteIds);
+    const result = {
+      displayText: resolvedId !== null ? shortestUniqueSuffix(resolvedId, allNoteIds) : title,
+      isBroken: resolvedId === null,
+    };
+    this.wikilinkResolutionCache.set(title, result);
+    return result;
+  }
+
   /**
    * Compute the header tag block end offset by scanning only the first few
    * doc lines. Cached by doc identity — CM6 Text objects are immutable,
@@ -1986,7 +2358,6 @@ class LiveMarkdownPlugin implements PluginValue {
     _headerEndOffset: number
   ): void {
     const doc = view.state.doc;
-    const tree = syntaxTree(view.state);
 
     // Tag-style decorations are emitted across the whole document,
     // including the header tag block. The header block has its own
@@ -2010,15 +2381,7 @@ class LiveMarkdownPlugin implements PluginValue {
         // mode like wikilinks/emphasis, since the source text is the
         // rendered text. Matches Obsidian's behavior in live preview.
 
-        // Skip if inside code block or inline code
-        let inCode = false;
-        tree.iterate({
-          from, to: from + 1,
-          enter: (node) => {
-            if (MarkdownParser.isCode(node.name)) inCode = true;
-          }
-        });
-        if (inCode) continue;
+        if (this.isInsideCodeRange(from)) continue;
 
         // Match Obsidian's structure: split into marker (#) + text (rest).
         // Obsidian emits two separate decorations; we mirror so the

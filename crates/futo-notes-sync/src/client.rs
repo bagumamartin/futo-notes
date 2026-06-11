@@ -261,7 +261,9 @@ where
         serde_json::Value::Null => Ok(None),
         serde_json::Value::Number(n) => Ok(n.as_u64()),
         serde_json::Value::String(s) => s.parse::<u64>().map(Some).map_err(D::Error::custom),
-        other => Err(D::Error::custom(format!("expected u64|null, got {other:?}"))),
+        other => Err(D::Error::custom(format!(
+            "expected u64|null, got {other:?}"
+        ))),
     }
 }
 
@@ -392,7 +394,12 @@ impl E2eeClient {
 
     pub async fn list_collections(&self) -> Result<Vec<String>, E2eeHttpError> {
         let url = self.join("api/collections")?;
-        let res = self.http.get(url).headers(self.auth_header()?).send().await?;
+        let res = self
+            .http
+            .get(url)
+            .headers(self.auth_header()?)
+            .send()
+            .await?;
         let parsed: CollectionListResponse = parse_json_or_http(res).await?;
         Ok(parsed.collections.into_iter().map(|c| c.id).collect())
     }
@@ -418,7 +425,12 @@ impl E2eeClient {
         collection_id: &str,
     ) -> Result<Option<KeyMaterial>, E2eeHttpError> {
         let url = self.join(&format!("api/collections/{collection_id}/key"))?;
-        let res = self.http.get(url).headers(self.auth_header()?).send().await?;
+        let res = self
+            .http
+            .get(url)
+            .headers(self.auth_header()?)
+            .send()
+            .await?;
         let parsed: KeyMaterialResponse = parse_json_or_http(res).await?;
         Ok(parsed.key)
     }
@@ -458,7 +470,12 @@ impl E2eeClient {
         let mut url = self.join(&path)?;
         url.query_pairs_mut()
             .append_pair("sinceVersion", &since_version.to_string());
-        let res = self.http.get(url).headers(self.auth_header()?).send().await?;
+        let res = self
+            .http
+            .get(url)
+            .headers(self.auth_header()?)
+            .send()
+            .await?;
         let parsed: ListObjectsResponse = parse_json_or_http(res).await?;
         Ok(parsed.objects)
     }
@@ -467,7 +484,12 @@ impl E2eeClient {
 
     pub async fn get_blob(&self, blob_key: &str) -> Result<Vec<u8>, E2eeHttpError> {
         let url = self.join(&format!("api/blobs/{blob_key}"))?;
-        let res = self.http.get(url).headers(self.auth_header()?).send().await?;
+        let res = self
+            .http
+            .get(url)
+            .headers(self.auth_header()?)
+            .send()
+            .await?;
         if !res.status().is_success() {
             let status = res.status().as_u16();
             let body = res.text().await.unwrap_or_default();
@@ -636,10 +658,7 @@ async fn parse_json_or_http<T: for<'de> Deserialize<'de>>(
     }
     let bytes = res.bytes().await?;
     serde_json::from_slice(&bytes).map_err(|e| {
-        E2eeHttpError::InvalidJson(format!(
-            "{e} (body: {:?})",
-            String::from_utf8_lossy(&bytes)
-        ))
+        E2eeHttpError::InvalidJson(format!("{e} (body: {:?})", String::from_utf8_lossy(&bytes)))
     })
 }
 
@@ -660,7 +679,10 @@ mod tests {
     #[test]
     fn parse_iso_ms_matches_js_date_get_time() {
         // Reference: matches `new Date('2026-05-13T00:00:00.000Z').getTime()`.
-        assert_eq!(parse_iso_ms("2026-05-13T00:00:00.000Z"), Some(1778630400000));
+        assert_eq!(
+            parse_iso_ms("2026-05-13T00:00:00.000Z"),
+            Some(1778630400000)
+        );
         assert_eq!(parse_iso_ms("1970-01-01T00:00:00.000Z"), Some(0));
         assert_eq!(parse_iso_ms("not-a-date"), None);
     }
@@ -689,7 +711,9 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"auth_mode": "dev"})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"auth_mode": "dev"})),
+            )
             .mount(&server)
             .await;
         let c = E2eeClient::new(&server.uri()).unwrap();
@@ -708,7 +732,9 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/api/auth/dev/login"))
-            .and(body_json(serde_json::json!({"email": "a@b", "name": "Alice"})))
+            .and(body_json(
+                serde_json::json!({"email": "a@b", "name": "Alice"}),
+            ))
             .respond_with(
                 ResponseTemplate::new(200)
                     .set_body_json(serde_json::json!({"user": {"id": "u1"}, "token": "tok"})),
@@ -740,9 +766,11 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/api/collections"))
             .and(header("authorization", "Bearer test-token"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(
-                serde_json::json!({"collections": [{"id": "c1"}, {"id": "c2"}]}),
-            ))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"collections": [{"id": "c1"}, {"id": "c2"}]}),
+                ),
+            )
             .mount(&server)
             .await;
         let ids = client_for(&server).list_collections().await.unwrap();
@@ -756,7 +784,8 @@ mod tests {
             .and(path("/api/collections"))
             .and(header("authorization", "Bearer test-token"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_json(serde_json::json!({"collection": {"id": "new"}})),
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"collection": {"id": "new"}})),
             )
             .mount(&server)
             .await;
@@ -769,7 +798,9 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/api/collections/c1/key"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": null})))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"key": null})),
+            )
             .mount(&server)
             .await;
         let m = client_for(&server).get_key_material("c1").await.unwrap();

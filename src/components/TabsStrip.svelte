@@ -2,26 +2,18 @@
   import { getContext } from 'svelte';
   import { tabsStore, type Tab } from '$lib/tabsStore.svelte';
   import { APP_CONTEXT_KEY, type AppContext } from '$lib/appContext.svelte';
-  import { idLeaf } from '$lib/platform/pathSafety';
+  import { getNoteById } from '$lib/notes.svelte';
+  import { titleForTab } from '$lib/tabTitles';
 
   const appCtx = getContext<AppContext>(APP_CONTEXT_KEY);
 
-  // Build an id→title map once per notes update so the per-pill lookup is O(1).
-  // Without this, every drag pointermove (which mutates dragDeltaX) re-renders
-  // every pill and re-runs Array.prototype.find against the full notes list.
-  const titleById = $derived.by(() => {
-    const m = new Map<string, string>();
-    for (const n of appCtx.notes) m.set(n.id, n.title);
-    return m;
-  });
+  // Re-render tab titles when the notes array changes, but use the maintained
+  // note lookup cache instead of rebuilding a full id->title map here.
+  const titleInvalidation = $derived(appCtx.notes);
 
-  function titleFor(tab: Tab): string {
-    const id = tab.noteId;
-    if (id === null) return 'Home';
-    if (id === 'new') return 'New note';
-    const title = titleById.get(id);
-    if (title) return title.split('/').pop() || title;
-    return idLeaf(id);
+  function titleFor(tab: Tab, _notes: readonly unknown[]): string {
+    void _notes;
+    return titleForTab(tab, getNoteById);
   }
 
   // ── Drag reorder via pointer events ─────────────────────────────────
@@ -233,9 +225,9 @@
       onpointermove={onPointerMove}
       onpointerup={(e) => onPointerUp(e, tab)}
       onauxclick={(e) => onAuxClick(e, tab)}
-      title={titleFor(tab)}
+      title={titleFor(tab, titleInvalidation)}
     >
-      <span class="tab-title">{titleFor(tab)}</span>
+      <span class="tab-title">{titleFor(tab, titleInvalidation)}</span>
       <span
         class="tab-close-btn"
         role="button"

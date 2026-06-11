@@ -1,4 +1,4 @@
-import MiniSearch from 'minisearch';
+import MiniSearch, { type AsPlainObject } from 'minisearch';
 import type { SnippetSegment } from '../types';
 import { getFS } from './platform';
 
@@ -31,7 +31,7 @@ export interface AddDocInput {
 
 const MINISEARCH_OPTIONS = {
   fields: ['title', 'headings', 'body'],
-  storeFields: ['title', 'body', 'mtime'],
+  storeFields: ['title', 'mtime'],
   searchOptions: {
     boost: { title: 5, headings: 3, body: 1 },
     fuzzy: 0.2,
@@ -53,17 +53,24 @@ let mtimeMap: Record<string, number> = {};
 // --- Persistence ---
 
 const PERSIST_PATH = '.search-index-v1.json';
-const PERSIST_VERSION = 1;
+const PERSIST_VERSION = 3;
+
+interface PersistedSearchIndex {
+  version: number;
+  index?: AsPlainObject;
+  mtimeMap?: Record<string, number>;
+}
 
 export async function loadPersistedIndex(): Promise<boolean> {
   try {
     const raw = await getFS().readAppData(PERSIST_PATH);
     if (!raw) return false;
 
-    const data = JSON.parse(raw);
+    const data = JSON.parse(raw) as PersistedSearchIndex;
     if (data.version !== PERSIST_VERSION) return false;
+    if (!data.index) return false;
 
-    searchIndex = MiniSearch.loadJSON<NoteDocument>(data.indexJSON, MINISEARCH_OPTIONS);
+    searchIndex = MiniSearch.loadJS<NoteDocument>(data.index, MINISEARCH_OPTIONS);
     mtimeMap = data.mtimeMap || {};
     return true;
   } catch {
@@ -83,7 +90,7 @@ async function writeIndexNow(): Promise<void> {
   try {
     const payload = JSON.stringify({
       version: PERSIST_VERSION,
-      indexJSON: JSON.stringify(searchIndex),
+      index: searchIndex.toJSON(),
       mtimeMap,
     });
     await getFS().writeAppData(PERSIST_PATH, payload);
@@ -210,8 +217,8 @@ export function getStoredBody(id: string): string | null {
 
 // --- Snippet extraction ---
 
-export function extractSnippet(hit: SearchHit): SnippetSegment[] {
-  const body = getStoredBody(hit.noteId);
+export function extractSnippet(hit: SearchHit, bodyOverride?: string | null): SnippetSegment[] {
+  const body = bodyOverride ?? getStoredBody(hit.noteId);
   if (!body) return [{ text: '', highlight: false }];
 
   const matchedTerms = hit.terms;

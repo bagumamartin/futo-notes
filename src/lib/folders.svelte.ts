@@ -268,6 +268,13 @@ export function buildFolderTree(notes: NotePreview[]): TreeNode[] {
   };
 
   const roots: TreeNode[] = [];
+  const attachedFolders = new Set<string>();
+  const attachFolder = (folder: FolderNode, parent: FolderNode | null): void => {
+    if (attachedFolders.has(folder.path)) return;
+    if (parent) parent.children.push(folder);
+    else roots.push(folder);
+    attachedFolders.add(folder.path);
+  };
 
   // Seed folders from the empty-folder set (and ancestors).
   for (const path of emptyFolders) {
@@ -291,11 +298,7 @@ export function buildFolderTree(notes: NotePreview[]): TreeNode[] {
     for (let i = 1; i < components.length; i++) {
       const folderPath = components.slice(0, i).join('/');
       const folder = ensureFolder(folderPath, false);
-      if (parent) {
-        if (!parent.children.includes(folder)) parent.children.push(folder);
-      } else {
-        if (!roots.includes(folder)) roots.push(folder);
-      }
+      attachFolder(folder, parent);
       parent = folder;
     }
     const noteNode: NoteNode = {
@@ -312,15 +315,13 @@ export function buildFolderTree(notes: NotePreview[]): TreeNode[] {
   // their parents so the user-created empty folders show up.
   for (const folder of folders.values()) {
     if (folder.depth === 0) {
-      if (!roots.includes(folder)) roots.push(folder);
+      attachFolder(folder, null);
       continue;
     }
     const components = folder.path.split('/');
     const parentPath = components.slice(0, -1).join('/');
     const parent = folders.get(parentPath);
-    if (parent && !parent.children.includes(folder)) {
-      parent.children.push(folder);
-    }
+    if (parent) attachFolder(folder, parent);
   }
 
   sortLevel(roots);

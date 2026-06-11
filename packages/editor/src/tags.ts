@@ -232,7 +232,7 @@ export function extractTags(content: string): string[] {
 }
 
 /** Regex for a line that consists only of tags and whitespace */
-const TAG_LINE_RE = /^\s*#[a-zA-Z][a-zA-Z0-9_-]{0,49}(\s+#[a-zA-Z][a-zA-Z0-9_-]{0,49})*\s*$/;
+export const TAG_LINE_RE = /^\s*#[a-zA-Z][a-zA-Z0-9_-]{0,49}(\s+#[a-zA-Z][a-zA-Z0-9_-]{0,49})*\s*$/;
 
 /**
  * Extract the "header tag block" — a contiguous run of lines at the very start

@@ -43,6 +43,24 @@ describe('initNotes', () => {
 
     expect(getAllNotes()).toHaveLength(1);
   });
+
+  it('bootstraps the search index through batched body reads', async () => {
+    await testFS.writeNote('alpha', 'alpha has batchword');
+    await testFS.writeNote('beta', 'beta body');
+
+    const readManySpy = vi.spyOn(testFS, 'readNotes');
+    const readOneSpy = vi.spyOn(testFS, 'readNote');
+    const { initNotes, whenSearchIndexReady, search } = await freshNotes();
+
+    await initNotes();
+    await whenSearchIndexReady();
+
+    expect(readManySpy).toHaveBeenCalled();
+    expect(readOneSpy).not.toHaveBeenCalled();
+    expect((await search('batchword')).map((r) => r.note.id)).toEqual(['alpha']);
+    readManySpy.mockRestore();
+    readOneSpy.mockRestore();
+  });
 });
 
 describe('createNote', () => {
@@ -189,6 +207,85 @@ describe('getAllNotes / getNoteById', () => {
     expect(newIndex).not.toBe(originalIndex);
     expect(newIndex).not.toBe(originalIndex + 1);
   });
+
+  it('single external file updates keep getAllNotes sorted', async () => {
+    await testFS.writeNote('oldest', 'oldest content', 1000000000000);
+    await testFS.writeNote('newest', 'newest content', 1700000000000);
+
+    const { initNotes, handleExternalFileChange, getAllNotes } = await freshNotes();
+    await initNotes();
+
+    await testFS.writeNote('oldest', 'changed externally', 2000000000000);
+    await handleExternalFileChange('oldest.md');
+
+    expect(getAllNotes().map((n) => n.id)).toEqual(['oldest', 'newest']);
+  });
+});
+
+describe('note ID version', () => {
+  it('stays stable for content saves and bumps for local ID-set changes', async () => {
+    await testFS.writeNote('stable', 'old content');
+
+    const {
+      initNotes,
+      createNote,
+      updateNote,
+      deleteNote,
+      getNoteIdsCount,
+      getNoteIdsVersion,
+    } = await freshNotes();
+    await initNotes();
+
+    const afterInit = getNoteIdsVersion();
+    expect(getNoteIdsCount()).toBe(1);
+
+    await updateNote('stable', 'Stable', 'new content only', 'stable');
+    expect(getNoteIdsVersion()).toBe(afterInit);
+    expect(getNoteIdsCount()).toBe(1);
+
+    await createNote('new-one', 'new body');
+    const afterCreate = getNoteIdsVersion();
+    expect(afterCreate).toBeGreaterThan(afterInit);
+    expect(getNoteIdsCount()).toBe(2);
+
+    await updateNote('renamed', 'Renamed', 'renamed body', 'stable');
+    const afterRename = getNoteIdsVersion();
+    expect(afterRename).toBeGreaterThan(afterCreate);
+    expect(getNoteIdsCount()).toBe(2);
+
+    await deleteNote('new-one');
+    expect(getNoteIdsVersion()).toBeGreaterThan(afterRename);
+    expect(getNoteIdsCount()).toBe(1);
+  });
+
+  it('only bumps watcher changes when the ID set changes', async () => {
+    await testFS.writeNote('alpha', 'alpha original');
+
+    const {
+      initNotes,
+      handleExternalFileChange,
+      getNoteIdsCount,
+      getNoteIdsVersion,
+    } = await freshNotes();
+    await initNotes();
+
+    const afterInit = getNoteIdsVersion();
+    await testFS.writeNote('alpha', 'alpha content changed externally');
+    await handleExternalFileChange('alpha.md');
+    expect(getNoteIdsVersion()).toBe(afterInit);
+    expect(getNoteIdsCount()).toBe(1);
+
+    await testFS.writeNote('beta', 'beta appeared');
+    await handleExternalFileChange('beta.md');
+    const afterAdd = getNoteIdsVersion();
+    expect(afterAdd).toBeGreaterThan(afterInit);
+    expect(getNoteIdsCount()).toBe(2);
+
+    await testFS.deleteNoteFile('beta');
+    await handleExternalFileChange('beta.md');
+    expect(getNoteIdsVersion()).toBeGreaterThan(afterAdd);
+    expect(getNoteIdsCount()).toBe(1);
+  });
 });
 
 describe('search', () => {
@@ -216,6 +313,68 @@ describe('search', () => {
     const results = await search('uniqueword123');
     expect(results).toHaveLength(1);
     expect(results[0].note.id).toBe('alpha');
+  });
+
+  it('caps broad MiniSearch fallback results before snippet extraction', async () => {
+    for (let i = 0; i < 125; i++) {
+      await testFS.writeNote(`bulk-${i.toString().padStart(3, '0')}`, `commoncapword body ${i}`);
+    }
+
+    const { initNotes, search } = await freshNotes();
+    await initNotes();
+
+    const results = await search('commoncapword');
+    expect(results).toHaveLength(100);
+  });
+
+  it('reads full bodies for fallback snippets when the preview misses the matched term', async () => {
+    const prefix = 'intro '.repeat(25);
+    await testFS.writeNote('deep-match', `${prefix}deepneedleword appears after the preview window`);
+
+    const { initNotes, whenSearchIndexReady, search } = await freshNotes();
+    await initNotes();
+    await whenSearchIndexReady();
+
+    const readManySpy = vi.spyOn(testFS, 'readNotes');
+    const readOneSpy = vi.spyOn(testFS, 'readNote');
+
+    const results = await search('deepneedleword');
+
+    expect(results).toHaveLength(1);
+    expect(results[0].note.id).toBe('deep-match');
+    expect(readManySpy).toHaveBeenCalledTimes(1);
+    expect(readManySpy).toHaveBeenCalledWith(['deep-match']);
+    expect(readOneSpy).not.toHaveBeenCalled();
+
+    const snippet = results[0].snippet ?? [];
+    expect(snippet.map((segment) => segment.text).join('')).toContain('deepneedleword');
+    expect(snippet.some((segment) => segment.highlight && segment.text === 'deepneedleword')).toBe(true);
+
+    readManySpy.mockRestore();
+    readOneSpy.mockRestore();
+  });
+
+  it('falls back to the preview snippet when the indexed note is missing on disk', async () => {
+    const prefix = 'intro '.repeat(25);
+    await testFS.writeNote('ghost', `${prefix}ghostneedleword appears after the preview window`);
+
+    const { initNotes, whenSearchIndexReady, search } = await freshNotes();
+    await initNotes();
+    await whenSearchIndexReady();
+
+    // Delete the file behind the module's back: the cache and MiniSearch
+    // index still hold the note, but the batched body read returns '' for
+    // missing files (notes_read parity). The snippet must fall back to the
+    // cached preview, not render blank.
+    await testFS.deleteNoteFile('ghost');
+
+    const results = await search('ghostneedleword');
+
+    expect(results).toHaveLength(1);
+    expect(results[0].note.id).toBe('ghost');
+    const snippetText = (results[0].snippet ?? []).map((segment) => segment.text).join('');
+    expect(snippetText).not.toBe('');
+    expect(snippetText).toContain('intro');
   });
 
   it('matches against note id', async () => {
@@ -306,15 +465,18 @@ describe('handleExternalFileChange (F18: incremental, no full rescan)', () => {
     // change-handling path.
     await testFS.writeNote('alpha', 'alpha NEW body changed externally');
     const scanSpy = vi.spyOn(testFS, 'scanNotes');
+    const listSpy = vi.spyOn(testFS, 'listNoteFiles');
 
     const updated = await handleExternalFileChange('alpha.md');
 
     expect(scanSpy).not.toHaveBeenCalled(); // no full rescan
+    expect(listSpy).not.toHaveBeenCalled(); // no full-vault metadata walk
     expect(updated?.id).toBe('alpha');
     expect(getNoteById('alpha')?.preview).toContain('NEW body changed');
     // Untouched note is left exactly as-is.
     expect(getNoteById('beta')?.preview).toBe('beta body untouched');
     scanSpy.mockRestore();
+    listSpy.mockRestore();
   });
 
   it('removes a deleted note incrementally (no full rescan) and drops it from search', async () => {
@@ -465,7 +627,7 @@ describe('folder support: path-as-ID', () => {
     await testFS.writeNote('A/note', 'first');
     await testFS.writeNote('B/note', 'second');
 
-    const { initNotes, moveNote, getAllNotes } = await freshNotes();
+    const { initNotes, moveNote, getAllNotes, getNoteById } = await freshNotes();
     await initNotes();
 
     const result = await moveNote('B/note', 'A/note');
@@ -475,6 +637,8 @@ describe('folder support: path-as-ID', () => {
     const ids = getAllNotes().map((n) => n.id).sort();
     expect(ids).toContain('A/note');
     expect(ids).toContain(result.id);
+    expect(getNoteById('A/note')?.id).toBe('A/note');
+    expect(getNoteById(result.id)?.id).toBe(result.id);
   });
 
   it('moveNotesUnderPrefix relocates every nested note', async () => {

@@ -25,6 +25,17 @@ function platformFSContractTests(name: string, createFS: () => TestPlatformFS) {
       expect(await fs.readNote('test')).toBe('hello world');
     });
 
+    it('readNotes batch-reads bodies in request order', async () => {
+      await fs.writeNote('alpha', 'first');
+      await fs.writeNote('beta', 'second');
+
+      expect(await fs.readNotes(['beta', 'missing', 'alpha'])).toEqual([
+        { id: 'beta', body: 'second' },
+        { id: 'missing', body: '' },
+        { id: 'alpha', body: 'first' },
+      ]);
+    });
+
     it('writeNote returns mtime', async () => {
       const mtime = await fs.writeNote('test', 'content');
       expect(typeof mtime).toBe('number');
@@ -43,6 +54,15 @@ function platformFSContractTests(name: string, createFS: () => TestPlatformFS) {
       expect(await fs.noteExists('nope')).toBe(false);
       await fs.writeNote('yep', 'exists');
       expect(await fs.noteExists('yep')).toBe(true);
+    });
+
+    it('noteMtime returns mtime for existing notes and null for missing', async () => {
+      expect(await fs.noteMtime('nope')).toBeNull();
+      const targetMs = 1700000000000;
+      await fs.writeNote('timed', 'content', targetMs);
+      const mtime = await fs.noteMtime('timed');
+      expect(mtime).not.toBeNull();
+      expect(Math.abs(mtime! - targetMs)).toBeLessThan(1000);
     });
 
     it('deleteNoteFile removes note', async () => {

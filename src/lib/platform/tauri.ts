@@ -14,7 +14,7 @@ import {
   exists as fsExists,
   stat,
 } from '@tauri-apps/plugin-fs';
-import type { DirFileEntry, FileChangeEvent, PlatformFS, NoteFile, FolderEntry, NotePreviewMeta } from './types';
+import type { DirFileEntry, FileChangeEvent, PlatformFS, NoteFile, FolderEntry, NotePreviewMeta, NoteBody } from './types';
 import { noteParentDir, safeAppdataPath } from './pathSafety';
 import { writeAtomicText } from './atomicWrite';
 import type { AtomicWriteFS } from './atomicWrite';
@@ -202,6 +202,11 @@ export const tauriFS: PlatformFS = {
     return invoke<string>('notes_read', { id });
   },
 
+  async readNotes(ids: string[]): Promise<NoteBody[]> {
+    if (ids.length === 0) return [];
+    return invoke<NoteBody[]>('notes_read_many', { ids });
+  },
+
   async writeNote(id: string, content: string, modifiedAtMs?: number): Promise<number> {
     // Single IPC: Rust does the atomic write (temp + rename), optional
     // mtime override, and mtime read-back in one blocking call. The Rust
@@ -244,6 +249,10 @@ export const tauriFS: PlatformFS = {
 
   async noteExists(id: string): Promise<boolean> {
     return invoke<boolean>('notes_exists', { id });
+  },
+
+  async noteMtime(id: string): Promise<number | null> {
+    return invoke<number | null>('notes_mtime', { id });
   },
 
   async readAppData(path: string): Promise<string | null> {

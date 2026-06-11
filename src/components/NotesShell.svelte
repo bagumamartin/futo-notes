@@ -15,6 +15,8 @@
   let SearchPopup: any = $state(null);
   import {
     getAllNotes,
+    getNoteIdsCount,
+    getNoteIdsVersion,
     createNote,
     deleteNote,
     moveNote,
@@ -65,13 +67,14 @@
   // what wikilink resolution actually depends on. Content edits and
   // mtime bumps don't change the ID set, so we don't pay this cost on
   // every keystroke-triggered save.
-  let lastIdSignature = '';
+  let lastNoteIdsVersion = -1;
   $effect(() => {
-    const notes = appCtx.notes;
-    // Sort to canonicalize so insertion order doesn't false-positive.
-    const sig = notes.map((n) => n.id).sort().join('\n');
-    if (sig === lastIdSignature) return;
-    lastIdSignature = sig;
+    const version = hasFileSystem ? getNoteIdsVersion() : 0;
+    const count = hasFileSystem ? getNoteIdsCount() : 0;
+    if (version === lastNoteIdsVersion) return;
+    const initialEmptySet = lastNoteIdsVersion === -1 && count === 0;
+    lastNoteIdsVersion = version;
+    if (initialEmptySet) return;
     graphPanel?.clearGraphData();
     editor?.refreshDecorations?.();
   });
@@ -977,7 +980,7 @@
           {/if}
         </div>
         <NoteTagBar
-          content={session.content}
+          content={session.tagHeaderContent}
           getEditorView={() => editor?.getView() ?? null}
           notes={appCtx.notes}
         />

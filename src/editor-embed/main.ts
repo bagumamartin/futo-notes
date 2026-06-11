@@ -66,11 +66,6 @@ document.documentElement.dataset.theme = 'light';
 // Mount the editor
 // ---------------------------------------------------------------------------
 
-// When true, the next onchange from the editor is the echo of a setContent()
-// we just performed — swallow it so the native side doesn't get a redundant
-// 'change' (which would round-trip back into a save → load → change loop).
-let suppressNextChange = false;
-
 const target = document.getElementById('editor');
 if (!target) {
   throw new Error('editor-embed: #editor mount point not found');
@@ -97,13 +92,13 @@ const editor = mount(MarkdownEditor, {
   target,
   props: {
     content: '',
-    onchange: (_content: string) => {
+    onchange: () => {
       // The editor already coalesces doc changes via requestAnimationFrame
-      // before invoking onchange, so we post directly.
-      if (suppressNextChange) {
-        suppressNextChange = false;
-        return;
-      }
+      // before invoking onchange, and suppresses the echo of programmatic
+      // setContent() itself — every onchange that reaches us is a user edit.
+      // (An embed-side "swallow the next change" flag here would never be
+      // consumed by the suppressed echo and would eat the user's first real
+      // edit after a load instead.)
       post({ type: 'change', content: editor.getContent() });
     },
     onfocuschange: (focused: boolean) => {
@@ -171,13 +166,9 @@ const EXTERNAL_UPDATE_OPTS: SetEditorContentOptions = {
 
 const futoEditor: FutoEditorApi = {
   setContent(markdown: string): void {
-    const current = editor.getContent();
-    // Only suppress the echo when the content actually changes — an identical
-    // setContent is a no-op and won't produce an onchange to swallow.
-    if (markdown !== current) {
-      suppressNextChange = true;
-    }
     // Full replacement: don't preserve selection (this is a load, not a sync).
+    // MarkdownEditor suppresses the onchange echo for programmatic setContent,
+    // so no 'change' is posted back to the host for this load.
     editor.setContent(markdown, { preserveSelection: false });
   },
   getContent(): string {
@@ -219,11 +210,8 @@ const futoEditor: FutoEditorApi = {
     editor.refreshDecorations();
   },
   applyExternalContent(markdown: string): void {
-    const current = editor.getContent();
-    if (markdown !== current) {
-      suppressNextChange = true;
-    }
     // A sync, not a load: keep selection + scroll, suppress undo history.
+    // MarkdownEditor suppresses the programmatic onchange echo.
     editor.setContent(markdown, EXTERNAL_UPDATE_OPTS);
   },
   insertImage(filename: string): void {

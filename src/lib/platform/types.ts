@@ -5,6 +5,11 @@ export interface NoteFile {
   size: number;
 }
 
+export interface NoteBody {
+  id: string;
+  body: string;
+}
+
 /** List-level note metadata. Mirrors the Rust `NoteMeta` command DTO mapped
  *  into the `NotePreview` shape so the reactive cache feeds with no remapping. */
 export interface NotePreviewMeta {
@@ -49,9 +54,14 @@ export interface FileSystem {
    *  feeds `notesCache` directly. */
   scanNotes(): Promise<NotePreviewMeta[]>;
   readNote(id: string): Promise<string>;
+  /** Batch read note bodies. Missing/unreadable notes return an empty body,
+   *  matching the Tauri `notes_read` command semantics. */
+  readNotes(ids: string[]): Promise<NoteBody[]>;
   writeNote(id: string, content: string, modifiedAtMs?: number): Promise<number>;
   deleteNoteFile(id: string): Promise<void>;
   noteExists(id: string): Promise<boolean>;
+  /** Metadata-only mtime lookup for one note. Returns null when missing. */
+  noteMtime(id: string): Promise<number | null>;
 
   readAppData(path: string): Promise<string | null>;
   writeAppData(path: string, content: string): Promise<void>;

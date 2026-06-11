@@ -1,4 +1,4 @@
-import type { PlatformFS, NoteFile, FolderEntry, NotePreviewMeta } from './types';
+import type { PlatformFS, NoteFile, FolderEntry, NotePreviewMeta, NoteBody } from './types';
 import { makePreview, noteTags } from '$lib/notesIndex';
 
 // In-memory note store for web platform (persists within a page session)
@@ -39,6 +39,13 @@ export const webFS: PlatformFS = {
     return note.content;
   },
 
+  async readNotes(ids: string[]): Promise<NoteBody[]> {
+    return ids.map((id) => ({
+      id,
+      body: noteStore.get(id)?.content ?? '',
+    }));
+  },
+
   async writeNote(id: string, content: string, modifiedAtMs?: number): Promise<number> {
     const mtime = modifiedAtMs ?? Date.now();
     noteStore.set(id, { content, mtime });
@@ -55,6 +62,10 @@ export const webFS: PlatformFS = {
 
   async noteExists(id: string): Promise<boolean> {
     return noteStore.has(id);
+  },
+
+  async noteMtime(id: string): Promise<number | null> {
+    return noteStore.get(id)?.mtime ?? null;
   },
 
   async readAppData(_path: string): Promise<string | null> {

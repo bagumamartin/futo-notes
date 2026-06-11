@@ -2,6 +2,11 @@ export type ThemePreference = 'auto' | 'dark' | 'light';
 export type ResolvedTheme = 'dark' | 'light';
 
 const SYSTEM_DARK_MEDIA = '(prefers-color-scheme: dark)';
+const THEME_CACHE_KEY = 'futo-theme';
+
+function isThemePreference(value: unknown): value is ThemePreference {
+  return value === 'auto' || value === 'dark' || value === 'light';
+}
 
 export function resolveTheme(preference: ThemePreference): ResolvedTheme {
   if (preference === 'dark') return 'dark';
@@ -20,10 +25,39 @@ export function applyResolvedTheme(theme: ResolvedTheme): void {
   document.documentElement.style.colorScheme = theme;
 }
 
+export function readCachedThemePreference(): ThemePreference | null {
+  if (typeof localStorage === 'undefined') return null;
+  try {
+    const raw = localStorage.getItem(THEME_CACHE_KEY);
+    if (!raw) return null;
+    return isThemePreference(raw) ? raw : null;
+  } catch {
+    return null;
+  }
+}
+
+export function cacheThemePreference(preference: ThemePreference): void {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(THEME_CACHE_KEY, preference);
+  } catch {
+    // Best-effort cache only. .app-state.json remains the source of truth.
+  }
+}
+
+export function applyCachedThemePreference(): ResolvedTheme | null {
+  const preference = readCachedThemePreference();
+  if (!preference) return null;
+  const resolved = resolveTheme(preference);
+  applyResolvedTheme(resolved);
+  return resolved;
+}
+
 export async function applyThemePreference(
   preference: ThemePreference,
   systemThemeOverride?: ResolvedTheme,
 ): Promise<ResolvedTheme> {
+  cacheThemePreference(preference);
   const resolved = preference === 'auto' && systemThemeOverride
     ? systemThemeOverride
     : resolveTheme(preference);

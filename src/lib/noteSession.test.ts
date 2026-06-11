@@ -18,7 +18,13 @@ vi.mock('$lib/notes.svelte', () => ({
   getNoteById: vi.fn(() => undefined),
 }));
 
-import { createNoteSession, editorHasUnseenChanges, isEditorChangeEcho, shouldWriteNoteToDisk } from './noteSession.svelte.ts';
+import {
+  createNoteSession,
+  editorHasUnseenChanges,
+  isEditorChangeEcho,
+  normalizeEditorChange,
+  shouldWriteNoteToDisk,
+} from './noteSession.svelte.ts';
 import type { NoteSessionDeps } from './noteSession.svelte.ts';
 
 describe('shouldWriteNoteToDisk', () => {
@@ -218,5 +224,24 @@ describe('loadNote focus routing', () => {
     await createNoteSession(deps).loadNote('missing note');
     expect(deps.focusEditor).toHaveBeenCalledOnce();
     expect(deps.focusTitle).not.toHaveBeenCalled();
+  });
+});
+
+describe('normalizeEditorChange', () => {
+  it('keeps legacy full-content deliveries compatible with header consumers', () => {
+    expect(normalizeEditorChange('#tag\n\nbody')).toEqual({
+      content: '#tag\n\nbody',
+      headerContent: '#tag\n\nbody',
+    });
+  });
+
+  it('allows header-only dirty signals without full content materialization', () => {
+    expect(normalizeEditorChange({ headerContent: '#tag\n\n' })).toEqual({
+      headerContent: '#tag\n\n',
+    });
+  });
+
+  it('treats title-only debounces as an empty editor change', () => {
+    expect(normalizeEditorChange()).toEqual({});
   });
 });

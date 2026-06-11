@@ -68,3 +68,11 @@ export function getAllTagNames(notes: NotePreview[]): string[] {
   }
   return Array.from(seen.values()).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()));
 }
+
+/**
+ * Autocomplete callers often mount while idle. Avoid scanning the entire vault
+ * unless the suggestions UI actually needs tag names.
+ */
+export function getAllTagNamesIfNeeded(notes: NotePreview[], needed: boolean): string[] {
+  return needed ? getAllTagNames(notes) : [];
+}

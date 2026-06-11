@@ -1,14 +1,16 @@
-pub mod core;
-pub mod notes;
-pub mod search;
 #[cfg(any(target_os = "android", test))]
 mod android_logcat;
+pub mod core;
+pub mod notes;
 mod panic_reporter;
+pub mod search;
 mod sync;
 mod sync_state;
 
 use core::*;
-use tauri::{Emitter, Manager};
+#[cfg(target_os = "linux")]
+use tauri::Emitter;
+use tauri::Manager;
 
 fn should_suppress_libsoup_http2_warning(log_domain: Option<&str>, message: &str) -> bool {
     log_domain == Some("libsoup-http2")
@@ -255,7 +257,9 @@ pub fn run() {
             notes::notes_scan,
             notes::notes_scan_folders,
             notes::notes_read,
+            notes::notes_read_many,
             notes::notes_exists,
+            notes::notes_mtime,
             notes::notes_write,
             notes::notes_create,
             notes::notes_delete,
