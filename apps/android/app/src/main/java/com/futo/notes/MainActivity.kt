@@ -45,10 +45,9 @@ import uniffi.futo_notes_ffi.SearchEngine
 import java.io.File
 
 /**
- * Process-wide search-engine singleton [search.md:60]. The engine owns
- * Tantivy's exclusive IndexWriter lock on the index directory, so it must be
- * created at most once per process — Activity recreation re-runs onCreate in
- * the same process and a second `SearchEngine(...)` fails with LockBusy.
+ * Process-wide search-engine singleton [search.md:60]. Activity recreation
+ * re-runs onCreate in the same process, so keep one shared native search
+ * facade and avoid repeated FFI construction.
  */
 object SearchEngineHolder {
     @Volatile private var engine: SearchEngine? = null
@@ -162,11 +161,10 @@ class MainActivity : ComponentActivity() {
         // never gates render. No-op when no password is stored.
         sync.restoreSession(store.rootPath)
 
-        // BM25 search engine [search.md:60]. Opening/building the Tantivy index
-        // does disk I/O, so construction runs off-main; SearchScreen falls back
-        // to substring filtering until `store.engine` lands. Process-singleton:
-        // the engine holds Tantivy's exclusive IndexWriter lock, so a second
-        // construction in the same process (Activity recreation) fails LockBusy.
+        // Native keyword search facade [search.md:60]. Construction runs
+        // off-main; SearchScreen falls back to substring filtering until
+        // `store.engine` lands. Process-singleton to avoid repeated FFI
+        // construction on Activity recreation.
         lifecycleScope.launch(Dispatchers.IO) {
             SearchEngineHolder.get(store.rootPath, File(filesDir, "search").absolutePath)
                 ?.let { engine -> withContext(Dispatchers.Main) { store.engine = engine } }

@@ -1740,7 +1740,6 @@ version = "0.1.0"
 dependencies = [
  "futo-notes-core",
  "futo-notes-model",
- "futo-notes-search",
  "futo-notes-sync",
  "thiserror 1.0.69",
  "tokio",

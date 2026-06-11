@@ -11,10 +11,9 @@
 //! methods are marshalled onto a tokio runtime. No build.rs / .udl required.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use futo_notes_model as model;
-use futo_notes_search as engine;
 use futo_notes_sync as sync;
 use futo_notes_sync::{
     live::{LiveHandle, LiveFuture, SyncSessionListener},
@@ -205,17 +204,15 @@ pub fn extract_wikilinks(content: String) -> Vec<String> {
 }
 
 // ════════════════════════════════════════════════════════════════════════
-//  Search (keyword/BM25 — the SPLADE/semantic half is compiled out here)
+//  Search (native lightweight keyword scan)
 // ════════════════════════════════════════════════════════════════════════
 
-/// A ranked search hit. `source` is always `"bm25"` through this facade —
-/// the native builds compile `futo-notes-search` without the `semantic`
-/// feature, so there is no SPLADE model and no hybrid fusion.
+/// A ranked native search hit. `source` is `"keyword"` through this facade.
 #[derive(uniffi::Record)]
 pub struct SearchHit {
     pub note_id: String,
     pub score: f64,
-    /// "bm25" (keyword-only build).
+    /// "keyword".
     pub source: String,
 }
 
@@ -225,96 +222,183 @@ pub enum SearchError {
     Engine(String),
 }
 
-/// The on-device full-text search engine (Tantivy BM25). Constructing it
-/// opens/creates the index and spawns the background indexer, which
-/// reconciles the vault against the index and then services the `notify_*`
-/// change stream. Queries are synchronous Tantivy reads — call them off the
-/// UI thread (Dispatchers.IO / a background DispatchQueue); they typically
-/// take single-digit milliseconds but must never sit on the main thread.
+/// The native full-text search facade. It keeps the UniFFI API stable while
+/// avoiding desktop-only index dependencies in the portable FFI build. Queries
+/// scan the model-owned notes and should still be called off the UI thread.
 #[derive(uniffi::Object)]
 pub struct SearchEngine {
-    inner: engine::SearchEngine,
-    /// Latest status snapshot, written by the engine's observer callback
-    /// (invoked from the indexer's background threads).
-    status: Arc<Mutex<engine::SearchStatus>>,
+    notes_root: PathBuf,
 }
 
 #[uniffi::export]
 impl SearchEngine {
-    /// Open (or create) the search index at `index_dir` — keep it OUTSIDE the
-    /// vault — for the notes at `notes_root`, and start the background
-    /// indexer. Returns immediately; poll [`SearchEngine::keyword_ready`] for
-    /// reconcile completion (queries before that serve the previous launch's
-    /// committed index).
+    /// Build a search facade for the notes at `notes_root`. `index_dir` is
+    /// accepted for API compatibility with the previous indexed native search
+    /// implementation; native now searches without a persistent index.
     #[uniffi::constructor]
     pub fn new(notes_root: String, index_dir: String) -> Result<Arc<Self>, SearchError> {
-        let status = Arc::new(Mutex::new(engine::SearchStatus::default()));
-        let observer_status = status.clone();
-        let config = engine::SearchConfig {
+        let _ = index_dir;
+        Ok(Arc::new(Self {
             notes_root: PathBuf::from(notes_root),
-            index_dir: PathBuf::from(index_dir),
-            // BM25-only: no SPLADE model/tokenizer on native; the variant is
-            // a required field but unused without them.
-            model_path: None,
-            tokenizer_path: None,
-            model_variant: engine::SpladeModelVariant::Int8Dynamic,
-        };
-        let inner = engine::SearchEngine::start(
-            config,
-            Arc::new(move |s: &engine::SearchStatus| {
-                if let Ok(mut snapshot) = observer_status.lock() {
-                    *snapshot = s.clone();
-                }
-            }),
-        )
-        .map_err(SearchError::Engine)?;
-        Ok(Arc::new(Self { inner, status }))
+        }))
     }
 
-    /// Run a query, returning up to `limit` ranked hits. Synchronous — call
-    /// off the UI thread.
+    /// Run a query, returning up to `limit` ranked keyword hits. Synchronous —
+    /// call off the UI thread.
     pub fn query(&self, query: String, limit: u32) -> Result<Vec<SearchHit>, SearchError> {
-        let hits = self
-            .inner
-            .query(&query, limit as usize)
-            .map_err(SearchError::Engine)?;
-        Ok(hits
-            .into_iter()
-            .map(|h| SearchHit {
-                note_id: h.note_id,
-                score: h.score as f64,
-                source: h.source,
-            })
-            .collect())
+        Ok(query_notes(&self.notes_root, &query, limit as usize))
     }
 
-    /// Whether the keyword index has finished its startup reconcile against
-    /// the vault.
+    /// Native keyword search has no warm-up phase.
     pub fn keyword_ready(&self) -> bool {
-        self.status.lock().map(|s| s.keyword.ready).unwrap_or(false)
+        true
     }
 
-    /// Force a full corpus rescan (re-runs the reconcile).
-    pub fn rescan(&self) {
-        self.inner.rescan();
-    }
+    /// No-op retained for API compatibility with the former indexed native
+    /// search path.
+    pub fn rescan(&self) {}
 
-    /// Notify the indexer that a note was added or modified at `rel_path`
-    /// (relative to the vault root, WITH extension — e.g. `Specs/note.md`).
-    /// The shell's write/create paths should call this; changes are coalesced
-    /// and debounced engine-side.
+    /// No-op retained for API compatibility.
     pub fn notify_changed(&self, rel_path: String) {
-        self.inner.notify_changed(rel_path);
+        let _ = rel_path;
     }
 
-    /// Notify the indexer that the note at `rel_path` was removed.
+    /// No-op retained for API compatibility.
     pub fn notify_removed(&self, rel_path: String) {
-        self.inner.notify_removed(rel_path);
+        let _ = rel_path;
     }
 
-    /// Notify the indexer of an atomic rename.
+    /// No-op retained for API compatibility.
     pub fn notify_renamed(&self, from: String, to: String) {
-        self.inner.notify_renamed(from, to);
+        let _ = (from, to);
+    }
+}
+
+fn query_notes(notes_root: &std::path::Path, query: &str, limit: usize) -> Vec<SearchHit> {
+    if limit == 0 {
+        return Vec::new();
+    }
+
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+
+    let mut hits: Vec<SearchHit> = model::scan_notes(notes_root)
+        .into_iter()
+        .filter_map(|note| {
+            let body = model::read_note(notes_root, &note.id);
+            score_note(&terms, &note, &body).map(|score| SearchHit {
+                note_id: note.id,
+                score,
+                source: "keyword".to_string(),
+            })
+        })
+        .collect();
+
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.note_id.cmp(&b.note_id))
+    });
+    hits.truncate(limit);
+    hits
+}
+
+fn score_note(terms: &[String], note: &model::NoteMetadata, body: &str) -> Option<f64> {
+    let title = note.title.to_lowercase();
+    let preview = note.preview.to_lowercase();
+    let body = body.to_lowercase();
+    let tags: Vec<String> = note.tags.iter().map(|tag| tag.to_lowercase()).collect();
+    let mut score = 0.0;
+
+    for term in terms {
+        let mut matched = false;
+
+        if title.contains(term) {
+            score += 8.0;
+            matched = true;
+        }
+        if tags.iter().any(|tag| tag.contains(term)) {
+            score += 5.0;
+            matched = true;
+        }
+        if preview.contains(term) {
+            score += 2.0;
+            matched = true;
+        }
+
+        let body_hits = body.matches(term).count();
+        if body_hits > 0 {
+            score += 1.0 + (body_hits.min(20) as f64 * 0.1);
+            matched = true;
+        }
+
+        if !matched {
+            return None;
+        }
+    }
+
+    Some(score)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_notes_root(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "futo-notes-ffi-{tag}-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn native_search_scans_title_body_and_tags_without_index() {
+        let root = temp_notes_root("search");
+        std::fs::create_dir_all(&root).expect("create temp notes root");
+        model::write_note(
+            &root,
+            "Rocket Plan",
+            "#ProjectX\nLaunch checklist and orbital mechanics notes.",
+        )
+        .expect("write rocket note");
+        model::write_note(&root, "Groceries", "bananas and coffee").expect("write groceries");
+
+        let engine = SearchEngine::new(
+            root.to_string_lossy().into_owned(),
+            root.join(".index").to_string_lossy().into_owned(),
+        )
+        .expect("construct native search");
+
+        assert!(engine.keyword_ready());
+
+        let title_hits = engine.query("rocket".to_string(), 10).expect("title query");
+        assert_eq!(title_hits[0].note_id, "Rocket Plan");
+        assert_eq!(title_hits[0].source, "keyword");
+
+        let body_hits = engine.query("bananas".to_string(), 10).expect("body query");
+        assert_eq!(body_hits[0].note_id, "Groceries");
+
+        let tag_hits = engine.query("projectx".to_string(), 10).expect("tag query");
+        assert_eq!(tag_hits[0].note_id, "Rocket Plan");
+
+        engine.notify_changed("Rocket Plan.md".to_string());
+        engine.notify_removed("Groceries.md".to_string());
+        engine.notify_renamed("Rocket Plan.md".to_string(), "Orbit Plan.md".to_string());
+        engine.rescan();
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 

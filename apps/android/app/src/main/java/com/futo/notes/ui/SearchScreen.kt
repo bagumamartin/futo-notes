@@ -49,13 +49,12 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.withContext
 
 /**
- * Search over the real note set [search.md:60]. Ranked BM25 via the Rust
- * `SearchEngine` (FFI, keyword-only — no SPLADE model on native) once its
- * index is warm; until then — and whenever the engine is absent or errors — a
- * case-insensitive substring match on title/preview/tags keeps results
- * flowing. Queries are debounced 100 ms and run off-main. The mock "Ask your
- * notes" answer card from the design is intentionally omitted (no semantic
- * engine on native).
+ * Search over the real note set [search.md:60]. Ranked keyword results via
+ * the Rust `SearchEngine` (FFI, no SPLADE model on native) once available;
+ * until then — and whenever the engine is absent or errors — a case-insensitive
+ * substring match on title/preview/tags keeps results flowing. Queries are
+ * debounced 100 ms and run off-main. The mock "Ask your notes" answer card from
+ * the design is intentionally omitted (no semantic engine on native).
  */
 @OptIn(FlowPreview::class)
 @Composable
@@ -78,8 +77,8 @@ fun SearchScreen(
                     results = emptyList()
                     return@collectLatest
                 }
-                // Engine path: BM25, top 50, mapped back onto the live list by
-                // id. Hits for notes the list hasn't caught up with yet are
+                // Engine path: keyword-ranked top 50, mapped back onto the live
+                // list by id. Hits for notes the list hasn't caught up with yet are
                 // dropped (they reappear on the next keystroke/reload).
                 val engine = store.engine
                 val hits = if (engine != null) {

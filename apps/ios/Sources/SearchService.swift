@@ -1,6 +1,6 @@
 import Foundation
 
-/// Off-main owner of the Rust `SearchEngine` (UniFFI) — BM25 keyword search
+/// Off-main owner of the Rust `SearchEngine` (UniFFI) — native keyword search
 /// over the vault (no SPLADE model on native). Mirrors the `NoteVault` pattern:
 /// the engine is reached only through this actor's executor, so index opens,
 /// rescans, and queries can never touch the main actor.
@@ -50,7 +50,7 @@ actor SearchService {
         ensureEngine()?.keywordReady() ?? false
     }
 
-    /// BM25 query. Returns [] on engine failure — the caller falls back.
+    /// Keyword query. Returns [] on engine failure — the caller falls back.
     func query(_ query: String, limit: UInt32) -> [SearchHit] {
         guard let engine = ensureEngine() else { return [] }
         return (try? engine.query(query: query, limit: limit)) ?? []

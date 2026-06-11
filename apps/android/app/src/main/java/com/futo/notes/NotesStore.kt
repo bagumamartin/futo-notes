@@ -49,10 +49,10 @@ class NotesStore(notesRoot: File) {
      *  [settings.md:43]. Mirrors desktop `deleteAllNotes` pausing auto-sync. */
     var suppressAutoPush = false
 
-    /** The BM25 keyword search engine [search.md:60]. Set once by the Activity
-     *  after off-main construction (the Tantivy index open does disk I/O and
-     *  must never gate render); null until then — SearchScreen falls back to
-     *  substring filtering. Mutations below feed it incremental notify calls. */
+    /** The native keyword search facade [search.md:60]. Set once by the
+     *  Activity after off-main construction; null until then — SearchScreen
+     *  falls back to substring filtering. Mutations below keep the API aligned
+     *  with desktop even though native search currently scans on query. */
     var engine: SearchEngine? = null
 
     /** The Rust-owned vault — the single source of truth for the rules.

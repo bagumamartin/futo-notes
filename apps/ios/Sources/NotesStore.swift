@@ -197,10 +197,10 @@ final class NotesStore: ObservableObject {
     /// rules. All FS I/O happens behind this actor.
     private let vault: NoteVault
 
-    /// Off-main owner of the lazy Rust `SearchEngine` (BM25). Store mutations
-    /// feed it incremental notify* calls; live pulls trigger a rescan. The list
-    /// UI queries it directly (NoteListView), falling back to substring search
-    /// while the index warms.
+    /// Off-main owner of the lazy Rust `SearchEngine` keyword facade. Store
+    /// mutations feed it notify* calls for API parity; live pulls trigger a
+    /// rescan. The list UI queries it directly (NoteListView), falling back to
+    /// substring search when unavailable.
     let search: SearchService
 
     init() {

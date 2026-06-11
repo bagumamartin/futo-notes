@@ -19,8 +19,9 @@ struct NoteListView: View {
     /// Note ids pending the search-results delete confirmation.
     @State private var searchDeleteIds: [String] = []
     @State private var showSearchDelete = false
-    /// Rust BM25 results for the current query, or nil while the engine warms /
-    /// the query is blank — then the substring fallback below applies.
+    /// Rust keyword results for the current query, or nil while the engine is
+    /// unavailable / the query is blank — then the substring fallback below
+    /// applies.
     @State private var engineHits: [NoteItem]?
 
     private var filtered: [NoteItem] {
@@ -50,9 +51,10 @@ struct NoteListView: View {
             .navigationTitle("Notes")
             .searchable(text: $search, prompt: "Search notes")
             .task(id: search) {
-                // Engine-backed search (Rust BM25, off-main). Re-runs per query
-                // edit; .task(id:) cancels the stale run. Substring stays the
-                // fallback while the index warms; blank queries never hit it.
+                // Engine-backed search (Rust keyword scan, off-main). Re-runs
+                // per query edit; .task(id:) cancels the stale run. Substring
+                // stays the fallback if the engine is unavailable; blank
+                // queries never hit it.
                 await runEngineSearch()
             }
             .toolbar {
