@@ -273,15 +273,27 @@ mod tests {
         // task). Poll the status snapshot rather than sleeping a fixed time.
         let deadline = Instant::now() + Duration::from_secs(10);
         while !engine.status().keyword.ready {
-            assert!(Instant::now() < deadline, "keyword index never became ready");
+            assert!(
+                Instant::now() < deadline,
+                "keyword index never became ready"
+            );
             std::thread::sleep(Duration::from_millis(25));
         }
 
         let hits = engine.query("milk", 10).expect("query ok");
         let ids: Vec<&str> = hits.iter().map(|h| h.note_id.as_str()).collect();
-        assert!(ids.contains(&"Grocery list"), "expected grocery hit, got {ids:?}");
-        assert!(ids.contains(&"Pancakes"), "expected pancakes hit, got {ids:?}");
-        assert!(!ids.contains(&"Bank"), "bank should not match 'milk', got {ids:?}");
+        assert!(
+            ids.contains(&"Grocery list"),
+            "expected grocery hit, got {ids:?}"
+        );
+        assert!(
+            ids.contains(&"Pancakes"),
+            "expected pancakes hit, got {ids:?}"
+        );
+        assert!(
+            !ids.contains(&"Bank"),
+            "bank should not match 'milk', got {ids:?}"
+        );
         assert!(hits.iter().all(|h| h.source == "bm25"), "BM25-only mode");
 
         // Empty query returns nothing.

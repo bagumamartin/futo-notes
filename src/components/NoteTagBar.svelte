@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { EditorView } from '@codemirror/view';
   import { extractHeaderTagBlock, isValidTagName, normalizeTagName } from '$lib/rules';
-  import { getAllTagNames } from '$lib/tags';
+  import { getAllTagNamesIfNeeded } from '$lib/tags';
   import type { NotePreview } from '../types';
 
   interface Props {
@@ -22,7 +22,8 @@
   let tags = $derived(headerBlock.tags);
 
   // Autocomplete suggestions
-  let allTags = $derived(getAllTagNames(notes));
+  let shouldLoadAllTags = $derived(adding && inputValue.trim().length > 0);
+  let allTags = $derived(getAllTagNamesIfNeeded(notes, shouldLoadAllTags));
   let suggestions = $derived.by(() => {
     if (!adding || !inputValue.trim()) return [];
     const lower = normalizeTagName(inputValue);

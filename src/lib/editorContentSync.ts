@@ -22,6 +22,46 @@ export function readDocContent(view: { state: EditorState } | null): string | un
   return view ? view.state.doc.toString() : undefined;
 }
 
+const HEADER_TAG_LINE_RE = /^\s*#[a-zA-Z][a-zA-Z0-9_-]{0,49}(\s+#[a-zA-Z][a-zA-Z0-9_-]{0,49})*\s*$/;
+
+function lineHasOnlyWhitespace(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i);
+    if (ch !== 0x20 && ch !== 0x09 && ch !== 0x0d) return false;
+  }
+  return true;
+}
+
+/**
+ * Return the minimal document prefix needed by `extractHeaderTagBlock`.
+ *
+ * The tag bar only cares about the leading tag block. On every editor change
+ * we can refresh it from the CM6 rope without materializing the full note.
+ * If the first line is not a header-tag line, return an empty string: the
+ * parser will report no header tags, and large single-line notes avoid a
+ * full-line allocation.
+ */
+export function readHeaderTagBlockContent(doc: Text): string {
+  let sawTagLine = false;
+  let endOffset = 0;
+
+  for (let lineNumber = 1; lineNumber <= doc.lines; lineNumber++) {
+    const line = doc.line(lineNumber);
+    if (HEADER_TAG_LINE_RE.test(line.text)) {
+      sawTagLine = true;
+      endOffset = Math.min(doc.length, line.to + (line.to < doc.length ? 1 : 0));
+      continue;
+    }
+
+    if (sawTagLine && lineHasOnlyWhitespace(line.text)) {
+      endOffset = Math.min(doc.length, line.to + (line.to < doc.length ? 1 : 0));
+    }
+    break;
+  }
+
+  return sawTagLine ? doc.sliceString(0, endOffset) : '';
+}
+
 /**
  * Check whether the CM6 document matches nextText without materializing
  * the full string. Uses length check + sampled slices (O(log n) each).

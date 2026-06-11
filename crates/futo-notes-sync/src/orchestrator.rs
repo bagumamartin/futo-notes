@@ -17,8 +17,9 @@
 //!      `pre_write: &PreWriteFn` hook called at exactly the same points.
 //!   3. **State** — instead of mutating a Tauri `SyncState` cell via
 //!      `with_map_mut` + `state.persist`, each function takes a
-//!      `&ConnectedState`, clones it, mutates the clone, calls
-//!      `state::persist`, and RETURNS the new `ConnectedState`.
+//!      `&ConnectedState`, clones it, mutates the clone, persists the
+//!      clone when its persisted fields changed, and RETURNS the new
+//!      `ConnectedState`.
 //!
 //! `connect` is the pre-existing Tauri-free connect and is left untouched.
 
@@ -391,7 +392,10 @@ pub async fn connect(
         let existing = http.list_collections().await.map_err(SyncErrorKind::http)?;
         match existing.into_iter().next() {
             Some(id) => id,
-            None => http.create_collection().await.map_err(SyncErrorKind::http)?,
+            None => http
+                .create_collection()
+                .await
+                .map_err(SyncErrorKind::http)?,
         }
     };
 
@@ -403,12 +407,13 @@ pub async fn connect(
         .map_err(SyncErrorKind::http)?;
 
     let vault_key = match key_material {
-        Some(material) => {
-            unwrap_blocking(password.to_owned(), material).await.map_err(SyncErrorKind::crypto)?
-        }
+        Some(material) => unwrap_blocking(password.to_owned(), material)
+            .await
+            .map_err(SyncErrorKind::crypto)?,
         None => {
-            let (vk, fresh) =
-                wrap_blocking(password.to_owned()).await.map_err(SyncErrorKind::crypto)?;
+            let (vk, fresh) = wrap_blocking(password.to_owned())
+                .await
+                .map_err(SyncErrorKind::crypto)?;
             http.put_key_material(&collection_id, &fresh)
                 .await
                 .map_err(SyncErrorKind::http)?;
@@ -600,9 +605,10 @@ fn add_hash_filename(
     filename: String,
     change_seq: u64,
 ) {
-    map.entry(hash)
-        .or_default()
-        .push(HashFilenameEntry { filename, change_seq });
+    map.entry(hash).or_default().push(HashFilenameEntry {
+        filename,
+        change_seq,
+    });
 }
 
 /// Detect 1-to-1 local renames before push. For each basename where the
@@ -739,7 +745,10 @@ async fn download_and_decrypt(
     vault_key: Arc<[u8; KEY_BYTES]>,
     obj: ServerObject,
 ) -> Result<DownloadedNote, String> {
-    let blob_key = obj.blob_key.clone().ok_or("server object has no blob_key")?;
+    let blob_key = obj
+        .blob_key
+        .clone()
+        .ok_or("server object has no blob_key")?;
     let ciphertext = http.get_blob(&blob_key).await.map_err(http_err_to_string)?;
     // Decrypt + unpack are CPU work; keep them inline — fast enough that
     // spawn_blocking overhead would dominate for typical 5KB notes.
@@ -836,8 +845,7 @@ fn resolve_pull_collisions(
     // object_ids arriving in this batch — used to skip the map entry that is
     // simply the prior state of a downloaded object (same object_id), and to
     // skip a map entry that is being renamed-in-place by its own download.
-    let downloaded_ids: HashSet<&str> =
-        downloaded.iter().map(|d| d.object_id.as_str()).collect();
+    let downloaded_ids: HashSet<&str> = downloaded.iter().map(|d| d.object_id.as_str()).collect();
 
     // Group candidates by collision_key.
     let mut groups: HashMap<String, Vec<CollisionCandidate>> = HashMap::new();
@@ -889,8 +897,7 @@ fn resolve_pull_collisions(
         // derived from the WINNER's canonical name + the LOSER's object_id.
         let winner_filename = members[0].filename.clone();
         for loser in &members[1..] {
-            let conflict_name =
-                collision_conflict_filename(&winner_filename, &loser.object_id);
+            let conflict_name = collision_conflict_filename(&winner_filename, &loser.object_id);
             match &loser.source {
                 CandidateSource::Download(idx) => {
                     plan.download_overrides.insert(*idx, conflict_name);
@@ -988,7 +995,10 @@ pub async fn run_pull(
     let mut updates: Vec<V2IncomingUpdate> = Vec::with_capacity(downloaded.len());
     let mut deletes: HashSet<String> = immediate_deletes.iter().cloned().collect();
     let mut updated_ids: Vec<String> = Vec::with_capacity(downloaded.len());
-    let mut deleted_ids: Vec<String> = immediate_deletes.iter().map(|f| filename_to_id(f)).collect();
+    let mut deleted_ids: Vec<String> = immediate_deletes
+        .iter()
+        .map(|f| filename_to_id(f))
+        .collect();
 
     // F4/F5: resolve filename collisions across the UNION of this pull's
     // downloads AND the persisted object_map BEFORE materializing anything, so
@@ -1005,8 +1015,7 @@ pub async fn run_pull(
             }
         }
     }
-    let collision_plan =
-        resolve_pull_collisions(&downloaded, &state_cell.object_map, &tombstoned);
+    let collision_plan = resolve_pull_collisions(&downloaded, &state_cell.object_map, &tombstoned);
 
     // The effective on-disk filename for each download: its conflict-copy name
     // if it lost a collision, else its canonical filename.
@@ -1158,7 +1167,7 @@ pub async fn run_pull(
         );
     }
     next.max_version = next.max_version.max(new_max);
-    state::persist(notes_root_path, &next.object_map, next.max_version, &next.collection_id)
+    persist_connected_state_if_changed(notes_root_path, state_cell, &next)
         .map_err(SyncErrorKind::Io)?;
 
     Ok((
@@ -1242,7 +1251,10 @@ fn plan_push_with_moves(
         }
     }
 
-    PushPlan { candidates, deletes }
+    PushPlan {
+        candidates,
+        deletes,
+    }
 }
 
 #[derive(Debug)]
@@ -1334,12 +1346,16 @@ async fn resolve_update_conflict(
     local_hash: String,
     existing: E2eeObjectMapEntry,
     conflict: ConflictResponse,
-    namespace: HashSet<String>,
+    namespace: Arc<HashSet<String>>,
     is_local_move: bool,
 ) -> Result<PushOutcome, String> {
     let current_blob_key = match conflict.current_blob_key.clone() {
         Some(k) => k,
-        None => return Ok(PushOutcome::UnresolvedConflict { filename: filename.to_owned() }),
+        None => {
+            return Ok(PushOutcome::UnresolvedConflict {
+                filename: filename.to_owned(),
+            })
+        }
     };
 
     // Pull the new remote content so we either merge it or copy it down.
@@ -1377,12 +1393,19 @@ async fn resolve_update_conflict(
     };
 
     if let Some(base) = base_content {
-        if let MergeResult::Clean(merged) = e2ee::three_way_merge_text(&base, &remote.content, &local_content) {
+        if let MergeResult::Clean(merged) =
+            e2ee::three_way_merge_text(&base, &remote.content, &local_content)
+        {
             let merged_hash = hash_sha256(&merged);
             let merged_size = merged.as_bytes().len() as u64;
             let merged_ct = encrypt_note(&vault_key, &target_filename, &merged).await?;
             match http
-                .put_blob_object(collection_id, &existing.object_id, conflict.current_version + 1, merged_ct)
+                .put_blob_object(
+                    collection_id,
+                    &existing.object_id,
+                    conflict.current_version + 1,
+                    merged_ct,
+                )
                 .await
                 .map_err(http_err_to_string)?
             {
@@ -1414,7 +1437,7 @@ async fn resolve_update_conflict(
     // Conflict-copy path: keep the remote on the target filename and
     // park the user's local edits in `note (conflict YYYY-MM-DD).md`.
     let date = current_date_yyyy_mm_dd();
-    let copy_filename = conflict_filename(&target_filename, &date, &namespace);
+    let copy_filename = conflict_filename(&target_filename, &date, namespace.as_ref());
     let copy_ct = encrypt_note(&vault_key, &copy_filename, &local_content).await?;
     let created = http
         .post_blob_object(collection_id, copy_ct)
@@ -1457,7 +1480,12 @@ async fn resolve_update_conflict(
 /// Today's date as `YYYY-MM-DD`. Used to stamp conflict-copy filenames.
 fn current_date_yyyy_mm_dd() -> String {
     let now = time::OffsetDateTime::now_utc();
-    format!("{:04}-{:02}-{:02}", now.year(), u8::from(now.month()), now.day())
+    format!(
+        "{:04}-{:02}-{:02}",
+        now.year(),
+        u8::from(now.month()),
+        now.day()
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1468,7 +1496,7 @@ async fn push_one_file(
     collection_id: String,
     file: NoteFileMeta,
     existing: Option<E2eeObjectMapEntry>,
-    namespace: HashSet<String>,
+    namespace: Arc<HashSet<String>>,
     is_local_move: bool,
 ) -> Result<PushOutcome, String> {
     let filename = file.name.clone();
@@ -1599,7 +1627,10 @@ async fn resolve_delete_conflict(
         Some(k) => k,
         None => return Ok(None),
     };
-    let ct = http.get_blob(&current_blob_key).await.map_err(http_err_to_string)?;
+    let ct = http
+        .get_blob(&current_blob_key)
+        .await
+        .map_err(http_err_to_string)?;
     let plain = e2ee::aes_gcm_decrypt(&vault_key, &ct).map_err(e2ee_err_to_string)?;
     let note = e2ee::unpack_note(&plain).map_err(e2ee_err_to_string)?;
     let hash = hash_sha256(&note.content);
@@ -1615,6 +1646,56 @@ async fn resolve_delete_conflict(
         size_bytes: Some(note.content.as_bytes().len() as u64),
     };
     Ok(Some((note.path, note.content, hash, entry, modified_at)))
+}
+
+async fn push_delete_one(
+    http: Arc<E2eeClient>,
+    vault_key: Arc<[u8; KEY_BYTES]>,
+    collection_id: String,
+    filename: String,
+    entry: E2eeObjectMapEntry,
+) -> Option<(String, DeletePushResult)> {
+    match http
+        .delete_object(&collection_id, &entry.object_id, entry.version)
+        .await
+    {
+        Ok(DeleteResult::Ok(ok)) => Some((filename, DeletePushResult::Confirmed(ok.change_seq))),
+        Ok(DeleteResult::Conflict(c)) => {
+            match resolve_delete_conflict(http, vault_key, &filename, c).await {
+                Ok(Some((
+                    restored_filename,
+                    restored_content,
+                    restored_hash,
+                    mut restored_entry,
+                    modified_at,
+                ))) => {
+                    restored_entry.object_id = entry.object_id.clone();
+                    Some((
+                        filename,
+                        DeletePushResult::RestoredAs {
+                            filename: restored_filename,
+                            content: restored_content,
+                            hash: restored_hash,
+                            entry: restored_entry,
+                            modified_at,
+                        },
+                    ))
+                }
+                Ok(None) => {
+                    eprintln!("[e2ee] delete 409 missing currentBlobKey for {filename}");
+                    None
+                }
+                Err(e) => {
+                    eprintln!("[e2ee] delete-conflict restore failed for {filename}: {e}");
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("[e2ee] delete failed for {filename}: {e}");
+            None
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1670,6 +1751,7 @@ pub async fn run_push(
     for k in effective_map.keys() {
         namespace.insert(k.clone());
     }
+    let namespace = Arc::new(namespace);
 
     // Spawn push workers behind a semaphore. Each returns an outcome we
     // merge into the shared state below.
@@ -1736,9 +1818,12 @@ pub async fn run_push(
                         next.object_map.insert(k, v);
                     }
                     next.max_version = next.max_version.max(max_now);
-                    if let Err(e) =
-                        state::persist(notes_root_path, &next.object_map, next.max_version, &next.collection_id)
-                    {
+                    if let Err(e) = state::persist(
+                        notes_root_path,
+                        &next.object_map,
+                        next.max_version,
+                        &next.collection_id,
+                    ) {
                         eprintln!("[e2ee] push checkpoint persist failed: {e}");
                     }
                     since_ckpt = 0;
@@ -1765,48 +1850,37 @@ pub async fn run_push(
             next.object_map.insert(k, v);
         }
         next.max_version = next.max_version.max(max_tail);
-        if let Err(e) = state::persist(notes_root_path, &next.object_map, next.max_version, &next.collection_id) {
+        if let Err(e) = state::persist(
+            notes_root_path,
+            &next.object_map,
+            next.max_version,
+            &next.collection_id,
+        ) {
             eprintln!("[e2ee] push final checkpoint persist failed: {e}");
         }
     }
 
-    // Push deletes serially. The TS code does the same — delete volume is
-    // typically tiny and serial keeps the 409 → restore path simple.
+    // Push deletes through the same bounded worker pool as uploads. A folder
+    // delete can yield hundreds of independent server tombstones; only the
+    // rare 409 restore path does per-file follow-up work.
     let mut delete_results: Vec<(String, DeletePushResult)> = Vec::new();
+    let delete_semaphore = Arc::new(Semaphore::new(PUSH_CONCURRENCY));
+    let mut delete_set: JoinSet<Option<(String, DeletePushResult)>> = JoinSet::new();
     for (filename, entry) in plan.deletes {
-        let res = http
-            .delete_object(&state_cell.collection_id, &entry.object_id, entry.version)
-            .await;
-        match res {
-            Ok(DeleteResult::Ok(ok)) => {
-                delete_results.push((filename, DeletePushResult::Confirmed(ok.change_seq)));
-            }
-            Ok(DeleteResult::Conflict(c)) => {
-                match resolve_delete_conflict(http.clone(), vault_key.clone(), &filename, c).await {
-                    Ok(Some((restored_filename, restored_content, restored_hash, mut restored_entry, modified_at))) => {
-                        restored_entry.object_id = entry.object_id.clone();
-                        delete_results.push((
-                            filename,
-                            DeletePushResult::RestoredAs {
-                                filename: restored_filename,
-                                content: restored_content,
-                                hash: restored_hash,
-                                entry: restored_entry,
-                                modified_at,
-                            },
-                        ));
-                    }
-                    Ok(None) => {
-                        eprintln!("[e2ee] delete 409 missing currentBlobKey for {filename}");
-                    }
-                    Err(e) => {
-                        eprintln!("[e2ee] delete-conflict restore failed for {filename}: {e}");
-                    }
-                }
-            }
-            Err(e) => {
-                eprintln!("[e2ee] delete failed for {filename}: {e}");
-            }
+        let http = http.clone();
+        let vault_key = vault_key.clone();
+        let cid = state_cell.collection_id.clone();
+        let permit_sem = delete_semaphore.clone();
+        delete_set.spawn(async move {
+            let _permit = permit_sem.acquire_owned().await.expect("semaphore closed");
+            push_delete_one(http, vault_key, cid, filename, entry).await
+        });
+    }
+    while let Some(joined) = delete_set.join_next().await {
+        match joined {
+            Ok(Some(result)) => delete_results.push(result),
+            Ok(None) => {}
+            Err(e) => eprintln!("[e2ee] delete task panicked: {e}"),
         }
     }
 
@@ -1856,7 +1930,13 @@ pub async fn run_push(
                     timestamps.insert(filename.clone(), ts);
                 }
             }
-            PushOutcome::Wrote { filename, entry, modified_at, change_seq, peer_resolved } => {
+            PushOutcome::Wrote {
+                filename,
+                entry,
+                modified_at,
+                change_seq,
+                peer_resolved,
+            } => {
                 uploaded += 1;
                 if entry.version > new_max_version {
                     new_max_version = entry.version;
@@ -2017,7 +2097,10 @@ pub async fn run_push(
     }
 
     // Apply file writes + deletes + mtime stamps in one batched call.
-    if !updates.is_empty() || !deletes_to_apply.is_empty() || !conflict_writes.is_empty() || !timestamps.is_empty()
+    if !updates.is_empty()
+        || !deletes_to_apply.is_empty()
+        || !conflict_writes.is_empty()
+        || !timestamps.is_empty()
     {
         let apply_input = V2SyncApplyInput {
             update: updates,
@@ -2037,7 +2120,7 @@ pub async fn run_push(
         next.object_map.insert(filename.clone(), entry.clone());
     }
     next.max_version = next.max_version.max(new_max);
-    state::persist(notes_root_path, &next.object_map, next.max_version, &next.collection_id)
+    persist_connected_state_if_changed(notes_root_path, state_cell, &next)
         .map_err(SyncErrorKind::Io)?;
 
     Ok((
@@ -2077,12 +2160,13 @@ enum DeletePushResult {
 /// the batched post-loop apply, so we skip them here.
 fn checkpointable_upsert(out: &PushOutcome) -> Option<(String, E2eeObjectMapEntry, u64)> {
     match out {
-        PushOutcome::StampOnly { filename, entry } => {
-            Some((filename.clone(), entry.clone(), 0))
-        }
-        PushOutcome::Wrote { filename, entry, change_seq, .. } => {
-            Some((filename.clone(), entry.clone(), *change_seq))
-        }
+        PushOutcome::StampOnly { filename, entry } => Some((filename.clone(), entry.clone(), 0)),
+        PushOutcome::Wrote {
+            filename,
+            entry,
+            change_seq,
+            ..
+        } => Some((filename.clone(), entry.clone(), *change_seq)),
         _ => None,
     }
 }
@@ -2148,7 +2232,10 @@ fn pick_duplicate_move_losers(
 ) -> Vec<HashFilenameEntry> {
     let from_base = filename_basename(from_filename);
     let mut unique: HashMap<String, HashFilenameEntry> = HashMap::new();
-    for src in [push_h2f.get(hash), pull_h2f.get(hash)].into_iter().flatten() {
+    for src in [push_h2f.get(hash), pull_h2f.get(hash)]
+        .into_iter()
+        .flatten()
+    {
         for cand in src {
             if cand.filename == from_filename {
                 continue;
@@ -2198,9 +2285,7 @@ async fn delete_synced_filename(
     {
         Ok(DeleteResult::Ok(ok)) => ok.change_seq,
         Ok(DeleteResult::Conflict(_)) => {
-            eprintln!(
-                "[e2ee] duplicate-move delete refused (409) for {filename}; leaving alone"
-            );
+            eprintln!("[e2ee] duplicate-move delete refused (409) for {filename}; leaving alone");
             return Ok(false);
         }
         Err(e) => {
@@ -2224,8 +2309,13 @@ async fn delete_synced_filename(
     if change_seq > state.max_version {
         state.max_version = change_seq;
     }
-    state::persist(notes_root_path, &state.object_map, state.max_version, &state.collection_id)
-        .map_err(SyncErrorKind::Io)?;
+    state::persist(
+        notes_root_path,
+        &state.object_map,
+        state.max_version,
+        &state.collection_id,
+    )
+    .map_err(SyncErrorKind::Io)?;
     Ok(true)
 }
 
@@ -2234,9 +2324,9 @@ async fn delete_synced_filename(
 /// content was deleted on one side and re-created with the same hash on
 /// the other. Mirrors the TS logic in `runFullSync` (lines 1536–1575).
 fn derive_renames(
-    push_deleted_hashes: &HashMap<String, String>,   // hash → from filename
+    push_deleted_hashes: &HashMap<String, String>, // hash → from filename
     pull_deleted_hashes: &HashMap<String, String>,
-    push_created_hashes: &HashMap<String, String>,   // hash → to filename
+    push_created_hashes: &HashMap<String, String>, // hash → to filename
     pull_created_hashes: &HashMap<String, String>,
 ) -> Vec<RenamePair> {
     let mut renamed = Vec::new();
@@ -2252,9 +2342,7 @@ fn derive_renames(
             .get(hash)
             .or_else(|| pull_created_hashes.get(hash));
         if let Some(to) = to_filename {
-            if to != from_filename
-                && e2ee::is_rename_match(hash, hash)
-            {
+            if to != from_filename && e2ee::is_rename_match(hash, hash) {
                 renamed.push(RenamePair {
                     from_id: filename_to_id(from_filename),
                     to_id: filename_to_id(to),
@@ -2282,10 +2370,8 @@ fn combine_summaries(
 
     // Renames replace a (delete + create) pair in the per-id lists so the
     // UI doesn't show ghost deletes for the renamed file's old id.
-    let renamed_from: HashSet<String> =
-        push.renamed.iter().map(|r| r.from_id.clone()).collect();
-    let renamed_to: HashSet<String> =
-        push.renamed.iter().map(|r| r.to_id.clone()).collect();
+    let renamed_from: HashSet<String> = push.renamed.iter().map(|r| r.from_id.clone()).collect();
+    let renamed_to: HashSet<String> = push.renamed.iter().map(|r| r.to_id.clone()).collect();
     let dup_deleted: HashSet<String> = dup.deleted_ids.iter().cloned().collect();
 
     // Duplicate-move losers must not appear as "updated" anywhere — we
@@ -2464,11 +2550,10 @@ async fn reconcile_empty_map(
             Some(_) => {
                 // Local file present — read its content to compare.
                 let path = notes_root_path.join(&target_name);
-                let local_content = tokio::task::spawn_blocking(move || {
-                    std::fs::read_to_string(&path).ok()
-                })
-                .await
-                .map_err(task_join_err)?;
+                let local_content =
+                    tokio::task::spawn_blocking(move || std::fs::read_to_string(&path).ok())
+                        .await
+                        .map_err(task_join_err)?;
                 match local_content {
                     Some(content) if hash_sha256(&content) == note.hash => {
                         // Identical content — stamp the map so push fast-paths
@@ -2494,10 +2579,7 @@ async fn reconcile_empty_map(
                         // from the REMOTE object_id (every client sees the same
                         // remote object, so all clients mint the identical copy
                         // name and converge — see collision_conflict_filename).
-                        let copy_name = collision_conflict_filename(
-                            &target_name,
-                            &note.object_id,
-                        );
+                        let copy_name = collision_conflict_filename(&target_name, &note.object_id);
                         // Write the local edits to the conflict copy.
                         let local_hash = hash_sha256(&content);
                         updates.push(V2IncomingUpdate {
@@ -2564,7 +2646,7 @@ async fn reconcile_empty_map(
         next.object_map.insert(filename, entry);
     }
     next.max_version = next.max_version.max(new_max_version);
-    state::persist(notes_root_path, &next.object_map, next.max_version, &next.collection_id)
+    persist_connected_state_if_changed(notes_root_path, state_cell, &next)
         .map_err(SyncErrorKind::Io)?;
 
     // Surface adoptions as real downloads. Without this the empty-map
@@ -2615,7 +2697,10 @@ pub async fn run_sync(
                 // Reconcile failure must NOT silently fall through to push
                 // — that's the exact data-duplication path we're guarding
                 // against. Surface the error and let the user retry.
-                return Err(SyncErrorKind::Io(format!("reconcile failed: {}", e.message())));
+                return Err(SyncErrorKind::Io(format!(
+                    "reconcile failed: {}",
+                    e.message()
+                )));
             }
         }
     }
@@ -2628,17 +2713,21 @@ pub async fn run_sync(
 
     let (push_summary, after_push) =
         run_push(&working, notes_root_path, progress, pre_write).await?;
-    let (pull_summary, after_pull) =
-        run_pull(&after_push, notes_root_path, pre_push_max, progress, pre_write).await?;
+    let (pull_summary, after_pull) = run_pull(
+        &after_push,
+        notes_root_path,
+        pre_push_max,
+        progress,
+        pre_write,
+    )
+    .await?;
     working = after_pull;
 
     // Concurrent-move dedup runs BEFORE rename detection so any losers
     // it deletes don't get paired by `derive_renames` as a phantom rename
     // (the loser's filename would otherwise appear in `created_hashes`).
-    let all_deleted_hashes = union_deleted_hashes(
-        &push_summary.deleted_hashes,
-        &pull_summary.deleted_hashes,
-    );
+    let all_deleted_hashes =
+        union_deleted_hashes(&push_summary.deleted_hashes, &pull_summary.deleted_hashes);
     let dup_resolution = resolve_concurrent_move_duplicates(
         &mut working,
         notes_root_path,
@@ -2776,10 +2865,38 @@ impl From<SyncErrorKind> for String {
     }
 }
 
+fn connected_state_persisted_fields_changed(
+    before: &ConnectedState,
+    after: &ConnectedState,
+) -> bool {
+    before.collection_id != after.collection_id
+        || before.max_version != after.max_version
+        || before.object_map != after.object_map
+}
+
+fn persist_connected_state_if_changed(
+    notes_root: &Path,
+    before: &ConnectedState,
+    after: &ConnectedState,
+) -> Result<(), String> {
+    if !connected_state_persisted_fields_changed(before, after) {
+        return Ok(());
+    }
+    state::persist(
+        notes_root,
+        &after.object_map,
+        after.max_version,
+        &after.collection_id,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    use wiremock::matchers::{method, path_regex, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     // ── Relocated desktop unit tests (the PARITY ORACLE) ─────────────────
     //
@@ -2805,6 +2922,196 @@ mod tests {
             created_at: "2026-05-13T00:00:00.000Z".to_owned(),
             updated_at: "2026-05-13T00:00:00.000Z".to_owned(),
         }
+    }
+
+    fn state_with_deleted_objects(base_url: String, count: usize) -> ConnectedState {
+        let mut object_map = HashMap::new();
+        for i in 0..count {
+            object_map.insert(
+                format!("deleted-{i:05}.md"),
+                E2eeObjectMapEntry {
+                    object_id: format!("obj-{i:05}"),
+                    version: 1,
+                    blob_key: format!("blob-{i:05}"),
+                    hash: Some(format!("hash-{i:05}")),
+                    mtime_ms: Some(1_700_000_000_000 + i as i64),
+                    size_bytes: Some(10),
+                },
+            );
+        }
+        ConnectedState {
+            base_url,
+            token: "test-token".to_owned(),
+            user_id: "u1".to_owned(),
+            collection_id: "c1".to_owned(),
+            vault_key: [0; KEY_BYTES],
+            object_map,
+            max_version: 1,
+        }
+    }
+
+    async fn mount_delete_mock(server: &MockServer, count: usize, delay: Option<Duration>) {
+        let mut response = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": {
+                "id": "deleted",
+                "version": "2",
+                "change_seq": "9",
+                "deleted": true
+            },
+            "collectionVersion": 9
+        }));
+        if let Some(delay) = delay {
+            response = response.set_delay(delay);
+        }
+        Mock::given(method("DELETE"))
+            .and(path_regex(r"^/api/collections/c1/objects/obj-\d{5}$"))
+            .and(query_param("version", "1"))
+            .respond_with(response)
+            .expect(count as u64)
+            .mount(server)
+            .await;
+    }
+
+    #[test]
+    fn persist_connected_state_guard_skips_unchanged_state() {
+        let root = temp_root();
+        let before = state_with_deleted_objects("http://example.test".to_owned(), 3);
+        let after = before.clone();
+
+        persist_connected_state_if_changed(&root, &before, &after).unwrap();
+
+        assert!(!state::state_file_path(&root).exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn persist_connected_state_guard_writes_changed_state() {
+        let root = temp_root();
+        let before = state_with_deleted_objects("http://example.test".to_owned(), 3);
+        let mut after = before.clone();
+        after.max_version += 1;
+
+        persist_connected_state_if_changed(&root, &before, &after).unwrap();
+
+        let loaded = state::load(&root);
+        assert_eq!(loaded.max_version, after.max_version);
+        assert_eq!(loaded.object_map, after.object_map);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    #[ignore]
+    fn connected_state_persist_guard_bench() {
+        let persist_root = temp_root();
+        let guard_root = temp_root();
+        let before = state_with_deleted_objects("http://example.test".to_owned(), 5_000);
+        let after = before.clone();
+
+        state::persist(
+            &persist_root,
+            &before.object_map,
+            before.max_version,
+            &before.collection_id,
+        )
+        .unwrap();
+
+        let start = Instant::now();
+        for _ in 0..100 {
+            state::persist(
+                &persist_root,
+                &before.object_map,
+                before.max_version,
+                &before.collection_id,
+            )
+            .unwrap();
+        }
+        let state_persist_skip = start.elapsed();
+
+        let start = Instant::now();
+        for _ in 0..100 {
+            persist_connected_state_if_changed(&guard_root, &before, &after).unwrap();
+        }
+        let guard_skip = start.elapsed();
+
+        println!("state::persist unchanged skip x100 = {state_persist_skip:?}");
+        println!("connected-state guard skip x100 = {guard_skip:?}");
+
+        std::fs::remove_dir_all(&persist_root).ok();
+        std::fs::remove_dir_all(&guard_root).ok();
+    }
+
+    #[tokio::test]
+    async fn run_push_deletes_missing_local_files() {
+        let server = MockServer::start().await;
+        let delete_count = 8;
+        mount_delete_mock(&server, delete_count, None).await;
+
+        let root = temp_root();
+        let state = state_with_deleted_objects(server.uri(), delete_count);
+        let progress = |_p: SyncProgress| {};
+        let pre_write = |_f: &str| {};
+
+        let (summary, next) = run_push(&state, &root, &progress, &pre_write)
+            .await
+            .unwrap();
+
+        assert_eq!(summary.deleted, delete_count as u32);
+        assert_eq!(summary.deleted_ids.len(), delete_count);
+        assert!(next.object_map.is_empty());
+        assert_eq!(next.max_version, 9);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    #[ignore = "perf bench; run with --ignored --nocapture"]
+    async fn run_push_parallel_delete_bench() {
+        let server = MockServer::start().await;
+        let delete_count = 16;
+        mount_delete_mock(&server, delete_count, Some(Duration::from_millis(50))).await;
+
+        let root = temp_root();
+        let state = state_with_deleted_objects(server.uri(), delete_count);
+        let progress = |_p: SyncProgress| {};
+        let pre_write = |_f: &str| {};
+
+        let started = Instant::now();
+        let (summary, _next) = run_push(&state, &root, &progress, &pre_write)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(summary.deleted, delete_count as u32);
+        println!(
+            "parallel delete bench: {delete_count} deletes with 50ms server delay finished in {:?}",
+            elapsed
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[ignore = "perf bench; run with --ignored --nocapture"]
+    fn push_namespace_clone_bench() {
+        let namespace: HashSet<String> = (0..5_000)
+            .map(|i| format!("folder-{}/note-{:05}.md", i % 100, i))
+            .collect();
+
+        let start = std::time::Instant::now();
+        for _ in 0..5_000 {
+            std::hint::black_box(namespace.clone());
+        }
+        let deep_clone = start.elapsed();
+
+        let namespace = Arc::new(namespace);
+        let start = std::time::Instant::now();
+        for _ in 0..5_000 {
+            std::hint::black_box(namespace.clone());
+        }
+        let arc_clone = start.elapsed();
+
+        println!(
+            "push namespace clone bench: HashSet::clone x5000 = {:?}; Arc::clone x5000 = {:?}",
+            deep_clone, arc_clone
+        );
     }
 
     #[test]
@@ -2912,7 +3219,12 @@ mod tests {
         }
     }
 
-    fn map_entry(version: u64, hash: Option<&str>, mtime: Option<i64>, size: Option<u64>) -> E2eeObjectMapEntry {
+    fn map_entry(
+        version: u64,
+        hash: Option<&str>,
+        mtime: Option<i64>,
+        size: Option<u64>,
+    ) -> E2eeObjectMapEntry {
         E2eeObjectMapEntry {
             object_id: "o".into(),
             version,
@@ -2974,7 +3286,12 @@ mod tests {
         push_deleted.insert("h1".to_owned(), "old.md".to_owned());
         let mut pull_created = HashMap::new();
         pull_created.insert("h1".to_owned(), "new.md".to_owned());
-        let r = derive_renames(&push_deleted, &HashMap::new(), &HashMap::new(), &pull_created);
+        let r = derive_renames(
+            &push_deleted,
+            &HashMap::new(),
+            &HashMap::new(),
+            &pull_created,
+        );
         assert_eq!(r.len(), 1);
         assert_eq!(r[0].from_id, "old");
         assert_eq!(r[0].to_id, "new");
@@ -2984,7 +3301,12 @@ mod tests {
     fn derive_renames_skips_when_no_match() {
         let mut push_deleted = HashMap::new();
         push_deleted.insert("h-only-delete".to_owned(), "gone.md".to_owned());
-        let r = derive_renames(&push_deleted, &HashMap::new(), &HashMap::new(), &HashMap::new());
+        let r = derive_renames(
+            &push_deleted,
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::new(),
+        );
         assert!(r.is_empty());
     }
 
@@ -3029,7 +3351,10 @@ mod tests {
         let folded = fold_reconcile_summary(combined, reconcile);
         assert_eq!(folded.downloaded, 1);
         assert_eq!(folded.updated_ids, vec!["editor roundtrip".to_string()]);
-        assert_eq!(folded.peer_updated_ids, vec!["editor roundtrip".to_string()]);
+        assert_eq!(
+            folded.peer_updated_ids,
+            vec!["editor roundtrip".to_string()]
+        );
     }
 
     #[test]
@@ -3103,9 +3428,15 @@ mod tests {
         };
         let combined = combine_summaries(push, pull, Vec::new(), dup);
         assert_eq!(combined.updated_ids, vec!["FolderB/contested".to_string()]);
-        assert_eq!(combined.peer_updated_ids, vec!["FolderB/contested".to_string()]);
+        assert_eq!(
+            combined.peer_updated_ids,
+            vec!["FolderB/contested".to_string()]
+        );
         assert_eq!(combined.deleted_ids, vec!["FolderA/contested".to_string()]);
-        assert_eq!(combined.peer_deleted_ids, vec!["FolderA/contested".to_string()]);
+        assert_eq!(
+            combined.peer_deleted_ids,
+            vec!["FolderA/contested".to_string()]
+        );
         assert_eq!(combined.conflicts, 1);
         assert_eq!(combined.deleted, 1);
     }
@@ -3217,7 +3548,10 @@ mod tests {
         map.insert("grocery.md".to_owned(), simple_entry());
         let local = vec![nfm("Lists/grocery.md")];
         let pairings = pair_local_moved_objects(&local, &map);
-        assert_eq!(pairings.get("Lists/grocery.md").map(String::as_str), Some("grocery.md"));
+        assert_eq!(
+            pairings.get("Lists/grocery.md").map(String::as_str),
+            Some("grocery.md")
+        );
         assert_eq!(pairings.len(), 1);
     }
 
@@ -3406,7 +3740,8 @@ mod tests {
         let root = temp_root();
         let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let seen2 = seen.clone();
-        let hook: Box<PreWriteFn> = Box::new(move |f: &str| seen2.lock().unwrap().push(f.to_owned()));
+        let hook: Box<PreWriteFn> =
+            Box::new(move |f: &str| seen2.lock().unwrap().push(f.to_owned()));
         apply_delta(
             &root,
             hook.as_ref(),
@@ -3475,7 +3810,10 @@ mod tests {
     // the other download is parked at a deterministic conflict copy.
     #[test]
     fn collision_both_in_batch_parks_loser() {
-        let dl = vec![dnote("obj-bbb", "Welcome.md"), dnote("obj-aaa", "welcome.md")];
+        let dl = vec![
+            dnote("obj-bbb", "Welcome.md"),
+            dnote("obj-aaa", "welcome.md"),
+        ];
         let map = HashMap::new();
         let plan = resolve_pull_collisions(&dl, &map, &HashSet::new());
         // obj-aaa < obj-bbb → idx 1 (welcome.md) wins, idx 0 is parked.
@@ -3517,7 +3855,10 @@ mod tests {
         let mut map = HashMap::new();
         map.insert("Welcome.md".to_owned(), map_entry_oid("obj-bbb"));
         let plan = resolve_pull_collisions(&dl, &map, &HashSet::new());
-        assert!(plan.download_overrides.is_empty(), "winner download keeps its name");
+        assert!(
+            plan.download_overrides.is_empty(),
+            "winner download keeps its name"
+        );
         assert_eq!(plan.map_renames.len(), 1);
         let mv = &plan.map_renames[0];
         assert_eq!(mv.old_filename, "Welcome.md");
@@ -3544,7 +3885,10 @@ mod tests {
     #[test]
     fn collision_is_idempotent_under_winner_edit() {
         let map = HashMap::new();
-        let dl1 = vec![dnote("obj-aaa", "welcome.md"), dnote("obj-bbb", "Welcome.md")];
+        let dl1 = vec![
+            dnote("obj-aaa", "welcome.md"),
+            dnote("obj-bbb", "Welcome.md"),
+        ];
         let plan1 = resolve_pull_collisions(&dl1, &map, &HashSet::new());
 
         // Simulate a later cycle where the winner (obj-aaa) was edited: bump
@@ -3570,7 +3914,10 @@ mod tests {
     #[test]
     fn collision_loser_name_is_client_independent() {
         // Client X: both objects arrive in one batch.
-        let dl_x = vec![dnote("obj-aaa", "welcome.md"), dnote("obj-bbb", "Welcome.md")];
+        let dl_x = vec![
+            dnote("obj-aaa", "welcome.md"),
+            dnote("obj-bbb", "Welcome.md"),
+        ];
         let plan_x = resolve_pull_collisions(&dl_x, &HashMap::new(), &HashSet::new());
 
         // Client Y: the winner is already on disk (map-only); only the loser

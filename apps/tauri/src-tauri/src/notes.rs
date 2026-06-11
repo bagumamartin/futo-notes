@@ -22,9 +22,11 @@
 //! (`futo-notes-sync`) already does.
 
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use rayon::prelude::*;
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
@@ -52,6 +54,13 @@ pub struct NoteMeta {
     pub tags: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteBody {
+    pub id: String,
+    pub body: String,
+}
+
 impl From<model::NoteMetadata> for NoteMeta {
     fn from(m: model::NoteMetadata) -> Self {
         NoteMeta {
@@ -73,7 +82,10 @@ impl From<model::NoteMetadata> for NoteMeta {
 pub async fn notes_scan(app: AppHandle) -> Result<Vec<NoteMeta>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = notes_root(&app)?;
-        Ok(model::scan_notes(&base).into_iter().map(Into::into).collect())
+        Ok(model::scan_notes(&base)
+            .into_iter()
+            .map(Into::into)
+            .collect())
     })
     .await
     .map_err(task_join_err)?
@@ -101,12 +113,54 @@ pub async fn notes_read(app: AppHandle, id: String) -> Result<String, String> {
     .map_err(task_join_err)?
 }
 
+fn notes_read_many_impl(base: &Path, ids: Vec<String>) -> Vec<NoteBody> {
+    ids.into_par_iter()
+        .map(|id| NoteBody {
+            body: model::read_note(base, &id),
+            id,
+        })
+        .collect()
+}
+
+/// Read multiple note bodies in one IPC. Missing/unreadable notes return an
+/// empty body for parity with `notes_read` / model::read_note.
+#[tauri::command]
+pub async fn notes_read_many(app: AppHandle, ids: Vec<String>) -> Result<Vec<NoteBody>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let base = notes_root(&app)?;
+        Ok(notes_read_many_impl(&base, ids))
+    })
+    .await
+    .map_err(task_join_err)?
+}
+
 /// Whether a note exists on disk.
 #[tauri::command]
 pub async fn notes_exists(app: AppHandle, id: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = notes_root(&app)?;
         Ok(model::note_exists(&base, &id))
+    })
+    .await
+    .map_err(task_join_err)?
+}
+
+fn notes_mtime_impl(base: &Path, id: &str) -> Result<Option<i64>, String> {
+    let path = safe_note_path(base, id)?;
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => Ok(Some(futo_notes_core::files::file_mtime_ms(&meta))),
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(io_err_to_string(err)),
+    }
+}
+
+/// Metadata-only mtime lookup for one note (`null` if missing).
+#[tauri::command]
+pub async fn notes_mtime(app: AppHandle, id: String) -> Result<Option<i64>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let base = notes_root(&app)?;
+        notes_mtime_impl(&base, &id)
     })
     .await
     .map_err(task_join_err)?
@@ -452,7 +506,8 @@ mod tests {
         let id = notes_create_impl(&base, &suppressed, "Hello", "").expect("create");
         assert_eq!(id, "Hello");
 
-        let mtime = notes_write_impl(&base, &suppressed, &id, "#tag\nbody text", None).expect("write");
+        let mtime =
+            notes_write_impl(&base, &suppressed, &id, "#tag\nbody text", None).expect("write");
         assert!(mtime > 0);
 
         assert_eq!(model::read_note(&base, &id), "#tag\nbody text");
@@ -476,8 +531,68 @@ mod tests {
         let base = temp_notes_dir();
         let suppressed = empty_suppressed();
         notes_create_impl(&base, &suppressed, "n", "").unwrap();
-        let mtime = notes_write_impl(&base, &suppressed, "n", "x", Some(1_700_000_000_000)).unwrap();
+        let mtime =
+            notes_write_impl(&base, &suppressed, "n", "x", Some(1_700_000_000_000)).unwrap();
         assert_eq!(mtime, 1_700_000_000_000);
+        cleanup_temp_dir(&base);
+    }
+
+    #[test]
+    fn mtime_returns_single_note_mtime_or_none() {
+        let base = temp_notes_dir();
+        let suppressed = empty_suppressed();
+        notes_write_impl(
+            &base,
+            &suppressed,
+            "timed",
+            "content",
+            Some(1_700_000_000_000),
+        )
+        .unwrap();
+
+        assert_eq!(
+            notes_mtime_impl(&base, "timed").unwrap(),
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(notes_mtime_impl(&base, "missing").unwrap(), None);
+
+        cleanup_temp_dir(&base);
+    }
+
+    #[test]
+    fn read_many_returns_bodies_in_request_order() {
+        let base = temp_notes_dir();
+        let suppressed = empty_suppressed();
+        notes_write_impl(&base, &suppressed, "alpha", "first", None).unwrap();
+        notes_write_impl(&base, &suppressed, "Folder/beta", "second", None).unwrap();
+
+        let bodies = notes_read_many_impl(
+            &base,
+            vec![
+                "Folder/beta".to_string(),
+                "missing".to_string(),
+                "alpha".to_string(),
+            ],
+        );
+
+        assert_eq!(
+            bodies,
+            vec![
+                NoteBody {
+                    id: "Folder/beta".to_string(),
+                    body: "second".to_string(),
+                },
+                NoteBody {
+                    id: "missing".to_string(),
+                    body: String::new(),
+                },
+                NoteBody {
+                    id: "alpha".to_string(),
+                    body: "first".to_string(),
+                },
+            ]
+        );
+
         cleanup_temp_dir(&base);
     }
 

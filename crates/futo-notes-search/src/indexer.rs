@@ -25,7 +25,7 @@ use futo_notes_core::search::{build_embedding_text, chunk_content_with_target};
 use futo_notes_inference::{tokenize_only_query, SpladeDocEncoder, SpladeSparseVec};
 
 use crate::splade_scorer::{dedupe_by_note, WeightedSpladeQuery};
-use crate::tantivy_indices::TantivyIndices;
+use crate::tantivy_indices::{TantivyIndices, TantivyReadHandle};
 use crate::{
     KeywordStatus, SearchHit, SearchStatus, SpladeModelVariant, StatusObserver,
     DEFAULT_PER_INDEX_TOPK,
@@ -97,6 +97,10 @@ const SPLADE_BATCH_SIZE: usize = 16;
 /// Inter-batch yield. Small enough not to noticeably slow the backfill,
 /// large enough to give the OS scheduler a chance to switch context.
 const INTER_BATCH_YIELD: Duration = Duration::from_millis(5);
+/// Startup BM25 reconcile already reads new/changed note bodies. Keep a bounded
+/// handoff cache so SPLADE backfill can avoid immediately re-reading the same
+/// small/medium bodies, without retaining unbounded multi-MB vault content.
+const RECONCILE_BODY_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 
 /// On-disk sidecar that tracks the last successfully-encoded mtime per note.
 /// Sibling to the Tantivy index dirs in `<app_data_dir>/search/`. Used to
@@ -177,6 +181,78 @@ impl Progress {
     }
 }
 
+struct CachedNoteBody {
+    body: String,
+    mtime_ms: i64,
+    bytes: usize,
+}
+
+struct ReconcileBodyCache {
+    map: HashMap<String, CachedNoteBody>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl Default for ReconcileBodyCache {
+    fn default() -> Self {
+        Self::with_max_bytes(RECONCILE_BODY_CACHE_MAX_BYTES)
+    }
+}
+
+impl ReconcileBodyCache {
+    fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn insert(&mut self, note_id: String, body: String, mtime_ms: i64) {
+        let bytes = body.len();
+        if bytes > self.max_bytes {
+            return;
+        }
+        if let Some(previous) = self.map.remove(&note_id) {
+            self.bytes = self.bytes.saturating_sub(previous.bytes);
+        }
+        if self.bytes.saturating_add(bytes) > self.max_bytes {
+            return;
+        }
+        self.bytes += bytes;
+        self.map.insert(
+            note_id,
+            CachedNoteBody {
+                body,
+                mtime_ms,
+                bytes,
+            },
+        );
+    }
+
+    fn take_matching(&mut self, note_id: &str, mtime_ms: i64) -> Option<String> {
+        let cached = self.map.remove(note_id)?;
+        self.bytes = self.bytes.saturating_sub(cached.bytes);
+        if cached.mtime_ms == mtime_ms {
+            Some(cached.body)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+#[derive(Default)]
+struct Bm25ReconcileResult {
+    #[allow(dead_code)]
+    reindexed: u32,
+    body_cache: ReconcileBodyCache,
+}
+
 #[derive(Debug)]
 pub enum IndexerMsg {
     /// A note was added or modified at this relative path (under notes_root).
@@ -193,7 +269,7 @@ pub enum IndexerMsg {
 /// queries don't need the writer lock.
 #[derive(Clone)]
 pub struct IndexerHandle {
-    indices: Arc<Mutex<TantivyIndices>>,
+    read: TantivyReadHandle,
     status: Arc<Mutex<SearchStatus>>,
     /// Query-time WordPiece tokenizer path (the inference-free query encoder).
     /// `None` when no SPLADE tokenizer was configured.
@@ -226,14 +302,8 @@ impl IndexerHandle {
         if trimmed.is_empty() {
             return Ok(vec![]);
         }
-        let indices = self.indices.lock().map_err(|_| "index mutex poisoned".to_string())?;
-
-        let bm25 = indices.search_bm25(trimmed, DEFAULT_PER_INDEX_TOPK)?;
-        let status = self
-            .status
-            .lock()
-            .map(|s| s.clone())
-            .unwrap_or_default();
+        let bm25 = self.read.search_bm25(trimmed, DEFAULT_PER_INDEX_TOPK)?;
+        let status = self.status.lock().map(|s| s.clone()).unwrap_or_default();
 
         if !status.splade.ready {
             let mut out = Vec::with_capacity(bm25.len().min(limit));
@@ -264,7 +334,7 @@ impl IndexerHandle {
                 return Ok(out);
             }
         };
-        let splade = search_splade(&indices, &tokenizer, trimmed, DEFAULT_PER_INDEX_TOPK)?;
+        let splade = search_splade(&self.read, &tokenizer, trimmed, DEFAULT_PER_INDEX_TOPK)?;
         // rrf_fuse takes (String, f64); upgrade the f32 scores at the boundary.
         let bm25_64: Vec<(String, f64)> =
             bm25.iter().map(|(s, v)| (s.clone(), *v as f64)).collect();
@@ -284,13 +354,13 @@ impl IndexerHandle {
 }
 
 fn search_splade(
-    indices: &TantivyIndices,
+    read: &TantivyReadHandle,
     tokenizer: &Tokenizer,
     query: &str,
     k: usize,
 ) -> Result<Vec<(String, f32)>, String> {
-    let sparse = tokenize_only_query(tokenizer, query)
-        .map_err(|e| format!("tokenize_only_query: {e}"))?;
+    let sparse =
+        tokenize_only_query(tokenizer, query).map_err(|e| format!("tokenize_only_query: {e}"))?;
     if sparse.indices.is_empty() {
         return Ok(vec![]);
     }
@@ -299,18 +369,16 @@ fn search_splade(
         .into_iter()
         .zip(sparse.values.into_iter())
         .collect();
-    let q = WeightedSpladeQuery::new(indices.splade_schema.terms, pairs);
-    let searcher = indices.splade_reader.searcher();
+    let q = WeightedSpladeQuery::new(read.splade_schema.terms, pairs);
+    let searcher = read.splade_reader.searcher();
     let top = searcher
         .search(&q, &TopDocs::with_limit(k * 4).order_by_score())
         .map_err(|e| format!("splade search: {e}"))?;
     let mut hits: Vec<(String, f32)> = Vec::with_capacity(top.len());
     for (score, addr) in top {
-        if let Some(id) = crate::splade_scorer::doc_note_id(
-            &searcher,
-            indices.splade_schema.note_id,
-            addr,
-        ) {
+        if let Some(id) =
+            crate::splade_scorer::doc_note_id(&searcher, read.splade_schema.note_id, addr)
+        {
             hits.push((id, score));
         }
     }
@@ -332,10 +400,11 @@ pub(crate) fn spawn(
     let _ = splade_trace(b"indexer::spawn ENTER\n");
     let indices = TantivyIndices::open(&index_root)?;
     let _ = splade_trace(b"indexer::spawn: TantivyIndices::open OK\n");
+    let read = TantivyReadHandle::from_indices(&indices);
     let indices = Arc::new(Mutex::new(indices));
     let progress = Arc::new(Mutex::new(Progress::load(&index_root)));
     let handle = IndexerHandle {
-        indices: indices.clone(),
+        read,
         status: status.clone(),
         // Cache the tokenizer.json path for query-time use. Loading is
         // deferred to first hybrid query.
@@ -404,7 +473,7 @@ async fn run_loop(
     let _ = splade_trace(b"run_loop: starting phase 1\n");
     // Phase 1: BM25 reconcile in a blocking task. We don't want to hold the
     // tokio runtime through synchronous Tantivy writes.
-    {
+    let reconcile_result = {
         let notes_root = notes_root.clone();
         let indices = indices.clone();
         let progress_arc = progress.clone();
@@ -412,12 +481,13 @@ async fn run_loop(
         let ctx2 = ctx.clone();
         tokio::task::spawn_blocking(move || {
             let _ = splade_trace(b"run_loop: phase 1 spawn_blocking started\n");
-            let _ = reconcile_bm25(&ctx2, &notes_root, &indices, &progress_arc, &status_arc);
+            let result = reconcile_bm25(&ctx2, &notes_root, &indices, &progress_arc, &status_arc);
             let _ = splade_trace(b"run_loop: reconcile_bm25 returned\n");
+            result
         })
         .await
-        .map_err(|e| format!("bm25 join: {e}"))?;
-    }
+        .map_err(|e| format!("bm25 join: {e}"))?
+    };
     let _ = splade_trace(b"run_loop: phase 1 complete, entering phase 2\n");
 
     // Phase 2: SPLADE backfill in a blocking task. Runs to completion or
@@ -430,7 +500,14 @@ async fn run_loop(
         let status_arc = status.clone();
         let ctx2 = ctx.clone();
         tokio::task::spawn_blocking(move || {
-            backfill_splade(&ctx2, &notes_root, &indices, &progress, &status_arc);
+            backfill_splade(
+                &ctx2,
+                &notes_root,
+                &indices,
+                &progress,
+                &status_arc,
+                reconcile_result.body_cache,
+            );
         })
         .await
         .map_err(|e| format!("splade join: {e}"))?;
@@ -479,8 +556,16 @@ async fn run_loop(
                 let status_arc = status.clone();
                 let ctx2 = ctx.clone();
                 tokio::task::spawn_blocking(move || {
-                    let _ = reconcile_bm25(&ctx2, &notes_root, &indices, &progress, &status_arc);
-                    backfill_splade(&ctx2, &notes_root, &indices, &progress, &status_arc);
+                    let result =
+                        reconcile_bm25(&ctx2, &notes_root, &indices, &progress, &status_arc);
+                    backfill_splade(
+                        &ctx2,
+                        &notes_root,
+                        &indices,
+                        &progress,
+                        &status_arc,
+                        result.body_cache,
+                    );
                 })
                 .await
                 .ok();
@@ -502,7 +587,14 @@ async fn run_loop(
                 let status_arc = status.clone();
                 let ctx2 = ctx.clone();
                 tokio::task::spawn_blocking(move || {
-                    apply_pending(&ctx2, &notes_root, &indices, &progress, &status_arc, drained);
+                    apply_pending(
+                        &ctx2,
+                        &notes_root,
+                        &indices,
+                        &progress,
+                        &status_arc,
+                        drained,
+                    );
                 })
                 .await
                 .ok();
@@ -518,6 +610,20 @@ enum ChangeKind {
     Remove,
 }
 
+struct PreparedBm25Upsert {
+    note_id: String,
+    title: String,
+    body: String,
+    tags: String,
+    folder: String,
+    mtime_ms: i64,
+}
+
+enum PreparedPendingChange {
+    Upsert(PreparedBm25Upsert),
+    Remove(String),
+}
+
 fn apply_pending(
     ctx: &Ctx,
     notes_root: &Path,
@@ -529,6 +635,31 @@ fn apply_pending(
     if changes.is_empty() {
         return;
     }
+    let mut prepared: Vec<PreparedPendingChange> = Vec::with_capacity(changes.len());
+    for (rel, kind) in changes {
+        match kind {
+            ChangeKind::Remove => {
+                prepared.push(PreparedPendingChange::Remove(rel_to_note_id(&rel)));
+            }
+            ChangeKind::Upsert => {
+                let abs = notes_root.join(&rel);
+                let Ok(body) = fs::read_to_string(&abs) else {
+                    continue;
+                };
+                let mtime_ms = mtime_ms_of(&abs).unwrap_or(0);
+                let note_id = rel_to_note_id(&rel);
+                prepared.push(PreparedPendingChange::Upsert(PreparedBm25Upsert {
+                    title: note_title(&note_id),
+                    tags: extract_tags_inline(&body),
+                    folder: folder_of(&note_id),
+                    note_id,
+                    body,
+                    mtime_ms,
+                }));
+            }
+        }
+    }
+
     let mut splade_upserts: Vec<(String, String, i64)> = Vec::new();
     let mut splade_removes: Vec<String> = Vec::new();
     {
@@ -536,25 +667,22 @@ fn apply_pending(
             Ok(g) => g,
             Err(_) => return,
         };
-        for (rel, kind) in &changes {
-            match kind {
-                ChangeKind::Remove => {
-                    let note_id = rel_to_note_id(rel);
+        for change in prepared {
+            match change {
+                PreparedPendingChange::Remove(note_id) => {
                     idx.delete_note(&note_id);
                     splade_removes.push(note_id);
                 }
-                ChangeKind::Upsert => {
-                    let abs = notes_root.join(rel);
-                    let Ok(body) = fs::read_to_string(&abs) else {
-                        continue;
-                    };
-                    let mtime_ms = mtime_ms_of(&abs).unwrap_or(0);
-                    let note_id = rel_to_note_id(rel);
-                    let title = note_title(&note_id);
-                    let folder = folder_of(&note_id);
-                    let tags = extract_tags_inline(&body);
-                    idx.upsert_note_bm25(&note_id, &title, &body, &tags, &folder, mtime_ms);
-                    splade_upserts.push((note_id, body, mtime_ms));
+                PreparedPendingChange::Upsert(note) => {
+                    idx.upsert_note_bm25(
+                        &note.note_id,
+                        &note.title,
+                        &note.body,
+                        &note.tags,
+                        &note.folder,
+                        note.mtime_ms,
+                    );
+                    splade_upserts.push((note.note_id, note.body, note.mtime_ms));
                 }
             }
         }
@@ -642,20 +770,24 @@ fn reconcile_bm25(
     indices: &Arc<Mutex<TantivyIndices>>,
     progress: &Arc<Mutex<Progress>>,
     status: &Arc<Mutex<SearchStatus>>,
-) -> u32 {
+) -> Bm25ReconcileResult {
     use std::collections::HashSet;
     let files = walk_md_files(notes_root);
     let total = files.len() as u32;
-    let on_disk: HashSet<String> = files.iter().map(|(rel, _, _)| rel_to_note_id(rel)).collect();
+    let on_disk: HashSet<String> = files
+        .iter()
+        .map(|(rel, _, _)| rel_to_note_id(rel))
+        .collect();
     let mut deleted: Vec<String> = Vec::new();
     let mut reindexed: u32 = 0;
-    {
-        let mut idx = match indices.lock() {
+    let mut body_cache = ReconcileBodyCache::default();
+    let indexed_mtimes = {
+        let idx = match indices.lock() {
             Ok(g) => g,
-            Err(_) => return 0,
+            Err(_) => return Bm25ReconcileResult::default(),
         };
-        // Enumerate the *currently-committed* index (note_id → mtime) before any
-        // writes from this run land. One walk serves two purposes:
+        // Enumerate the *currently-committed* index (note_id -> mtime) before
+        // preparing writes from this run. One walk serves two purposes:
         //   1. Deletion reconcile: anything in the index but not on disk was
         //      deleted while we were offline; tombstone it in BM25 + SPLADE.
         //   2. The mtime gate (F16): the BM25 index already stores a per-note
@@ -664,38 +796,65 @@ fn reconcile_bm25(
         //      reconcile re-reads + re-indexes the ENTIRE vault every launch.
         //      Mirrors SPLADE's `Progress::should_skip` semantics, but reads the
         //      authoritative mtime straight from the index (no extra sidecar).
-        let indexed_mtimes = match idx.bm25_note_mtimes() {
+        match idx.bm25_note_mtimes() {
             Ok(m) => m,
             Err(e) => {
                 eprintln!("[search/indexer] bm25_note_mtimes failed (full reindex): {e}");
                 HashMap::new()
             }
-        };
-        for (note_id, _) in indexed_mtimes.iter() {
-            if !on_disk.contains(note_id) {
-                idx.delete_note(note_id);
-                deleted.push(note_id.clone());
-            }
         }
-        for (rel, abs, mtime_ms) in &files {
-            let note_id = rel_to_note_id(rel);
-            // Skip notes already indexed at a mtime ≥ the file's. `mtime_ms > 0`
-            // guard matches `Progress::should_skip`: a 0 mtime means we couldn't
-            // stat the file, so never trust the gate and always re-read.
-            if *mtime_ms > 0 {
-                if let Some(&stored) = indexed_mtimes.get(&note_id) {
-                    if stored >= *mtime_ms {
-                        continue;
-                    }
+    };
+
+    for note_id in indexed_mtimes.keys() {
+        if !on_disk.contains(note_id) {
+            deleted.push(note_id.clone());
+        }
+    }
+
+    let mut prepared_upserts: Vec<PreparedBm25Upsert> = Vec::new();
+    for (rel, abs, mtime_ms) in &files {
+        let note_id = rel_to_note_id(rel);
+        // Skip notes already indexed at a mtime >= the file's. `mtime_ms > 0`
+        // guard matches `Progress::should_skip`: a 0 mtime means we couldn't
+        // stat the file, so never trust the gate and always re-read.
+        if *mtime_ms > 0 {
+            if let Some(&stored) = indexed_mtimes.get(&note_id) {
+                if stored >= *mtime_ms {
+                    continue;
                 }
             }
-            let Ok(body) = fs::read_to_string(abs) else {
-                continue;
-            };
-            let title = note_title(&note_id);
-            let folder = folder_of(&note_id);
-            let tags = extract_tags_inline(&body);
-            idx.upsert_note_bm25(&note_id, &title, &body, &tags, &folder, *mtime_ms);
+        }
+        let Ok(body) = fs::read_to_string(abs) else {
+            continue;
+        };
+        prepared_upserts.push(PreparedBm25Upsert {
+            title: note_title(&note_id),
+            tags: extract_tags_inline(&body),
+            folder: folder_of(&note_id),
+            note_id,
+            body,
+            mtime_ms: *mtime_ms,
+        });
+    }
+
+    {
+        let mut idx = match indices.lock() {
+            Ok(g) => g,
+            Err(_) => return Bm25ReconcileResult::default(),
+        };
+        for note_id in &deleted {
+            idx.delete_note(note_id);
+        }
+        for note in prepared_upserts {
+            idx.upsert_note_bm25(
+                &note.note_id,
+                &note.title,
+                &note.body,
+                &note.tags,
+                &note.folder,
+                note.mtime_ms,
+            );
+            body_cache.insert(note.note_id, note.body, note.mtime_ms);
             reindexed += 1;
         }
         if let Err(e) = idx.commit_bm25() {
@@ -707,9 +866,7 @@ fn reconcile_bm25(
         // tombstones — fast.
         if !deleted.is_empty() {
             if let Err(e) = idx.commit_splade() {
-                eprintln!(
-                    "[search/indexer] splade commit (deletion reconcile) failed: {e}"
-                );
+                eprintln!("[search/indexer] splade commit (deletion reconcile) failed: {e}");
             }
         }
     }
@@ -735,7 +892,10 @@ fn reconcile_bm25(
     }
     let snap = status.lock().map(|s| s.clone()).unwrap_or_default();
     ctx.emit_status(&snap);
-    reindexed
+    Bm25ReconcileResult {
+        reindexed,
+        body_cache,
+    }
 }
 
 fn backfill_splade(
@@ -744,22 +904,21 @@ fn backfill_splade(
     indices: &Arc<Mutex<TantivyIndices>>,
     progress: &Arc<Mutex<Progress>>,
     status: &Arc<Mutex<SearchStatus>>,
+    mut body_cache: ReconcileBodyCache,
 ) {
     // DEBUG: file-based marker so we can confirm this fn ran even when
     // stderr is being eaten by launchd.
     let _ = splade_trace(format!(
-            "backfill_splade ENTERED at notes_root={}\n",
-            notes_root.display()
-        ),
-    );
+        "backfill_splade ENTERED at notes_root={}\n",
+        notes_root.display()
+    ));
     let all_files = walk_md_files(notes_root);
     let total = all_files.len() as u32;
     let _ = splade_trace(format!(
-            "backfill_splade walk done: {} files at notes_root={}\n",
-            total,
-            notes_root.display()
-        ),
-    );
+        "backfill_splade walk done: {} files at notes_root={}\n",
+        total,
+        notes_root.display()
+    ));
 
     // Skip notes whose stored mtime is at least as new as the file's mtime.
     // This is the difference between "encode every boot" and "encode once".
@@ -786,16 +945,14 @@ fn backfill_splade(
     ctx.emit_status(&snap);
 
     let _ = splade_trace(format!(
-            "backfill_splade pending={} total={} already_indexed={}\n",
-            pending.len(),
-            total,
-            already_indexed
-        ),
-    );
+        "backfill_splade pending={} total={} already_indexed={}\n",
+        pending.len(),
+        total,
+        already_indexed
+    ));
     if pending.is_empty() {
         // Vault is fully indexed; nothing to do.
-        let _ = splade_trace(b"backfill_splade returning early: pending empty\n",
-        );
+        let _ = splade_trace(b"backfill_splade returning early: pending empty\n");
         return;
     }
 
@@ -808,13 +965,11 @@ fn backfill_splade(
     let encoder = match load_encoder(ctx, status) {
         Some(e) => e,
         None => {
-            let _ = splade_trace(b"backfill_splade returning: load_encoder returned None\n",
-            );
+            let _ = splade_trace(b"backfill_splade returning: load_encoder returned None\n");
             return;
         }
     };
-    let _ = splade_trace(b"backfill_splade: encoder loaded, entering batch loop\n",
-    );
+    let _ = splade_trace(b"backfill_splade: encoder loaded, entering batch loop\n");
 
     let mut indexed: u32 = already_indexed;
     let mut last_emit = Instant::now();
@@ -834,11 +989,17 @@ fn backfill_splade(
         let mut flat: Vec<String> = Vec::new();
         let mut owners: Vec<(String, usize, i64)> = Vec::new(); // (note_id, chunk_count, mtime)
         for (rel, abs, mtime) in batch {
-            let Ok(body) = fs::read_to_string(abs) else {
-                owners.push((rel_to_note_id(rel), 0, *mtime));
-                continue;
-            };
             let note_id = rel_to_note_id(rel);
+            let body = match body_cache
+                .take_matching(&note_id, *mtime)
+                .or_else(|| fs::read_to_string(abs).ok())
+            {
+                Some(body) => body,
+                None => {
+                    owners.push((note_id, 0, *mtime));
+                    continue;
+                }
+            };
             let title = note_title(&note_id);
             let chunks = chunk_content_with_target(&body, chunker_target_tokens());
             let cnt = chunks.len();
@@ -934,7 +1095,7 @@ fn backfill_splade(
             last_emit = Instant::now();
         }
 
-        // Yield CPU between batches so other apps stay responsive while
+        // Cooperative yield so app startup/queries don't feel starved while
         // the indexer chews through the corpus on a fresh install.
         std::thread::sleep(INTER_BATCH_YIELD);
     }
@@ -1022,11 +1183,10 @@ fn load_encoder(
         }
     };
     let _ = splade_trace(format!(
-            "load_encoder: found model {} variant={:?}\n",
-            model.display(),
-            variant
-        ),
-    );
+        "load_encoder: found model {} variant={:?}\n",
+        model.display(),
+        variant
+    ));
     let tokenizer = match ctx.tokenizer_path.clone() {
         Some(p) if p.exists() => p,
         _ => {
@@ -1076,8 +1236,7 @@ fn load_encoder(
     ctx.emit_status(&snap);
 
     let started = Instant::now();
-    let _ = splade_trace(b"load_encoder: calling SpladeDocEncoder::load\n",
-    );
+    let _ = splade_trace(b"load_encoder: calling SpladeDocEncoder::load\n");
     let result = SpladeDocEncoder::load(&model, &tokenizer);
 
     if let Ok(mut s) = status.lock() {
@@ -1089,10 +1248,9 @@ fn load_encoder(
     match result {
         Ok(enc) => {
             let _ = splade_trace(format!(
-                    "load_encoder: SUCCESS in {} ms\n",
-                    started.elapsed().as_millis()
-                ),
-            );
+                "load_encoder: SUCCESS in {} ms\n",
+                started.elapsed().as_millis()
+            ));
             eprintln!(
                 "[search/indexer] encoder loaded in {} ms",
                 started.elapsed().as_millis()
@@ -1102,8 +1260,9 @@ fn load_encoder(
             Some(arc)
         }
         Err(e) => {
-            let _ = splade_trace(format!("load_encoder: SpladeDocEncoder::load FAILED: {e}\n"),
-            );
+            let _ = splade_trace(format!(
+                "load_encoder: SpladeDocEncoder::load FAILED: {e}\n"
+            ));
             eprintln!("[search/indexer] encoder load failed: {e}");
             if let Ok(mut s) = status.lock() {
                 s.splade.fallback_reason = Some("encoder_load_failed".to_string());
@@ -1253,7 +1412,8 @@ fn cleanup_legacy(notes_root: &Path) {
 mod tests {
     use super::*;
     use crate::SpladeModelVariant;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::mpsc;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     struct ScopedTempDir(PathBuf);
@@ -1289,7 +1449,12 @@ mod tests {
         Arc<Mutex<Progress>>,
         Arc<Mutex<SearchStatus>>,
     ) {
-        let ctx = Ctx::new(Arc::new(|_| {}), None, None, SpladeModelVariant::Int8Dynamic);
+        let ctx = Ctx::new(
+            Arc::new(|_| {}),
+            None,
+            None,
+            SpladeModelVariant::Int8Dynamic,
+        );
         let indices = Arc::new(Mutex::new(
             TantivyIndices::open(index_root).expect("open indices"),
         ));
@@ -1300,7 +1465,81 @@ mod tests {
 
     fn run_reconcile(notes_root: &Path, index_root: &Path) -> u32 {
         let (ctx, indices, progress, status) = make_state(index_root);
-        reconcile_bm25(&ctx, notes_root, &indices, &progress, &status)
+        reconcile_bm25(&ctx, notes_root, &indices, &progress, &status).reindexed
+    }
+
+    fn make_query_handle_with_seeded_index(
+        index_root: &Path,
+    ) -> (Arc<Mutex<TantivyIndices>>, IndexerHandle) {
+        let mut indices = TantivyIndices::open(index_root).expect("open indices");
+        indices.upsert_note_bm25(
+            "groceries",
+            "Groceries",
+            "milk bread eggs and coffee",
+            "errands",
+            "",
+            1,
+        );
+        indices.commit_bm25().expect("commit bm25");
+        let read = TantivyReadHandle::from_indices(&indices);
+        let status = Arc::new(Mutex::new(SearchStatus::default()));
+        let indices = Arc::new(Mutex::new(indices));
+        let handle = IndexerHandle {
+            read,
+            status,
+            tokenizer_path: None,
+            tokenizer_cell: Arc::new(OnceLock::new()),
+        };
+        (indices, handle)
+    }
+
+    #[test]
+    fn reconcile_body_cache_reuses_matching_mtime_once() {
+        let mut cache = ReconcileBodyCache::with_max_bytes(1024);
+        cache.insert("Note".to_string(), "body".to_string(), 42);
+
+        assert_eq!(cache.take_matching("Note", 42).as_deref(), Some("body"));
+        assert_eq!(cache.take_matching("Note", 42), None);
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn reconcile_body_cache_honors_mtime_and_byte_cap() {
+        let mut cache = ReconcileBodyCache::with_max_bytes(5);
+        cache.insert("Small".to_string(), "12345".to_string(), 7);
+        cache.insert("Large".to_string(), "123456".to_string(), 7);
+
+        assert_eq!(cache.len(), 1, "body larger than the cap is not retained");
+        assert_eq!(
+            cache.take_matching("Small", 8),
+            None,
+            "stale mtimes are dropped"
+        );
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn query_does_not_wait_for_writer_mutex() {
+        let index = ScopedTempDir::new("query-index");
+        let (indices, handle) = make_query_handle_with_seeded_index(index.path());
+
+        let writer_guard = indices.lock().expect("hold writer mutex");
+        let (tx, rx) = mpsc::channel();
+        let handle_for_thread = handle.clone();
+        std::thread::spawn(move || {
+            let result = handle_for_thread.query("milk", 10);
+            tx.send(result).expect("send query result");
+        });
+
+        let result = rx
+            .recv_timeout(Duration::from_millis(250))
+            .expect("query should not wait for writer mutex")
+            .expect("query ok");
+        drop(writer_guard);
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].note_id, "groceries");
+        assert_eq!(result[0].source, "bm25");
     }
 
     /// F16 regression: the second BM25 reconcile over an unchanged vault must
@@ -1359,6 +1598,47 @@ mod tests {
         assert_eq!(ids.len(), 19, "19 survivors");
     }
 
+    #[test]
+    fn apply_pending_indexes_upserts_and_removes() {
+        let vault = ScopedTempDir::new("apply-vault");
+        let index = ScopedTempDir::new("apply-index");
+        std::fs::write(vault.path().join("keep.md"), "keep body #tag").unwrap();
+        std::fs::write(vault.path().join("drop.md"), "drop body").unwrap();
+
+        let (ctx, indices, progress, status) = make_state(index.path());
+        apply_pending(
+            &ctx,
+            vault.path(),
+            &indices,
+            &progress,
+            &status,
+            vec![
+                ("keep.md".to_string(), ChangeKind::Upsert),
+                ("drop.md".to_string(), ChangeKind::Upsert),
+            ],
+        );
+        {
+            let idx = indices.lock().expect("indices");
+            let mut ids = idx.list_bm25_note_ids().expect("list ids");
+            ids.sort();
+            assert_eq!(ids, vec!["drop".to_string(), "keep".to_string()]);
+        }
+
+        apply_pending(
+            &ctx,
+            vault.path(),
+            &indices,
+            &progress,
+            &status,
+            vec![("drop.md".to_string(), ChangeKind::Remove)],
+        );
+        let idx = indices.lock().expect("indices");
+        assert_eq!(
+            idx.list_bm25_note_ids().expect("list ids"),
+            vec!["keep".to_string()]
+        );
+    }
+
     /// Set a file's mtime to `when` so the gate sees a newer value. Uses a
     /// short sleep + rewrite fallback if direct mtime control isn't available
     /// (no filetime crate dep — we drive it through the OS via `utimes`).
@@ -1375,8 +1655,14 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let c = CString::new(path.as_os_str().as_bytes()).unwrap();
         let times = [
-            libc_timeval { tv_sec: secs, tv_usec: 0 },
-            libc_timeval { tv_sec: secs, tv_usec: 0 },
+            libc_timeval {
+                tv_sec: secs,
+                tv_usec: 0,
+            },
+            libc_timeval {
+                tv_sec: secs,
+                tv_usec: 0,
+            },
         ];
         unsafe {
             utimes(c.as_ptr(), times.as_ptr());
@@ -1438,5 +1724,208 @@ mod tests {
         assert_eq!(cold, n as u32);
         assert_eq!(warm, 0, "warm launch must skip everything");
     }
-}
 
+    /// Measurement harness (ignored by default — run with
+    /// `cargo test -p futo-notes-search measure_reconcile_writer_lock_wait -- --ignored --nocapture`).
+    /// Runs a cold BM25 reconcile and measures how long another writer waits
+    /// after observing the index mutex held. This targets the startup/rescan
+    /// file-read-inside-mutex shape rather than total reconcile throughput.
+    #[test]
+    #[ignore]
+    fn measure_reconcile_writer_lock_wait() {
+        let vault = ScopedTempDir::new("reconcile-lock-vault");
+        let index = ScopedTempDir::new("reconcile-lock-index");
+        let n = 32usize;
+        for i in 0..n {
+            let body = format!(
+                "note {i}\n{}",
+                "body words for reconcile lock wait ".repeat(40_000)
+            );
+            std::fs::write(vault.path().join(format!("note-{i}.md")), body).unwrap();
+        }
+
+        let (ctx, indices, progress, status) = make_state(index.path());
+        let worker_root = vault.path().to_path_buf();
+        let worker_indices = indices.clone();
+        let worker_progress = progress.clone();
+        let worker_status = status.clone();
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_done = done.clone();
+        let (tx, rx) = mpsc::channel();
+
+        let worker = std::thread::spawn(move || {
+            tx.send(()).expect("send worker started");
+            let _ = reconcile_bm25(
+                &ctx,
+                &worker_root,
+                &worker_indices,
+                &worker_progress,
+                &worker_status,
+            );
+            worker_done.store(true, Ordering::Release);
+        });
+
+        rx.recv().expect("worker started");
+        let mut observed_locked = false;
+        let mut waited = Duration::ZERO;
+        while !done.load(Ordering::Acquire) {
+            match indices.try_lock() {
+                Ok(guard) => drop(guard),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    observed_locked = true;
+                    let wait_started = Instant::now();
+                    let guard = indices.lock().expect("acquire writer mutex");
+                    waited = wait_started.elapsed();
+                    drop(guard);
+                    break;
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => panic!("index mutex poisoned"),
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        worker.join().expect("worker joins");
+
+        println!(
+            "[measure] reconcile writer mutex wait for {n} cold notes: {waited:?} observed_locked={observed_locked}"
+        );
+    }
+
+    /// Measurement harness (ignored by default — run with
+    /// `cargo test -p futo-notes-search measure_splade_body_cache_read_avoidance -- --ignored --nocapture`).
+    /// Compares the old startup backfill body-prep shape (read every pending
+    /// file again) to the new reconcile body-cache handoff. This isolates the
+    /// filesystem handoff; encoder time is intentionally excluded.
+    #[test]
+    #[ignore]
+    fn measure_splade_body_cache_read_avoidance() {
+        let vault = ScopedTempDir::new("splade-cache-vault");
+        let n = 2000usize;
+        for i in 0..n {
+            let body = format!(
+                "note {i} {}\n",
+                "body words for splade cache measurement ".repeat(50)
+            );
+            std::fs::write(vault.path().join(format!("note-{i}.md")), body).unwrap();
+        }
+        let files = walk_md_files(vault.path());
+
+        let disk_started = Instant::now();
+        let mut disk_bytes = 0usize;
+        for (_rel, abs, _mtime) in &files {
+            let body = std::fs::read_to_string(abs).unwrap();
+            disk_bytes += std::hint::black_box(body.len());
+        }
+        let disk_us = disk_started.elapsed().as_micros();
+
+        let mut cache = ReconcileBodyCache::with_max_bytes(usize::MAX);
+        for (rel, abs, mtime) in &files {
+            let body = std::fs::read_to_string(abs).unwrap();
+            cache.insert(rel_to_note_id(rel), body, *mtime);
+        }
+
+        let cache_started = Instant::now();
+        let mut cache_bytes = 0usize;
+        for (rel, _abs, mtime) in &files {
+            let note_id = rel_to_note_id(rel);
+            let body = cache.take_matching(&note_id, *mtime).unwrap();
+            cache_bytes += std::hint::black_box(body.len());
+        }
+        let cache_us = cache_started.elapsed().as_micros();
+
+        println!(
+            "[measure] splade body prep {n} notes: disk reread={disk_us}µs cache_take={cache_us}µs bytes={disk_bytes}"
+        );
+        assert_eq!(disk_bytes, cache_bytes);
+        assert_eq!(cache.len(), 0);
+    }
+
+    /// Measurement harness (ignored by default — run with
+    /// `cargo test -p futo-notes-search measure_query_during_writer_lock -- --ignored --nocapture`).
+    /// Simulates the old mutex-bound query path by searching only after the
+    /// writer mutex becomes available, then compares it to IndexerHandle::query
+    /// while the same writer mutex is held.
+    #[test]
+    #[ignore]
+    fn measure_query_during_writer_lock() {
+        let index = ScopedTempDir::new("query-lock-index");
+        let (indices, handle) = make_query_handle_with_seeded_index(index.path());
+        let hold = Duration::from_millis(120);
+
+        let old_guard = indices.lock().expect("hold old writer mutex");
+        let old_indices = indices.clone();
+        let (tx, rx) = mpsc::channel();
+        let old_started = Instant::now();
+        std::thread::spawn(move || {
+            let guard = old_indices.lock().expect("old query waits for mutex");
+            let hits = guard.search_bm25("milk", 10).expect("old query ok");
+            tx.send((old_started.elapsed(), hits.len()))
+                .expect("send old result");
+        });
+        std::thread::sleep(hold);
+        drop(old_guard);
+        let (old_elapsed, old_hits) = rx.recv().expect("old result");
+
+        let new_guard = indices.lock().expect("hold new writer mutex");
+        let new_started = Instant::now();
+        let new_hits = handle.query("milk", 10).expect("new query ok");
+        let new_elapsed = new_started.elapsed();
+        drop(new_guard);
+
+        println!(
+            "[measure] query while writer mutex held {hold:?}: old mutex-bound={old_elapsed:?} ({old_hits} hit), new read-handle={new_elapsed:?} ({} hit)",
+            new_hits.len()
+        );
+        assert_eq!(old_hits, 1);
+        assert_eq!(new_hits.len(), 1);
+        assert!(new_elapsed < old_elapsed);
+    }
+
+    /// Measurement harness (ignored by default — run with
+    /// `cargo test -p futo-notes-search measure_apply_pending_writer_lock_wait -- --ignored --nocapture`).
+    /// Applies a batch of changed files and measures how long another writer
+    /// waits to acquire the same index mutex. This targets the steady-state
+    /// file-read-inside-mutex shape rather than total indexing throughput.
+    #[test]
+    #[ignore]
+    fn measure_apply_pending_writer_lock_wait() {
+        let vault = ScopedTempDir::new("apply-pending-vault");
+        let index = ScopedTempDir::new("apply-pending-index");
+        let n = 32usize;
+        for i in 0..n {
+            let body = format!("note {i}\n{}", "body words for lock wait ".repeat(40_000));
+            std::fs::write(vault.path().join(format!("note-{i}.md")), body).unwrap();
+        }
+
+        let changes: Vec<(String, ChangeKind)> = (0..n)
+            .map(|i| (format!("note-{i}.md"), ChangeKind::Upsert))
+            .collect();
+        let (ctx, indices, progress, status) = make_state(index.path());
+        let worker_root = vault.path().to_path_buf();
+        let worker_indices = indices.clone();
+        let worker_progress = progress.clone();
+        let worker_status = status.clone();
+        let (tx, rx) = mpsc::channel();
+
+        let worker = std::thread::spawn(move || {
+            tx.send(()).expect("send worker started");
+            apply_pending(
+                &ctx,
+                &worker_root,
+                &worker_indices,
+                &worker_progress,
+                &worker_status,
+                changes,
+            );
+        });
+
+        rx.recv().expect("worker started");
+        std::thread::sleep(Duration::from_millis(1));
+        let wait_started = Instant::now();
+        let guard = indices.lock().expect("acquire writer mutex");
+        let waited = wait_started.elapsed();
+        drop(guard);
+        worker.join().expect("worker joins");
+
+        println!("[measure] apply_pending writer mutex wait for {n} changed notes: {waited:?}");
+    }
+}

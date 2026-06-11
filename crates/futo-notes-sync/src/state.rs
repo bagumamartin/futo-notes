@@ -5,10 +5,9 @@
 //! survive restarts: the object map and the highest `change_seq` we've seen.
 //!
 //! The persisted `.e2ee-state.json` lives inside the notes root the caller
-//! passes to `SyncClient`. Format matches the Tauri app's `.e2ee-state.json`
-//! byte-for-byte (same field names + camelCase object-map entries) so a
-//! vault can round-trip between the native-iOS spike client and the Tauri
-//! client.
+//! passes to `SyncClient`. Format preserves the Tauri app's field names +
+//! camelCase object-map entries so a vault can round-trip between the native
+//! clients and the Tauri client; JSON whitespace is not part of the contract.
 //!
 //! Legacy migration (Phase 5): on first load, if `.e2ee-state.json` is absent
 //! but a pre-port `.app-state.json` carries an `e2eeObjectMap`, we import it so
@@ -66,6 +65,15 @@ struct PersistedState {
     /// changes — see `reset_if_collection_changed`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     collection_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PersistedStateRef<'a> {
+    version: u8,
+    object_map: &'a HashMap<String, E2eeObjectMapEntry>,
+    max_version: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collection_id: Option<&'a str>,
 }
 
 fn default_format_version() -> u8 {
@@ -218,7 +226,10 @@ fn import_legacy_state(notes_root: &Path) -> Option<PersistedState> {
     if dropped > 0 {
         eprintln!("[sync] legacy import: dropped {dropped} object_map entries with missing/invalid fields");
     }
-    let max_version = v.get("e2eeMaxVersion").and_then(|x| x.as_u64()).unwrap_or(0);
+    let max_version = v
+        .get("e2eeMaxVersion")
+        .and_then(|x| x.as_u64())
+        .unwrap_or(0);
     Some(PersistedState {
         version: STATE_FORMAT_VERSION,
         object_map,
@@ -235,14 +246,24 @@ pub fn persist(
     max_version: u64,
     collection_id: &str,
 ) -> Result<(), String> {
-    let persisted = PersistedState {
-        version: STATE_FORMAT_VERSION,
-        object_map: object_map.clone(),
-        max_version,
-        collection_id: Some(collection_id.to_owned()),
-    };
-    let json = serde_json::to_string_pretty(&persisted).map_err(|e| e.to_string())?;
     let path = state_file_path(notes_root);
+    if let Some(existing) = load_persisted_state(notes_root) {
+        if existing.version == STATE_FORMAT_VERSION
+            && existing.max_version == max_version
+            && existing.collection_id.as_deref() == Some(collection_id)
+            && existing.object_map == *object_map
+        {
+            return Ok(());
+        }
+    }
+
+    let persisted = PersistedStateRef {
+        version: STATE_FORMAT_VERSION,
+        object_map,
+        max_version,
+        collection_id: Some(collection_id),
+    };
+    let json = serde_json::to_string(&persisted).map_err(|e| e.to_string())?;
     write_atomic_text(&path, &json)
 }
 
@@ -281,6 +302,41 @@ mod tests {
         }
     }
 
+    fn persist_pretty_baseline(
+        notes_root: &Path,
+        object_map: &HashMap<String, E2eeObjectMapEntry>,
+        max_version: u64,
+        collection_id: &str,
+    ) -> Result<(), String> {
+        let persisted = PersistedState {
+            version: STATE_FORMAT_VERSION,
+            object_map: object_map.clone(),
+            max_version,
+            collection_id: Some(collection_id.to_owned()),
+        };
+        let json = serde_json::to_string_pretty(&persisted).map_err(|e| e.to_string())?;
+        write_atomic_text(&state_file_path(notes_root), &json)
+    }
+
+    fn large_map(n: usize) -> HashMap<String, E2eeObjectMapEntry> {
+        let mut map = HashMap::with_capacity(n);
+        for i in 0..n {
+            let filename = format!("folder-{}/note-{}.md", i % 50, i);
+            map.insert(
+                filename,
+                E2eeObjectMapEntry {
+                    object_id: format!("object-{i}"),
+                    version: i as u64 + 1,
+                    blob_key: format!("blob-key-{i}"),
+                    hash: Some(format!("hash-{i}")),
+                    mtime_ms: Some(1_700_000_000_000 + i as i64),
+                    size_bytes: Some(2048 + i as u64),
+                },
+            );
+        }
+        map
+    }
+
     #[test]
     fn persist_then_load_round_trip() {
         let root = temp_root();
@@ -296,6 +352,54 @@ mod tests {
         assert_eq!(e.version, 3);
         assert_eq!(e.blob_key, "bk1");
         assert_eq!(loaded.collection_id.as_deref(), Some("col-1"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn persist_skips_semantically_unchanged_state() {
+        let root = temp_root();
+        let mut map = HashMap::new();
+        map.insert("note.md".to_owned(), entry("o1", 3, "bk1"));
+
+        persist_pretty_baseline(&root, &map, 10, "col-1").unwrap();
+        let pretty = std::fs::read_to_string(state_file_path(&root)).unwrap();
+        assert!(pretty.contains('\n'));
+
+        persist(&root, &map, 10, "col-1").unwrap();
+
+        let after = std::fs::read_to_string(state_file_path(&root)).unwrap();
+        assert_eq!(after, pretty);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn persist_rewrites_when_collection_tag_changes() {
+        let root = temp_root();
+        let mut map = HashMap::new();
+        map.insert("note.md".to_owned(), entry("o1", 3, "bk1"));
+
+        persist_pretty_baseline(&root, &map, 10, "col-old").unwrap();
+        persist(&root, &map, 10, "col-new").unwrap();
+
+        let loaded = load(&root);
+        assert_eq!(loaded.max_version, 10);
+        assert_eq!(loaded.collection_id.as_deref(), Some("col-new"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn persist_writes_compact_json_when_state_changes() {
+        let root = temp_root();
+        let mut map = HashMap::new();
+        map.insert("note.md".to_owned(), entry("o1", 3, "bk1"));
+
+        persist(&root, &map, 10, "col-1").unwrap();
+
+        let raw = std::fs::read_to_string(state_file_path(&root)).unwrap();
+        assert!(!raw.contains('\n'));
+        assert!(raw.contains("\"object_map\""));
+        let loaded = load(&root);
+        assert_eq!(loaded.object_map, map);
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -447,5 +551,34 @@ mod tests {
         assert!(!state_file_path(&root).exists());
         delete_state_file(&root).unwrap();
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    #[ignore]
+    fn persist_unchanged_bench() {
+        let baseline_root = temp_root();
+        let optimized_root = temp_root();
+        let map = large_map(5_000);
+
+        persist_pretty_baseline(&baseline_root, &map, 5_000, "col-1").unwrap();
+        persist(&optimized_root, &map, 5_000, "col-1").unwrap();
+
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            persist_pretty_baseline(&baseline_root, &map, 5_000, "col-1").unwrap();
+        }
+        let baseline = start.elapsed();
+
+        let start = std::time::Instant::now();
+        for _ in 0..100 {
+            persist(&optimized_root, &map, 5_000, "col-1").unwrap();
+        }
+        let optimized = start.elapsed();
+
+        println!("persist pretty rewrite x100 = {baseline:?}");
+        println!("persist unchanged skip x100 = {optimized:?}");
+
+        std::fs::remove_dir_all(&baseline_root).ok();
+        std::fs::remove_dir_all(&optimized_root).ok();
     }
 }

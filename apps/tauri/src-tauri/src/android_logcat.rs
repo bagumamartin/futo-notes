@@ -306,9 +306,12 @@ mod tests {
         let lines = vec![
             "05-11 15:00:00.000  100  100 I some_unrelated_tag".to_string(),
             "05-11 15:00:01.000  200  200 E AndroidRuntime: FATAL EXCEPTION: main".to_string(),
-            "05-11 15:00:01.001  200  200 E AndroidRuntime: Process: com.futo.notes, PID: 200".to_string(),
-            "05-11 15:00:01.002  200  200 E AndroidRuntime: java.lang.NullPointerException".to_string(),
-            "05-11 15:00:01.003  200  200 E AndroidRuntime:   at com.example.foo(Foo.java:10)".to_string(),
+            "05-11 15:00:01.001  200  200 E AndroidRuntime: Process: com.futo.notes, PID: 200"
+                .to_string(),
+            "05-11 15:00:01.002  200  200 E AndroidRuntime: java.lang.NullPointerException"
+                .to_string(),
+            "05-11 15:00:01.003  200  200 E AndroidRuntime:   at com.example.foo(Foo.java:10)"
+                .to_string(),
             "05-11 15:00:02.000  300  300 I other_unrelated".to_string(),
         ];
         let hits = filter_interesting_lines(&lines, "com.futo.notes");
@@ -346,7 +349,10 @@ mod tests {
             "05-11 15:00:00.001  200  200 I RustStdoutStderr: [MCP][WS_SERVER][INFO] WebSocket server listening".to_string(),
         ];
         let hits = filter_interesting_lines(&lines, "com.futo.notes.dev");
-        assert!(hits.is_empty(), "startup logs should not become native crash reports: {hits:#?}");
+        assert!(
+            hits.is_empty(),
+            "startup logs should not become native crash reports: {hits:#?}"
+        );
     }
 
     #[test]
@@ -383,7 +389,8 @@ mod tests {
 
         let real_crash = vec![
             "05-11 15:00:00.000  200  200 F libc    : Fatal signal 11 (SIGSEGV)".to_string(),
-            "05-11 15:00:00.001  200  200 W AwContents: RenderProcessGoneDetail{didCrash=true}".to_string(),
+            "05-11 15:00:00.001  200  200 W AwContents: RenderProcessGoneDetail{didCrash=true}"
+                .to_string(),
         ];
         assert!(contains_primary_signal(&real_crash));
     }
@@ -402,8 +409,10 @@ mod tests {
             format!("05-11 15:51:09.300 21433 21433 F crashpad: {gibberish}"),
             format!("05-11 15:51:09.301 21433 21433 F crashpad: {gibberish}"),
             "05-11 15:51:09.346 21438 21438 F DEBUG   : backtrace:".to_string(),
-            "05-11 15:51:09.346 21438 21438 F DEBUG   :   #00 pc 00000000069307bc /lib.so".to_string(),
-            "05-11 15:56:32.721 22572 22572 F crashpad: -----BEGIN CRASHPAD MINIDUMP-----".to_string(),
+            "05-11 15:51:09.346 21438 21438 F DEBUG   :   #00 pc 00000000069307bc /lib.so"
+                .to_string(),
+            "05-11 15:56:32.721 22572 22572 F crashpad: -----BEGIN CRASHPAD MINIDUMP-----"
+                .to_string(),
         ];
         let hits = filter_interesting_lines(&lines, "com.futo.notes.dev");
         assert!(hits.iter().any(|l| l.contains("Fatal signal 5")));

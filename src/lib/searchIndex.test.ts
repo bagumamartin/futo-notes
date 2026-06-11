@@ -103,7 +103,7 @@ describe('extractSnippet', () => {
     const hits = searchNotes('specialword');
     expect(hits).toHaveLength(1);
 
-    const snippet = extractSnippet(hits[0]);
+    const snippet = extractSnippet(hits[0], longBody);
     const fullText = snippet.map((s) => s.text).join('');
     expect(fullText).toContain('specialword');
     expect(fullText).toContain('...');
@@ -116,7 +116,7 @@ describe('extractSnippet', () => {
     const hits = searchNotes('titlematch');
     expect(hits).toHaveLength(1);
 
-    const snippet = extractSnippet(hits[0]);
+    const snippet = extractSnippet(hits[0], body);
     const fullText = snippet.map((s) => s.text).join('');
     expect(fullText).toContain('This body has no matching');
   });
@@ -128,19 +128,20 @@ describe('extractSnippet', () => {
     const hits = searchNotes('keyword');
     expect(hits).toHaveLength(1);
 
-    const snippet = extractSnippet(hits[0]);
+    const snippet = extractSnippet(hits[0], body);
     const fullText = snippet.map((s) => s.text).join('');
     expect(fullText.startsWith('...')).toBe(false);
     expect(fullText).toContain('keyword');
   });
 
   it('handles short body', () => {
-    addToSearchIndex({ id: 'short', title: 'short', body: 'hi there', mtime: Date.now() });
+    const body = 'hi there';
+    addToSearchIndex({ id: 'short', title: 'short', body, mtime: Date.now() });
 
     const hits = searchNotes('hi');
     expect(hits).toHaveLength(1);
 
-    const snippet = extractSnippet(hits[0]);
+    const snippet = extractSnippet(hits[0], body);
     const fullText = snippet.map((s) => s.text).join('');
     expect(fullText).toContain('hi');
     expect(fullText).not.toContain('...');
@@ -213,6 +214,12 @@ describe('persistence', () => {
     persistIndex();
     await flushPersistIndex();
 
+    const raw = await testFS.readAppData('.search-index-v1.json');
+    expect(raw).not.toBeNull();
+    const persisted = JSON.parse(raw!);
+    expect(typeof persisted.index).toBe('object');
+    expect(persisted.indexJSON).toBeUndefined();
+
     // Reinitialize and load from persisted data
     initSearchIndex();
     expect(searchNotes('persisted')).toHaveLength(0); // fresh index is empty
@@ -242,7 +249,7 @@ describe('persistence', () => {
     expect(loaded).toBe(false);
   });
 
-  it('stored body is accessible after load', async () => {
+  it('does not persist stored bodies after load', async () => {
     addToSearchIndex({ id: 'bodytest', title: 'bodytest', body: 'the stored body content', mtime: 1000 });
     persistIndex();
     await flushPersistIndex();
@@ -251,6 +258,6 @@ describe('persistence', () => {
     await loadPersistedIndex();
 
     const body = getStoredBody('bodytest');
-    expect(body).toBe('the stored body content');
+    expect(body).toBeNull();
   });
 });

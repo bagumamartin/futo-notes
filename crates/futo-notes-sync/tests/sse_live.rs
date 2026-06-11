@@ -146,7 +146,11 @@ async fn auto_pull_on_peer_push() {
 
     // Stream connects + does its initial catch-up pull.
     assert!(
-        wait_until(|| rec.lock().unwrap().connected >= 1, Duration::from_secs(8)).await,
+        wait_until(
+            || rec.lock().unwrap().connected >= 1,
+            Duration::from_secs(8)
+        )
+        .await,
         "live stream never connected; errors={:?}",
         rec.lock().unwrap().errors
     );
@@ -196,7 +200,11 @@ async fn reconnect_catches_missed_change() {
     let h1 = make_handle(state.clone(), rec.clone(), vault_a.clone());
     let j1 = tokio::spawn(watch(h1, c1_rx, n1_rx));
     assert!(
-        wait_until(|| rec.lock().unwrap().connected >= 1, Duration::from_secs(8)).await,
+        wait_until(
+            || rec.lock().unwrap().connected >= 1,
+            Duration::from_secs(8)
+        )
+        .await,
         "live stream never connected; errors={:?}",
         rec.lock().unwrap().errors
     );

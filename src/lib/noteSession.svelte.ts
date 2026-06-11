@@ -63,6 +63,7 @@ export interface NoteSession {
   // --- Reactive getters (Svelte 5 runes) ---
   readonly title: string;
   readonly content: string;
+  readonly tagHeaderContent: string;
   readonly originalId: string | null;
   readonly savedTitle: string;
   readonly titleWarning: string;
@@ -73,7 +74,7 @@ export interface NoteSession {
   readonly lastEditTime: number;
   isSavePending: () => boolean;
   hasOpenDraftChanges: () => boolean;
-  debouncedSave: (content?: string) => void;
+  debouncedSave: (change?: string | EditorChangePayload) => void;
   flushSave: () => Promise<void>;
   loadNote: (id: string | null) => Promise<void>;
   handleTitleInput: (event: Event) => void;
@@ -103,6 +104,20 @@ export function shouldWriteNoteToDisk(params: {
   newContent: string;
 }): boolean {
   return !(params.newTitle === params.savedTitle && params.newContent === params.content);
+}
+
+export interface EditorChangePayload {
+  /** Full document text. Legacy callers may still provide this. */
+  content?: string;
+  /** Minimal prefix needed by NoteTagBar's header-tag parser. */
+  headerContent?: string;
+}
+
+export function normalizeEditorChange(change?: string | EditorChangePayload): EditorChangePayload {
+  if (typeof change === 'string') {
+    return { content: change, headerContent: change };
+  }
+  return change ?? {};
 }
 
 /** Pure core of the flush-time dirty check: does the live editor (or title
@@ -152,6 +167,7 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
   // --- Reactive state (Svelte 5 runes) ---
   let title = $state('');
   let content = $state('');
+  let tagHeaderContent = $state('');
   let originalId: string | null = $state(null);
   let savedTitle = $state('');
   let titleWarning = $state('');
@@ -219,14 +235,18 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
 
   // --- Save machinery ---
 
-  function debouncedSave(nextContent?: string): void {
+  function debouncedSave(change?: string | EditorChangePayload): void {
     if (suppressSaveOnChange) return;
+    const { content: nextContent, headerContent } = normalizeEditorChange(change);
     // Drop the rAF-deferred echo of programmatic setEditorContent — see
     // isEditorChangeEcho. Without this, every external adopt counted as a
     // user edit and blocked the NEXT remote adopt of the open note.
     if (isEditorChangeEcho({ nextContent, content, savedContent })) return;
     if (nextContent !== undefined) {
       content = nextContent;
+      tagHeaderContent = nextContent;
+    } else if (headerContent !== undefined) {
+      tagHeaderContent = headerContent;
     }
     if (loading || !hasFileSystem || deps.getNoteId() === null) return;
     lastEditTime = Date.now();
@@ -361,6 +381,7 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
       deps.clearPendingFolder?.();
       if (deps.getEditorContent() === newContent) {
         content = newContent;
+        tagHeaderContent = newContent;
       }
       savedContent = newContent;
       savedTitle = newTitle;
@@ -397,6 +418,7 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     if (!id) {
       title = '';
       content = '';
+      tagHeaderContent = '';
       savedContent = '';
       savedTitle = '';
       originalId = null;
@@ -409,6 +431,7 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     if (id === 'new') {
       title = getNextUntitledTitle();
       content = '';
+      tagHeaderContent = '';
       savedContent = '';
       savedTitle = title;
       deps.setEditorContent('');
@@ -427,6 +450,7 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
         const loadedContent = await readNote(id);
         if (loadVersion !== noteLoadVersion) return;
         content = loadedContent;
+        tagHeaderContent = loadedContent;
         savedContent = loadedContent;
         const meta = getNoteById(id);
         // Title is the leaf component of the path-ID (the visible
@@ -452,6 +476,7 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
           const newTitle = slash === -1 ? result.id : result.id.slice(slash + 1);
           title = newTitle;
           content = '';
+          tagHeaderContent = '';
           savedContent = '';
           savedTitle = newTitle;
           originalId = result.id;
@@ -549,6 +574,7 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
 
   function applyExternalContent(freshContent: string): void {
     content = freshContent;
+    tagHeaderContent = freshContent;
     savedContent = freshContent;
     suppressSaveOnChange = true;
     deps.setEditorContent(freshContent, { preserveSelection: true });
@@ -575,6 +601,7 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     title = id;
     savedTitle = id;
     content = body;
+    tagHeaderContent = body;
     savedContent = body;
     deps.setEditorContent(body);
     deps.setPrevNoteId(id);
@@ -590,6 +617,7 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     clearTitleWarning();
     originalId = null;
     content = '';
+    tagHeaderContent = '';
     savedContent = '';
     savedTitle = '';
     navigate('/');
@@ -606,6 +634,7 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     get title() { return title; },
     set title(v: string) { title = v; },
     get content() { return content; },
+    get tagHeaderContent() { return tagHeaderContent; },
     get originalId() { return originalId; },
     get savedTitle() { return savedTitle; },
     get titleWarning() { return titleWarning; },

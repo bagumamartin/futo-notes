@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest';
-import { EditorState } from '@codemirror/state';
-import { buildSetContentTransaction, readDocContent } from './editorContentSync';
+import { describe, expect, it, vi } from 'vitest';
+import { EditorState, Text } from '@codemirror/state';
+import { buildSetContentTransaction, readDocContent, readHeaderTagBlockContent } from './editorContentSync';
 
 describe('readDocContent', () => {
   it('reads the live document', () => {
@@ -20,6 +20,28 @@ describe('readDocContent', () => {
     // deleted everything" and wrote to disk, truncating the open note —
     // and sync propagated the truncation to every device (2026-06-04).
     expect(readDocContent(null)).toBeUndefined();
+  });
+});
+
+describe('readHeaderTagBlockContent', () => {
+  it('returns the header tag block and trailing blank separator', () => {
+    const state = EditorState.create({ doc: '#work #project\n#next\n\nbody\n#not-header' });
+    expect(readHeaderTagBlockContent(state.doc)).toBe('#work #project\n#next\n\n');
+  });
+
+  it('returns an empty string when the note has no header tag block', () => {
+    const state = EditorState.create({ doc: 'body starts here\n#later' });
+    expect(readHeaderTagBlockContent(state.doc)).toBe('');
+  });
+
+  it('does not materialize the full document string', () => {
+    const state = EditorState.create({
+      doc: '#tag\n\n' + 'large body line '.repeat(50_000),
+    });
+    const spy = vi.spyOn(Text.prototype, 'toString');
+    expect(readHeaderTagBlockContent(state.doc)).toBe('#tag\n\n');
+    expect(spy).not.toHaveBeenCalled();
+    spy.mockRestore();
   });
 });
 

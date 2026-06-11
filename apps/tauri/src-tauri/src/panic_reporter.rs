@@ -25,7 +25,9 @@ pub fn install(crashlog_dir: PathBuf) {
 }
 
 fn write_report(info: &std::panic::PanicHookInfo<'_>) {
-    let Some(dir) = CRASHLOG_DIR.get() else { return };
+    let Some(dir) = CRASHLOG_DIR.get() else {
+        return;
+    };
     let _ = std::fs::create_dir_all(dir);
 
     let msg = if let Some(s) = info.payload().downcast_ref::<&'static str>() {
@@ -90,7 +92,10 @@ mod tests {
         );
         // All required CrashReport fields present and non-null.
         assert!(r["error"].as_str().unwrap().contains("src/foo.rs:10:5"));
-        assert!(r["error"].as_str().unwrap().contains("something went wrong"));
+        assert!(r["error"]
+            .as_str()
+            .unwrap()
+            .contains("something went wrong"));
         assert_eq!(r["stack"].as_str().unwrap(), "fake backtrace");
         assert_eq!(r["type"].as_str().unwrap(), "rust_panic");
         assert_eq!(r["timestamp"].as_str().unwrap(), "2026-05-11T20:00:00Z");
@@ -101,10 +106,7 @@ mod tests {
 
     #[test]
     fn install_creates_target_dir_and_returns_idempotently() {
-        let tmp = std::env::temp_dir().join(format!(
-            "futo-panic-test-{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("futo-panic-test-{}", std::process::id()));
         std::fs::create_dir_all(&tmp).unwrap();
         // First install captures the dir; second is a no-op (OnceLock).
         install(tmp.clone());

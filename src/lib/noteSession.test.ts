@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 
-import { editorHasUnseenChanges, isEditorChangeEcho, shouldWriteNoteToDisk } from './noteSession.svelte.ts';
+import {
+  editorHasUnseenChanges,
+  isEditorChangeEcho,
+  normalizeEditorChange,
+  shouldWriteNoteToDisk,
+} from './noteSession.svelte.ts';
 
 describe('shouldWriteNoteToDisk', () => {
   it('persists a new note when the title was changed', () => {
@@ -140,5 +145,24 @@ describe('isEditorChangeEcho', () => {
         savedContent: 'body',
       }),
     ).toBe(false);
+  });
+});
+
+describe('normalizeEditorChange', () => {
+  it('keeps legacy full-content deliveries compatible with header consumers', () => {
+    expect(normalizeEditorChange('#tag\n\nbody')).toEqual({
+      content: '#tag\n\nbody',
+      headerContent: '#tag\n\nbody',
+    });
+  });
+
+  it('allows header-only dirty signals without full content materialization', () => {
+    expect(normalizeEditorChange({ headerContent: '#tag\n\n' })).toEqual({
+      headerContent: '#tag\n\n',
+    });
+  });
+
+  it('treats title-only debounces as an empty editor change', () => {
+    expect(normalizeEditorChange()).toEqual({});
   });
 });

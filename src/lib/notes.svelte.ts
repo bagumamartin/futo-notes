@@ -31,10 +31,23 @@ import { writeSuppressor } from './writeSuppression';
 
 // Matches notesIndex.ts READ_POOL_CONCURRENCY.
 const RECONCILE_CONCURRENCY = 8;
+const SEARCH_INDEX_READ_CHUNK_SIZE = 200;
+const FALLBACK_SEARCH_RESULT_LIMIT = 100;
 
-// Reactive in-memory cache of notes metadata. Mutations propagate through
-// `$derived(sortedNotes)` and every `$effect` that reads `getAllNotes()`.
-let notesCache = $state<NotePreview[]>([]);
+// In-memory cache of notes metadata. The source array is private and
+// mutation-friendly; `sortedNotesCache` is the reactive public surface.
+// NotePreview objects are treated as immutable, so deep proxying would add
+// hot-path get-traps and identity mismatches without buying useful reactivity.
+let notesCache: NotePreview[] = [];
+let sortedNotesCache = $state.raw<NotePreview[]>([]);
+let notesByIdCache = new Map<string, NotePreview>();
+// Cheap invalidation signal for consumers that only depend on the set of note
+// IDs, not preview text or mtimes. Keep the expensive Set comparison on paths
+// where IDs can actually change instead of rebuilding a sorted signature on
+// every save tick.
+let noteIdsVersion = $state(0);
+let noteIdsCount = $state(0);
+let noteIdSet = new Set<string>();
 let initialized = false;
 // Resolves once `initNotes()` has populated `notesCache`. Consumers that
 // need an accurate snapshot (e.g. tab-restore predicate) await this so
@@ -56,15 +69,123 @@ export function whenNotesReady(): Promise<void> {
 // built in the background. See AGENTS.md "Editor responsiveness is sacred".
 let searchIndexReady: Promise<void> | null = null;
 
-const sortedNotes = $derived.by(() =>
-  [...notesCache].sort(
-    (a, b) => b.modificationTime - a.modificationTime || a.id.localeCompare(b.id),
-  ),
-);
+function compareNotes(a: NotePreview, b: NotePreview): number {
+  return b.modificationTime - a.modificationTime || a.id.localeCompare(b.id);
+}
+
+function rebuildSortedNotes(notes: NotePreview[] = notesCache): void {
+  sortedNotesCache = [...notes].sort(compareNotes);
+}
+
+function rebuildNoteLookup(notes: NotePreview[] = notesCache): void {
+  const next = new Map<string, NotePreview>();
+  for (const note of notes) {
+    // Match Array.prototype.find semantics for the rare transient duplicate-ID
+    // state during conflict-suffixed moves: first source-cache entry wins.
+    if (!next.has(note.id)) next.set(note.id, note);
+  }
+  notesByIdCache = next;
+}
+
+function firstNoteWithId(id: string, exclude?: NotePreview): NotePreview | undefined {
+  return notesCache.find((note) => note !== exclude && note.id === id);
+}
+
+function insertSortedNote(list: NotePreview[], note: NotePreview): void {
+  let low = 0;
+  let high = list.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (compareNotes(note, list[mid]) < 0) high = mid;
+    else low = mid + 1;
+  }
+  list.splice(low, 0, note);
+}
+
+function upsertSortedNote(
+  note: NotePreview,
+  previousId: string = note.id,
+  previousNote?: NotePreview,
+): void {
+  const next = sortedNotesCache.slice();
+  let removeIndex = previousNote ? next.findIndex((n) => n === previousNote) : -1;
+  if (removeIndex < 0) removeIndex = next.findIndex((n) => n.id === previousId);
+  if (removeIndex >= 0) next.splice(removeIndex, 1);
+  insertSortedNote(next, note);
+  sortedNotesCache = next;
+}
+
+function removeSortedNote(id: string): void {
+  const next = sortedNotesCache.filter((n) => n.id !== id);
+  if (next.length !== sortedNotesCache.length) sortedNotesCache = next;
+}
+
+function upsertNoteLookup(
+  note: NotePreview,
+  previousId: string = note.id,
+  previousNote?: NotePreview,
+): void {
+  if (previousNote && notesByIdCache.get(previousId) === previousNote) {
+    notesByIdCache.delete(previousId);
+    const replacement = firstNoteWithId(previousId, previousNote);
+    if (replacement) notesByIdCache.set(previousId, replacement);
+  } else if (!previousNote && previousId !== note.id) {
+    notesByIdCache.delete(previousId);
+  }
+
+  if (!notesByIdCache.has(note.id)) {
+    notesByIdCache.set(note.id, note);
+  }
+}
+
+function removeNoteLookup(id: string, previousNote?: NotePreview): void {
+  if (previousNote && notesByIdCache.get(id) !== previousNote) return;
+  notesByIdCache.delete(id);
+  const replacement = previousNote ? firstNoteWithId(id, previousNote) : undefined;
+  if (replacement) notesByIdCache.set(id, replacement);
+}
+
+function updateNoteIdsIfChanged(notes: NotePreview[] = notesCache): void {
+  const nextIds = new Set(notes.map((note) => note.id));
+  let changed = nextIds.size !== noteIdSet.size;
+  if (!changed) {
+    for (const id of nextIds) {
+      if (!noteIdSet.has(id)) {
+        changed = true;
+        break;
+      }
+    }
+  }
+
+  noteIdSet = nextIds;
+  noteIdsCount = nextIds.size;
+  if (changed) noteIdsVersion += 1;
+}
 
 /** Test-only: inject a note into the cache without filesystem access. */
 export function _injectTestNote(id: string, title: string): void {
-  notesCache.push({ id, title, preview: '', modificationTime: Date.now(), tags: [] });
+  const note = { id, title, preview: '', modificationTime: Date.now(), tags: [] };
+  notesCache.push(note);
+  upsertSortedNote(note);
+  upsertNoteLookup(note);
+  updateNoteIdsIfChanged();
+}
+
+/** Test/bench-only: replace the in-memory cache without filesystem access. */
+export function _replaceTestNotesForBench(notes: NotePreview[]): void {
+  notesCache = notes;
+  rebuildSortedNotes(notes);
+  rebuildNoteLookup(notes);
+  updateNoteIdsIfChanged(notes);
+}
+
+/** Test/bench-only: simulate a content-only preview replacement. */
+export function _replaceTestNoteForBench(index: number, note: NotePreview): void {
+  if (index < 0 || index >= notesCache.length) return;
+  const previous = notesCache[index];
+  notesCache[index] = note;
+  upsertSortedNote(note, previous.id, previous);
+  upsertNoteLookup(note, previous.id, previous);
 }
 
 /** A note's display title is the leaf component of its path-ID — the
@@ -102,6 +223,9 @@ export async function initNotes(onStep?: (label: string) => void): Promise<void>
   onStep?.('initNotes: notes_scan');
   const previews = await fs.scanNotes();
   notesCache = previews;
+  rebuildSortedNotes(previews);
+  rebuildNoteLookup(previews);
+  updateNoteIdsIfChanged(previews);
 
   // Hydrate the empty-folder set from disk so user-created folders that
   // contain no notes still show up after reload. Background — never
@@ -115,7 +239,7 @@ export async function initNotes(onStep?: (label: string) => void): Promise<void>
   // Past hangs ("stuck on bootstrapSearchIndex") were not a fast-path
   // bug to optimize away — they were UI gated on background I/O.
   // `notes_scan` returns metadata only (no bodies), so the index reads
-  // bodies itself via notes_read; Phase 2 replaces this body entirely.
+  // bodies itself in batched notes_read_many chunks.
   searchIndexReady = bootstrapSearchIndex().catch((err) => {
     console.warn('Search index bootstrap failed:', err);
   });
@@ -163,16 +287,7 @@ async function bootstrapSearchIndex(): Promise<void> {
  * body from disk through a bounded pool.
  */
 async function buildSearchIndexFromScratch(): Promise<void> {
-  const fs = getFS();
-
-  await runPool(notesCache.slice(), RECONCILE_CONCURRENCY, async (note) => {
-    try {
-      const body = await fs.readNote(note.id);
-      addToSearchIndex({ id: note.id, title: noteTitleFromId(note.id), body, mtime: note.modificationTime });
-    } catch {
-      // Skip unreadable files
-    }
-  });
+  await readNotesIntoSearchIndex(notesCache.slice());
 }
 
 /**
@@ -180,7 +295,6 @@ async function buildSearchIndexFromScratch(): Promise<void> {
  * for deleted notes, and re-read bodies for notes with new/changed mtimes.
  */
 async function reconcileSearchIndex(): Promise<void> {
-  const fs = getFS();
   const mtimes = getMtimeMap();
   const currentIds = new Set(notesCache.map((n) => n.id));
 
@@ -195,14 +309,37 @@ async function reconcileSearchIndex(): Promise<void> {
   }
 
   if (toRead.length === 0) return;
-  await runPool(toRead, RECONCILE_CONCURRENCY, async (note) => {
+  await readNotesIntoSearchIndex(toRead);
+}
+
+async function readNotesIntoSearchIndex(notes: NotePreview[]): Promise<void> {
+  const fs = getFS();
+  for (let i = 0; i < notes.length; i += SEARCH_INDEX_READ_CHUNK_SIZE) {
+    const chunk = notes.slice(i, i + SEARCH_INDEX_READ_CHUNK_SIZE);
+    const notesById = new Map(chunk.map((note) => [note.id, note]));
+    let bodies: Array<{ id: string; body: string }>;
     try {
-      const body = await fs.readNote(note.id);
-      addToSearchIndex({ id: note.id, title: noteTitleFromId(note.id), body, mtime: note.modificationTime });
+      bodies = await fs.readNotes(chunk.map((note) => note.id));
     } catch {
-      // Skip unreadable files
+      // A whole-batch failure should not strand the search index. Fall back to
+      // the older bounded per-note path only for that failed chunk.
+      await runPool(chunk, RECONCILE_CONCURRENCY, async (note) => {
+        try {
+          const body = await fs.readNote(note.id);
+          addToSearchIndex({ id: note.id, title: noteTitleFromId(note.id), body, mtime: note.modificationTime });
+        } catch {
+          // Skip unreadable files
+        }
+      });
+      continue;
     }
-  });
+
+    for (const { id, body } of bodies) {
+      const note = notesById.get(id);
+      if (!note) continue;
+      addToSearchIndex({ id, title: noteTitleFromId(id), body, mtime: note.modificationTime });
+    }
+  }
 }
 
 export async function refreshNotesFromStorage(): Promise<void> {
@@ -212,6 +349,9 @@ export async function refreshNotesFromStorage(): Promise<void> {
   // change is acceptable.
   const previews = await getFS().scanNotes();
   notesCache = previews;
+  rebuildSortedNotes(previews);
+  rebuildNoteLookup(previews);
+  updateNoteIdsIfChanged(previews);
   // Serialize after any in-flight bootstrap — otherwise the bootstrap
   // pool and reconcile pool race on the same MiniSearch / mtimeMap.
   const prior = searchIndexReady ?? Promise.resolve();
@@ -231,24 +371,36 @@ export async function refreshNotesAfterSync(_updatedIds: string[], _deletedIds: 
 }
 
 export function getAllNotes(): NotePreview[] {
-  return sortedNotes;
+  return sortedNotesCache;
+}
+
+export function getNoteIdsVersion(): number {
+  return noteIdsVersion;
+}
+
+export function getNoteIdsCount(): number {
+  return noteIdsCount;
 }
 
 export function getNoteById(id: string): NotePreview | undefined {
-  return notesCache.find(n => n.id === id);
+  return notesByIdCache.get(id);
 }
 
 export async function createNote(id: string, content: string, overrideMtime?: number): Promise<{ id: string; mtime: number }> {
   id = await getUniqueNoteId(id);
   const mtime = await writeNote(id, content, overrideMtime);
 
-  notesCache.push({
+  const preview: NotePreview = {
     id,
     title: noteTitleFromId(id),
     preview: makePreview(content),
     modificationTime: mtime,
     tags: noteTags(content),
-  });
+  };
+  notesCache.push(preview);
+  upsertSortedNote(preview);
+  upsertNoteLookup(preview);
+  updateNoteIdsIfChanged();
   addToSearchIndex({ id, title: noteTitleFromId(id), body: content, mtime });
 
   return { id, mtime };
@@ -284,7 +436,12 @@ export async function updateNote(
   // duplicate.
   let idx = notesCache.findIndex(n => n.id === (originalId ?? finalId));
   if (idx < 0 && originalId) idx = notesCache.findIndex(n => n.id === finalId);
+  const cacheBefore = idx >= 0 ? notesCache[idx] : null;
+  const cacheIdBefore = cacheBefore?.id ?? null;
   if (idx >= 0) notesCache[idx] = preview; else notesCache.push(preview);
+  upsertSortedNote(preview, cacheIdBefore ?? finalId, cacheBefore ?? undefined);
+  upsertNoteLookup(preview, cacheIdBefore ?? finalId, cacheBefore ?? undefined);
+  if (cacheIdBefore !== finalId) updateNoteIdsIfChanged();
 
   addToSearchIndex({ id: finalId, title: noteTitleFromId(finalId), body: content, mtime });
 
@@ -321,12 +478,16 @@ export async function rewriteWikilinksForRename(
       const newMtime = await fs.writeNote(note.id, result.text);
       const idx = notesCache.findIndex((n) => n.id === note.id);
       if (idx >= 0) {
-        notesCache[idx] = {
-          ...notesCache[idx],
+        const previous = notesCache[idx];
+        const updated = {
+          ...previous,
           preview: makePreview(result.text),
           modificationTime: newMtime,
           tags: noteTags(result.text),
         };
+        notesCache[idx] = updated;
+        upsertSortedNote(updated, note.id, previous);
+        upsertNoteLookup(updated, note.id, previous);
       }
       addToSearchIndex({ id: note.id, title: noteTitleFromId(note.id), body: result.text, mtime: newMtime });
       // This write goes through getFS() directly (not the fileSystem.ts
@@ -361,12 +522,21 @@ export async function moveNote(
   const idx = notesCache.findIndex((n) => n.id === fromId);
   const prev = idx >= 0 ? notesCache[idx] : null;
   if (prev) {
-    notesCache[idx] = { ...prev, id: toId, title: noteTitleFromId(toId) };
+    const updated = { ...prev, id: toId, title: noteTitleFromId(toId) };
+    notesCache[idx] = updated;
+    upsertSortedNote(updated, fromId, prev);
+    upsertNoteLookup(updated, fromId, prev);
+    updateNoteIdsIfChanged();
   }
   try {
     const finalId = await getUniqueNoteId(toId);
     if (finalId !== toId && prev) {
-      notesCache[idx] = { ...notesCache[idx], id: finalId, title: noteTitleFromId(finalId) };
+      const previous = notesCache[idx];
+      const updated = { ...previous, id: finalId, title: noteTitleFromId(finalId) };
+      notesCache[idx] = updated;
+      upsertSortedNote(updated, toId, previous);
+      upsertNoteLookup(updated, toId, previous);
+      updateNoteIdsIfChanged();
     }
     // Atomic rename — preserves the file's mtime, so the cache entry's
     // existing modificationTime stays accurate. The sidebar doesn't
@@ -386,7 +556,14 @@ export async function moveNote(
     await rewriteWikilinksForRename(fromId, finalId);
     return { id: finalId, mtime };
   } catch (err) {
-    if (prev && idx >= 0) notesCache[idx] = prev;
+    if (prev && idx >= 0) {
+      const current = notesCache[idx];
+      const currentId = current?.id ?? prev.id;
+      notesCache[idx] = prev;
+      upsertSortedNote(prev, currentId, current);
+      upsertNoteLookup(prev, currentId, current);
+      updateNoteIdsIfChanged();
+    }
     throw err;
   }
 }
@@ -453,6 +630,9 @@ export async function deleteNote(id: string): Promise<void> {
   await deleteNoteFile(id);
   removeFromSearchIndex(id);
   notesCache = notesCache.filter(n => n.id !== id);
+  removeSortedNote(id);
+  removeNoteLookup(id);
+  updateNoteIdsIfChanged();
   void persistIndex();
 }
 
@@ -467,6 +647,9 @@ export async function deleteAllNotes(): Promise<void> {
     if (searchIndexReady) await searchIndexReady;
     await deleteAllContent();
     notesCache = [];
+    sortedNotesCache = [];
+    notesByIdCache = new Map();
+    updateNoteIdsIfChanged();
     clearSearchIndex();
     // The bulk wipe bypasses the per-note fileSystem chokepoint, so the Rust
     // engine won't be notified file-by-file. Rescan the (now empty) vault to
@@ -498,7 +681,7 @@ export async function search(query: string): Promise<SearchResultItem[]> {
   if (status?.keyword.ready && engineHits && engineHits.length > 0) {
     const results: SearchResultItem[] = [];
     for (const hit of engineHits) {
-      const note = notesCache.find((n) => n.id === hit.noteId);
+      const note = notesByIdCache.get(hit.noteId);
       if (note) {
         // The engine returns ranked note IDs, not term-level match data, so
         // fall back to the note preview for the snippet.
@@ -514,12 +697,23 @@ export async function search(query: string): Promise<SearchResultItem[]> {
   // Bootstrap runs in the background; wait for it so results are complete
   // for the first search after launch.
   if (searchIndexReady) await searchIndexReady;
-  const hits = searchNotes(query);
+  const hits = searchNotes(query).slice(0, FALLBACK_SEARCH_RESULT_LIMIT);
+  const hitsNeedingBodies: string[] = [];
+  for (const hit of hits) {
+    const note = notesByIdCache.get(hit.noteId);
+    if (!note || previewCanServeSnippet(hit.terms, note.preview)) continue;
+    hitsNeedingBodies.push(hit.noteId);
+  }
+  const snippetBodies = await readSnippetBodies(hitsNeedingBodies);
   const results: SearchResultItem[] = [];
   for (const hit of hits) {
-    const note = notesCache.find((n) => n.id === hit.noteId);
+    const note = notesByIdCache.get(hit.noteId);
     if (note) {
-      results.push({ note, snippet: extractSnippet(hit), source: 'keyword' as const });
+      results.push({
+        note,
+        snippet: extractSnippet(hit, snippetBodies.get(hit.noteId) ?? note.preview),
+        source: 'keyword' as const,
+      });
     }
   }
   return results;
@@ -527,6 +721,35 @@ export async function search(query: string): Promise<SearchResultItem[]> {
 
 export async function searchKeyword(query: string): Promise<SearchResultItem[]> {
   return search(query);
+}
+
+function previewCanServeSnippet(terms: string[], preview: string): boolean {
+  if (!preview) return false;
+  const lower = preview.toLowerCase();
+  return terms.some((term) => lower.includes(term.toLowerCase()));
+}
+
+async function readSnippetBodies(ids: string[]): Promise<Map<string, string>> {
+  const uniqueIds = [...new Set(ids)];
+  const bodies = new Map<string, string>();
+  if (uniqueIds.length === 0) return bodies;
+
+  const fs = getFS();
+  try {
+    for (const { id, body } of await fs.readNotes(uniqueIds)) {
+      bodies.set(id, body);
+    }
+    return bodies;
+  } catch {
+    await runPool(uniqueIds, RECONCILE_CONCURRENCY, async (id) => {
+      try {
+        bodies.set(id, await fs.readNote(id));
+      } catch {
+        // Snippet best-effort only; caller falls back to preview text.
+      }
+    });
+    return bodies;
+  }
 }
 
 /**
@@ -539,8 +762,8 @@ export async function searchKeyword(query: string): Promise<SearchResultItem[]> 
  *     canonical rules optimistic local edits use), refresh the single entry, and
  *     re-index it.
  *
- * Authoritative mtime comes from a `listNoteFiles()` dir-walk (metadata only —
- * NO body reads), so the sidebar sort stays correct without the old N-body
+ * Authoritative mtime comes from one metadata-only lookup (no body reads, no
+ * full vault walk), so the sidebar sort stays correct without the old N-body
  * full rescan. Any unexpected failure falls back to `refreshNotesFromStorage()`
  * so a partial update can never strand the cache. Bulk/unknown events still go
  * through `refreshNotesFromStorage()` (see syncManager's bulk path).
@@ -562,13 +785,16 @@ export async function handleExternalFileChange(
       const had = notesCache.some((n) => n.id === id);
       if (had) {
         notesCache = notesCache.filter((n) => n.id !== id);
+        removeSortedNote(id);
+        removeNoteLookup(id);
+        updateNoteIdsIfChanged();
         removeFromSearchIndex(id);
         void persistIndex();
       }
       return null;
     }
 
-    // Add/change: one body read + one metadata walk (no other body reads).
+    // Add/change: one body read + one metadata lookup (no other body reads).
     const body = await fs.readNote(id);
     const mtime = await mtimeForId(fs, id);
     const preview: NotePreview = {
@@ -579,8 +805,18 @@ export async function handleExternalFileChange(
       tags: noteTags(body),
     };
     const idx = notesCache.findIndex((n) => n.id === id);
-    if (idx >= 0) notesCache[idx] = preview;
-    else notesCache.push(preview);
+    if (idx >= 0) {
+      const previous = notesCache[idx];
+      notesCache[idx] = preview;
+      upsertSortedNote(preview, id, previous);
+      upsertNoteLookup(preview, id, previous);
+    }
+    else {
+      notesCache.push(preview);
+      upsertSortedNote(preview);
+      upsertNoteLookup(preview);
+      updateNoteIdsIfChanged();
+    }
     addToSearchIndex({ id, title: noteTitleFromId(id), body, mtime });
     void persistIndex();
     return preview;
@@ -593,16 +829,13 @@ export async function handleExternalFileChange(
   }
 }
 
-/** Authoritative mtime for a single note from a metadata-only dir walk
- *  (no body reads). Falls back to the existing cache mtime, then `Date.now()`,
- *  so the sort never regresses if the file vanished between probe and walk. */
+/** Authoritative mtime for a single note from a metadata-only lookup. Falls
+ *  back to the existing cache mtime, then `Date.now()`, so the sort never
+ *  regresses if the file vanished between probe and stat. */
 async function mtimeForId(fs: ReturnType<typeof getFS>, id: string): Promise<number> {
   try {
-    const files = await fs.listNoteFiles();
-    const target = `${id}.md`;
-    for (const f of files) {
-      if (f.name.replace(/\\/g, '/') === target) return f.mtime;
-    }
+    const mtime = await fs.noteMtime(id);
+    if (mtime !== null) return mtime;
   } catch {
     // fall through to cache/now
   }

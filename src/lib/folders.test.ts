@@ -85,6 +85,22 @@ describe('buildFolderTree', () => {
     // Folders first (alphabetic), then notes preserving input order
     expect(ids).toEqual(['D:Alpha', 'D:Beta', 'N:zebra', 'N:apple']);
   });
+
+  it('attaches a nested folder once after many direct parent notes', () => {
+    const notes: NotePreview[] = [];
+    for (let i = 0; i < 25; i++) notes.push(note(`Archive/direct-${i}`));
+    for (let i = 0; i < 25; i++) notes.push(note(`Archive/Old/nested-${i}`));
+
+    const tree = buildFolderTree(notes);
+    const archive = tree.find((n) => n.type === 'folder' && n.path === 'Archive');
+    expect(archive?.type).toBe('folder');
+    if (archive?.type !== 'folder') return;
+
+    const oldChildren = archive.children.filter((n) => n.type === 'folder' && n.path === 'Archive/Old');
+    expect(oldChildren).toHaveLength(1);
+    const directNotes = archive.children.filter((n) => n.type === 'note');
+    expect(directNotes).toHaveLength(25);
+  });
 });
 
 describe('flattenTree', () => {

@@ -11,8 +11,7 @@ use std::path::Path;
 use tantivy::collector::{Collector, TopDocs};
 use tantivy::query::QueryParser;
 use tantivy::schema::{
-    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, INDEXED, STORED,
-    STRING,
+    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, INDEXED, STORED, STRING,
 };
 use tantivy::tokenizer::PreTokenizedString;
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
@@ -27,6 +26,7 @@ use futo_notes_inference::SpladeSparseVec;
 use crate::SPLADE_SCALE;
 
 /// Schema field handles for the BM25 index.
+#[derive(Clone)]
 pub struct Bm25Schema {
     pub schema: Schema,
     pub note_id: Field,
@@ -68,6 +68,7 @@ impl Bm25Schema {
 }
 
 /// Schema field handles for the SPLADE index.
+#[derive(Clone)]
 pub struct SpladeSchema {
     pub schema: Schema,
     pub note_id: Field,
@@ -119,6 +120,34 @@ pub struct TantivyIndices {
     pub splade_schema: SpladeSchema,
     pub splade_writer: IndexWriter,
     pub splade_reader: IndexReader,
+}
+
+/// Read-only query handles cloned from [`TantivyIndices`]. Writers stay behind
+/// the indexer mutex, but queries only need the committed readers + schemas.
+#[derive(Clone)]
+pub struct TantivyReadHandle {
+    pub bm25: Index,
+    pub bm25_schema: Bm25Schema,
+    pub bm25_reader: IndexReader,
+    pub splade_schema: SpladeSchema,
+    pub splade_reader: IndexReader,
+}
+
+impl TantivyReadHandle {
+    pub fn from_indices(indices: &TantivyIndices) -> Self {
+        Self {
+            bm25: indices.bm25.clone(),
+            bm25_schema: indices.bm25_schema.clone(),
+            bm25_reader: indices.bm25_reader.clone(),
+            splade_schema: indices.splade_schema.clone(),
+            splade_reader: indices.splade_reader.clone(),
+        }
+    }
+
+    /// Top-K BM25 hits for `query`. Empty query returns empty.
+    pub fn search_bm25(&self, query: &str, k: usize) -> Result<Vec<(String, f32)>, String> {
+        search_bm25_with(&self.bm25, &self.bm25_schema, &self.bm25_reader, query, k)
+    }
 }
 
 /// Bump when any change makes existing on-disk SPLADE docs unreadable or
@@ -353,44 +382,9 @@ impl TantivyIndices {
     }
 
     /// Top-K BM25 hits for `query`. Empty query returns empty.
+    #[cfg(test)]
     pub fn search_bm25(&self, query: &str, k: usize) -> Result<Vec<(String, f32)>, String> {
-        if query.trim().is_empty() {
-            return Ok(vec![]);
-        }
-        let searcher = self.bm25_reader.searcher();
-        let parser = QueryParser::for_index(
-            &self.bm25,
-            vec![
-                self.bm25_schema.title,
-                self.bm25_schema.body,
-                self.bm25_schema.tags,
-                self.bm25_schema.folder,
-            ],
-        );
-        // QueryParser parse errors are usually syntax issues from user input;
-        // fall back to a simple-text query by escaping wildcards.
-        let q = match parser.parse_query(query) {
-            Ok(q) => q,
-            Err(_) => {
-                let cleaned = query.replace(|c: char| !c.is_alphanumeric() && c != ' ', " ");
-                parser
-                    .parse_query(&cleaned)
-                    .map_err(|e| format!("query parse: {e}"))?
-            }
-        };
-        let top = searcher
-            .search(&q, &TopDocs::with_limit(k).order_by_score())
-            .map_err(|e| format!("bm25 search: {e}"))?;
-        let mut hits = Vec::with_capacity(top.len());
-        for (score, addr) in top {
-            let doc: TantivyDocument = searcher
-                .doc(addr)
-                .map_err(|e| format!("bm25 doc fetch: {e}"))?;
-            if let Some(note_id) = read_stored_text(&doc, self.bm25_schema.note_id) {
-                hits.push((note_id, score));
-            }
-        }
-        Ok(hits)
+        search_bm25_with(&self.bm25, &self.bm25_schema, &self.bm25_reader, query, k)
     }
 
     /// Snapshot of indexed note count in the BM25 index (cheap; reads segment
@@ -400,6 +394,47 @@ impl TantivyIndices {
     pub fn bm25_num_docs(&self) -> u64 {
         self.bm25_reader.searcher().num_docs()
     }
+}
+
+fn search_bm25_with(
+    bm25: &Index,
+    schema: &Bm25Schema,
+    reader: &IndexReader,
+    query: &str,
+    k: usize,
+) -> Result<Vec<(String, f32)>, String> {
+    if query.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let searcher = reader.searcher();
+    let parser = QueryParser::for_index(
+        bm25,
+        vec![schema.title, schema.body, schema.tags, schema.folder],
+    );
+    // QueryParser parse errors are usually syntax issues from user input;
+    // fall back to a simple-text query by escaping wildcards.
+    let q = match parser.parse_query(query) {
+        Ok(q) => q,
+        Err(_) => {
+            let cleaned = query.replace(|c: char| !c.is_alphanumeric() && c != ' ', " ");
+            parser
+                .parse_query(&cleaned)
+                .map_err(|e| format!("query parse: {e}"))?
+        }
+    };
+    let top = searcher
+        .search(&q, &TopDocs::with_limit(k).order_by_score())
+        .map_err(|e| format!("bm25 search: {e}"))?;
+    let mut hits = Vec::with_capacity(top.len());
+    for (score, addr) in top {
+        let doc: TantivyDocument = searcher
+            .doc(addr)
+            .map_err(|e| format!("bm25 doc fetch: {e}"))?;
+        if let Some(note_id) = read_stored_text(&doc, schema.note_id) {
+            hits.push((note_id, score));
+        }
+    }
+    Ok(hits)
 }
 
 /// Build the pre-tokenized SPLADE representation. Each token appears
@@ -441,7 +476,10 @@ fn build_splade_pretokenized(vec: &SpladeSparseVec) -> PreTokenizedString {
             });
         }
     }
-    PreTokenizedString { text: text_buf, tokens }
+    PreTokenizedString {
+        text: text_buf,
+        tokens,
+    }
 }
 
 fn read_stored_text(doc: &TantivyDocument, field: Field) -> Option<String> {
@@ -528,7 +566,10 @@ mod tests {
         idx.upsert_note_bm25("beta", "Beta", "body", "", "", 0);
         // Uncommitted: should not appear yet.
         let before = idx.list_bm25_note_ids().unwrap();
-        assert!(before.is_empty(), "uncommitted upserts are invisible to the reader");
+        assert!(
+            before.is_empty(),
+            "uncommitted upserts are invisible to the reader"
+        );
         idx.commit_bm25().unwrap();
         let mut after = idx.list_bm25_note_ids().unwrap();
         after.sort();

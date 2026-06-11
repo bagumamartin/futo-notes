@@ -282,7 +282,10 @@ mod tests {
         })
         .await
         .expect("probe must not panic");
-        assert!(probe.is_none(), "held inner lock must yield None, not block");
+        assert!(
+            probe.is_none(),
+            "held inner lock must yield None, not block"
+        );
         drop(guard);
     }
 

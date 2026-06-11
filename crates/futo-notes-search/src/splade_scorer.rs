@@ -173,7 +173,11 @@ impl DocSet for WeightedSpladeScorer {
     }
 
     fn size_hint(&self) -> u32 {
-        self.postings.iter().map(|(_, p)| p.size_hint()).max().unwrap_or(0)
+        self.postings
+            .iter()
+            .map(|(_, p)| p.size_hint())
+            .max()
+            .unwrap_or(0)
     }
 }
 

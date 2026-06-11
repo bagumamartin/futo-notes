@@ -39,6 +39,25 @@ export function getForYouNotes(
   return picked;
 }
 
+/**
+ * Fast path for callers that already hold notes sorted by modificationTime
+ * descending. Preserves getForYouNotes' id-descending tie behavior by widening
+ * only the boundary tie group before sorting and slicing.
+ */
+export function getForYouNotesFromSortedNotes(
+  notes: NotePreview[],
+  limit: number = 3,
+): NotePreview[] {
+  if (notes.length === 0 || limit <= 0) return [];
+  const capped = Math.min(limit, notes.length);
+  const boundaryMtime = notes[capped - 1].modificationTime;
+  let end = capped;
+  while (end < notes.length && notes[end].modificationTime === boundaryMtime) {
+    end++;
+  }
+  return notes.slice(0, end).sort(compareNotes).slice(0, limit);
+}
+
 function compareNotes(a: NotePreview, b: NotePreview): number {
   if (a.modificationTime !== b.modificationTime) {
     return b.modificationTime - a.modificationTime;

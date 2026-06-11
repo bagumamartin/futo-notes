@@ -12,6 +12,8 @@ import { Text } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { markdown } from '@codemirror/lang-markdown';
 import { liveMarkdownTransform, liveMarkdownRefresh } from './liveMarkdownTransform';
+import { _replaceTestNotesForBench } from './notes.svelte';
+import type { NotePreview } from '../types';
 
 interface DecoInfo {
   from: number;
@@ -25,6 +27,7 @@ const views: EditorView[] = [];
 afterEach(() => {
   for (const v of views) v.destroy();
   views.length = 0;
+  _replaceTestNotesForBench([]);
   vi.restoreAllMocks();
 });
 
@@ -36,6 +39,16 @@ function setup(doc: string): EditorView {
   });
   views.push(view);
   return view;
+}
+
+function note(id: string): NotePreview {
+  return {
+    id,
+    title: id.split('/').pop() ?? id,
+    preview: '',
+    modificationTime: Date.now(),
+    tags: [],
+  };
 }
 
 /** Collect all decorations from the plugin's DecorationSet. */
@@ -58,6 +71,53 @@ function collectDecos(view: EditorView): DecoInfo[] {
 
 function withClass(decos: DecoInfo[], cls: string): DecoInfo[] {
   return decos.filter(d => d.class?.includes(cls));
+}
+
+function pluginDecorationSet(view: EditorView): unknown {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const plugin: any = view.plugin(liveMarkdownTransform);
+  if (!plugin) throw new Error('liveMarkdownTransform plugin not found');
+  return plugin.decorations;
+}
+
+function firstWidget(view: EditorView): unknown {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const plugin: any = view.plugin(liveMarkdownTransform);
+  if (!plugin) throw new Error('liveMarkdownTransform plugin not found');
+  const cur = plugin.decorations.iter();
+  while (cur.value) {
+    const widget = cur.value.spec.widget;
+    if (widget) return widget;
+    cur.next();
+  }
+  return null;
+}
+
+function firstWidgetRange(view: EditorView): { from: number; to: number; widget: unknown } | null {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const plugin: any = view.plugin(liveMarkdownTransform);
+  if (!plugin) throw new Error('liveMarkdownTransform plugin not found');
+  const cur = plugin.decorations.iter();
+  while (cur.value) {
+    const widget = cur.value.spec.widget;
+    if (widget) return { from: cur.from, to: cur.to, widget };
+    cur.next();
+  }
+  return null;
+}
+
+function lastWidgetRange(view: EditorView): { from: number; to: number; widget: unknown } | null {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const plugin: any = view.plugin(liveMarkdownTransform);
+  if (!plugin) throw new Error('liveMarkdownTransform plugin not found');
+  let result: { from: number; to: number; widget: unknown } | null = null;
+  const cur = plugin.decorations.iter();
+  while (cur.value) {
+    const widget = cur.value.spec.widget;
+    if (widget) result = { from: cur.from, to: cur.to, widget };
+    cur.next();
+  }
+  return result;
 }
 
 describe('liveMarkdownTransform decorations', () => {
@@ -111,6 +171,18 @@ describe('liveMarkdownTransform decorations', () => {
       const view = setup('before\n\n```\n[[not a link]]\n```\n\nafter');
       expect(withClass(collectDecos(view), 'cm-md-wikilink')).toHaveLength(0);
     });
+
+    it('refreshes cached wikilink resolution when the note index changes', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('[[Target]]');
+      let wikilink = withClass(collectDecos(view), 'cm-md-wikilink')[0];
+      expect(wikilink.class).not.toContain('cm-md-wikilink-broken');
+
+      _replaceTestNotesForBench([]);
+      view.dispatch({ effects: liveMarkdownRefresh.of(null) });
+      wikilink = withClass(collectDecos(view), 'cm-md-wikilink')[0];
+      expect(wikilink.class).toContain('cm-md-wikilink-broken');
+    });
   });
 
   // ── Inline tags ───────────────────────────────────────────────────
@@ -148,6 +220,18 @@ describe('liveMarkdownTransform decorations', () => {
     it('skips tags inside inline code', () => {
       const view = setup('before `#notag` after');
       expect(withClass(collectDecos(view), 'cm-md-tag')).toHaveLength(0);
+    });
+
+    it('skips tags inside fenced code blocks', () => {
+      const view = setup('before #real\n\n```\n#notag\n```\n\nafter #also');
+      const tags = withClass(collectDecos(view), 'cm-md-tag');
+      expect(tags).toHaveLength(4);
+      expect(tags.map((d) => [d.from, d.to])).toEqual([
+        [7, 8],
+        [8, 12],
+        [36, 37],
+        [37, 41],
+      ]);
     });
 
     it('decorates multiple tags on one line', () => {
@@ -205,6 +289,314 @@ describe('liveMarkdownTransform decorations', () => {
       check(); // after cursor move
       view.dispatch({ selection: { anchor: 15 } });
       check(); // after second cursor move
+    });
+
+    it('reuses decorations for collapsed same-line cursor moves outside reveal-sensitive ranges', () => {
+      const view = setup(
+        'plain cursor movement line\n' +
+        Array.from({ length: 100 }, (_, i) => `line ${i} with **bold** [[wiki-${i}]] #tag${i}`).join('\n')
+      );
+
+      view.dispatch({ selection: { anchor: 3 } });
+      const before = pluginDecorationSet(view);
+
+      view.dispatch({ selection: { anchor: 4 } });
+      expect(pluginDecorationSet(view)).toBe(before);
+    });
+
+    it('reuses decorations for collapsed cross-line cursor moves outside reveal-sensitive ranges', () => {
+      const view = setup(
+        'first plain cursor line\n' +
+        'second plain cursor line\n' +
+        Array.from({ length: 100 }, (_, i) => `line ${i} with **bold** [[wiki-${i}]] #tag${i}`).join('\n')
+      );
+
+      const first = view.state.doc.line(1);
+      const second = view.state.doc.line(2);
+      view.dispatch({ selection: { anchor: first.from + 3 } });
+      const before = pluginDecorationSet(view);
+
+      view.dispatch({ selection: { anchor: second.from + 3 } });
+      expect(pluginDecorationSet(view)).toBe(before);
+    });
+
+    it('rebuilds when a same-line cursor move enters reveal-sensitive markdown', () => {
+      const view = setup('text [[foo]] more');
+      view.focus();
+      view.contentDOM.dispatchEvent(new FocusEvent('focus', { bubbles: true }));
+
+      view.dispatch({ selection: { anchor: 0 } });
+      const before = pluginDecorationSet(view);
+
+      view.dispatch({ selection: { anchor: 7 } });
+      expect(pluginDecorationSet(view)).not.toBe(before);
+    });
+
+    it('rebuilds when a cross-line cursor move enters reveal-sensitive markdown', () => {
+      const view = setup('plain cursor line\n# Heading');
+      view.focus();
+      view.contentDOM.dispatchEvent(new FocusEvent('focus', { bubbles: true }));
+
+      const first = view.state.doc.line(1);
+      const heading = view.state.doc.line(2);
+      view.dispatch({ selection: { anchor: first.from + 3 } });
+      const before = pluginDecorationSet(view);
+
+      view.dispatch({ selection: { anchor: heading.from + 2 } });
+      expect(pluginDecorationSet(view)).not.toBe(before);
+    });
+
+    it('maps existing decorations through neutral plain-text edits', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('plain line\n[[Folder/Target]]');
+      const beforeWidget = firstWidget(view);
+      expect(beforeWidget).not.toBeNull();
+
+      view.dispatch({ changes: { from: 5, insert: 'x' } });
+
+      expect(firstWidget(view)).toBe(beforeWidget);
+      expect(firstWidgetRange(view)).toMatchObject({ from: 14, to: 27 });
+    });
+
+    it('maps plain edits on decorated lines when the edit stays outside source ranges', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('prefix [[Folder/Target]] suffix');
+      const before = firstWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: 3, insert: 'x' } });
+
+      const after = firstWidgetRange(view);
+      expect(after?.widget).toBe(before!.widget);
+      expect(after?.from).toBe(before!.from + 1);
+      expect(after?.to).toBe(before!.to + 1);
+    });
+
+    it('maps plain insertions exactly after a wikilink source range', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('prefix [[Folder/Target]] suffix');
+      const before = firstWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: 'prefix [[Folder/Target]]'.length, insert: 'x' } });
+
+      const after = firstWidgetRange(view);
+      expect(after?.widget).toBe(before!.widget);
+      expect(after?.from).toBe(before!.from);
+      expect(after?.to).toBe(before!.to);
+    });
+
+    it('maps plain insertions exactly after a markdown link source range', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('[label](https://example.com) [[Folder/Target]] suffix');
+      const before = lastWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: '[label](https://example.com)'.length, insert: 'x' } });
+
+      const after = lastWidgetRange(view);
+      expect(after?.widget).toBe(before!.widget);
+      expect(after?.from).toBe(before!.from + 1);
+      expect(after?.to).toBe(before!.to + 1);
+    });
+
+    it('maps plain insertions exactly after an emphasis source range', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('**bold** [[Folder/Target]] suffix');
+      const before = lastWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: '**bold**'.length, insert: 'x' } });
+
+      const after = lastWidgetRange(view);
+      expect(after?.widget).toBe(before!.widget);
+      expect(after?.from).toBe(before!.from + 1);
+      expect(after?.to).toBe(before!.to + 1);
+    });
+
+    it('maps plain edits inside blockquote body text after the marker', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('> prefix [[Folder/Target]] suffix');
+      const before = firstWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: '> prefix'.length, insert: 'x' } });
+
+      const after = firstWidgetRange(view);
+      expect(after?.widget).toBe(before!.widget);
+      expect(after?.from).toBe(before!.from + 1);
+      expect(after?.to).toBe(before!.to + 1);
+    });
+
+    it('maps plain edits inside heading body text after the marker', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('## prefix [[Folder/Target]] suffix');
+      const before = firstWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: '## prefix'.length, insert: 'x' } });
+
+      const after = firstWidgetRange(view);
+      expect(after?.widget).toBe(before!.widget);
+      expect(after?.from).toBe(before!.from + 1);
+      expect(after?.to).toBe(before!.to + 1);
+    });
+
+    it('maps plain edits inside list item body text after the marker', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('- prefix [[Folder/Target]] suffix');
+      const before = lastWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: '- prefix'.length, insert: 'x' } });
+
+      const after = lastWidgetRange(view);
+      expect(after?.widget).toBe(before!.widget);
+      expect(after?.from).toBe(before!.from + 1);
+      expect(after?.to).toBe(before!.to + 1);
+    });
+
+    it('maps plain insertions exactly after a blockquote marker', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('> prefix [[Folder/Target]] suffix');
+      const before = firstWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: '> '.length, insert: 'x' } });
+
+      const after = firstWidgetRange(view);
+      expect(after?.widget).toBe(before!.widget);
+      expect(after?.from).toBe(before!.from + 1);
+      expect(after?.to).toBe(before!.to + 1);
+    });
+
+    it('maps plain insertions exactly after a heading marker', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('## prefix [[Folder/Target]] suffix');
+      const before = firstWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: '## '.length, insert: 'x' } });
+
+      const after = firstWidgetRange(view);
+      expect(after?.widget).toBe(before!.widget);
+      expect(after?.from).toBe(before!.from + 1);
+      expect(after?.to).toBe(before!.to + 1);
+    });
+
+    it('maps plain insertions exactly after a list marker', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('- prefix [[Folder/Target]] suffix');
+      const before = lastWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: '- '.length, insert: 'x' } });
+
+      const after = lastWidgetRange(view);
+      expect(after?.widget).toBe(before!.widget);
+      expect(after?.from).toBe(before!.from + 1);
+      expect(after?.to).toBe(before!.to + 1);
+    });
+
+    it('rebuilds when a plain edit touches a decorated source range', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('prefix [[Folder/Target]] suffix');
+      const before = firstWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: before!.from, insert: 'x' } });
+
+      expect(firstWidgetRange(view)?.widget).not.toBe(before!.widget);
+    });
+
+    it('rebuilds when a plain edit touches a markdown link source range', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('[label](https://example.com) [[Folder/Target]] suffix');
+      const before = lastWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: 1, insert: 'x' } });
+
+      expect(lastWidgetRange(view)?.widget).not.toBe(before!.widget);
+    });
+
+    it('rebuilds when a plain edit touches an emphasis source range', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('**bold** [[Folder/Target]] suffix');
+      const before = lastWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: 2, insert: 'x' } });
+
+      expect(lastWidgetRange(view)?.widget).not.toBe(before!.widget);
+    });
+
+    it('rebuilds when a plain edit touches a blockquote marker', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('> prefix [[Folder/Target]] suffix');
+      const before = firstWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: 0, insert: 'x' } });
+
+      expect(firstWidgetRange(view)?.widget).not.toBe(before!.widget);
+    });
+
+    it('rebuilds when a plain edit touches a heading marker', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('## prefix [[Folder/Target]] suffix');
+      const before = firstWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: 0, insert: 'x' } });
+
+      expect(firstWidgetRange(view)?.widget).not.toBe(before!.widget);
+    });
+
+    it('rebuilds when a plain edit touches a list marker', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('- prefix [[Folder/Target]] suffix');
+      const before = lastWidgetRange(view);
+      expect(before).not.toBeNull();
+
+      view.dispatch({ changes: { from: 0, insert: 'x' } });
+
+      expect(lastWidgetRange(view)?.widget).not.toBe(before!.widget);
+    });
+
+    it('rebuilds when a plain-text edit creates markdown syntax', () => {
+      _replaceTestNotesForBench([note('Folder/Target')]);
+      const view = setup('plain line\n[[Folder/Target]]');
+      const beforeWidget = firstWidget(view);
+      expect(beforeWidget).not.toBeNull();
+
+      view.dispatch({ changes: { from: 5, insert: ' #' } });
+
+      expect(firstWidget(view)).not.toBe(beforeWidget);
+    });
+
+    it('skips tag and wikilink false positives in code using cached code ranges', () => {
+      _replaceTestNotesForBench([note('Real')]);
+      const view = setup(
+        'outside #real [[Real]] `#skip-inline [[Skip]]`\n\n```\n#skip-block [[Skip]]\n```'
+      );
+
+      const check = () => {
+        const tags = withClass(collectDecos(view), 'cm-md-tag');
+        expect(tags).toHaveLength(2);
+        expect(tags.map((d) => [d.from, d.to])).toEqual([
+          [8, 9],
+          [9, 13],
+        ]);
+
+        const wikilinks = withClass(collectDecos(view), 'cm-md-wikilink');
+        expect(wikilinks).toHaveLength(1);
+        expect(wikilinks[0]).toMatchObject({ from: 16, to: 20 });
+      };
+
+      check();
+      view.dispatch({ selection: { anchor: 1 } });
+      check();
     });
   });
 });

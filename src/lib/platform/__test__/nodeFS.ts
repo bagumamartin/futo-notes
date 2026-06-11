@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import type { DirFileEntry, FolderEntry, PlatformFS, NoteFile, NotePreviewMeta } from '../types';
+import type { DirFileEntry, FolderEntry, PlatformFS, NoteFile, NotePreviewMeta, NoteBody } from '../types';
 import { extractTags } from '$lib/rules';
 
 // Mirror futo-notes-model::{make_preview, note_tags} inline rather than
@@ -91,6 +91,16 @@ export function createNodeFS(): TestPlatformFS {
       return fs.readFileSync(filePath, 'utf-8');
     },
 
+    async readNotes(ids: string[]): Promise<NoteBody[]> {
+      return ids.map((id) => {
+        const filePath = path.join(tmpDir, `${id}.md`);
+        return {
+          id,
+          body: fs.existsSync(filePath) ? fs.readFileSync(filePath, 'utf-8') : '',
+        };
+      });
+    },
+
     async writeNote(id: string, content: string, modifiedAtMs?: number): Promise<number> {
       const filePath = path.join(tmpDir, `${id}.md`);
       ensureDir(filePath);
@@ -125,6 +135,12 @@ export function createNodeFS(): TestPlatformFS {
 
     async noteExists(id: string): Promise<boolean> {
       return fs.existsSync(path.join(tmpDir, `${id}.md`));
+    },
+
+    async noteMtime(id: string): Promise<number | null> {
+      const filePath = path.join(tmpDir, `${id}.md`);
+      if (!fs.existsSync(filePath)) return null;
+      return fs.statSync(filePath).mtimeMs;
     },
 
     async deleteAllContent(): Promise<void> {

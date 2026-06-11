@@ -9,9 +9,9 @@
 //! IPC contract (command names, camelCase input/output shapes, emitted
 //! events) is preserved byte-for-byte.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::collections::HashMap;
 
 use futo_notes_sync::live::{LiveFuture, LiveHandle, SyncSessionListener};
 use futo_notes_sync::{ConnectedState, SyncCounts, SyncProgress};
@@ -490,7 +490,8 @@ mod tests {
         assert_eq!(parsed.server_url, "http://x");
 
         // e2ee_resume input: serverUrl/token/userId/collectionId/password
-        let raw = r#"{"serverUrl":"u","token":"t","userId":"id","collectionId":"c","password":"p"}"#;
+        let raw =
+            r#"{"serverUrl":"u","token":"t","userId":"id","collectionId":"c","password":"p"}"#;
         let parsed: E2eeResumeInput = serde_json::from_str(raw).unwrap();
         assert_eq!(parsed.user_id, "id");
 

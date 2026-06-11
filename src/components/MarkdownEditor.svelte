@@ -27,7 +27,14 @@
     setSuppressSelectionReveal
   } from '$lib/liveMarkdownTransform';
   import { getImageWebPath } from '$lib/fileSystem';
-  import { buildSetContentTransaction, readDocContent, type SetEditorContentOptions, type SetContentResult } from '$lib/editorContentSync';
+  import {
+    buildSetContentTransaction,
+    readDocContent,
+    readHeaderTagBlockContent,
+    type SetEditorContentOptions,
+    type SetContentResult
+  } from '$lib/editorContentSync';
+  import type { EditorChangePayload } from '$lib/noteSession.svelte';
   import { hasFileSystem, isIOS, isMobile } from '$lib/platform';
   import { toggleBold, toggleItalic, toggleStrikethrough, isListLine } from '$lib/markdownToolbar';
   import { imagePasteHandler } from '$lib/imagePaste';
@@ -39,7 +46,7 @@
 
   interface Props {
     content?: string;
-    onchange?: (content: string) => void;
+    onchange?: (change?: EditorChangePayload) => void;
     onfocuschange?: (focused: boolean) => void;
     oncursorcontext?: (ctx: { onListLine: boolean }) => void;
     scrollParent?: HTMLElement | null;
@@ -62,8 +69,9 @@
   let editorOwnsContent = false;
 
   // Coalesce rapid doc changes (paste, composition, multi-cursor) into
-  // a single onchange + toString() per animation frame.
+  // a single onchange delivery per animation frame.
   let onchangeRafId = 0;
+  let suppressProgrammaticOnchange = 0;
 
   // Pre-allocated options for external content updates — avoids object
   // allocation per $effect trigger.
@@ -733,11 +741,18 @@
       }),
       EditorView.updateListener.of(update => {
         if (update.docChanged && onchange) {
+          if (suppressProgrammaticOnchange > 0) {
+            if (onchangeRafId) {
+              cancelAnimationFrame(onchangeRafId);
+              onchangeRafId = 0;
+            }
+            return;
+          }
           editorOwnsContent = true;
-          // Coalesce rapid changes into one toString() + onchange per frame.
+          // Coalesce rapid changes into one onchange per frame.
           // Paste, IME composition, and multi-cursor edits can fire multiple
-          // docChanged updates in the same frame — this avoids O(n) string
-          // allocation for each intermediate state.
+          // docChanged updates in the same frame. The payload contains only the
+          // header-tag prefix; the save path reads full content lazily at flush.
           //
           // Hidden documents get the change synchronously instead: rAF does
           // not fire while the window is hidden/occluded (macOS WKWebView
@@ -750,11 +765,11 @@
               cancelAnimationFrame(onchangeRafId);
               onchangeRafId = 0;
             }
-            onchange(update.state.doc.toString());
+            onchange({ headerContent: readHeaderTagBlockContent(update.state.doc) });
           } else if (!onchangeRafId) {
             onchangeRafId = requestAnimationFrame(() => {
               onchangeRafId = 0;
-              if (view) onchange(view.state.doc.toString());
+              if (view) onchange({ headerContent: readHeaderTagBlockContent(view.state.doc) });
             });
           }
         }
@@ -935,7 +950,12 @@
       anchorBlockTop = 0;
       compensating = false;
     }
-    view.dispatch(result.spec);
+    suppressProgrammaticOnchange++;
+    try {
+      view.dispatch(result.spec);
+    } finally {
+      suppressProgrammaticOnchange--;
+    }
     // Defer image preloading — only scan the inserted text (not the full doc)
     // so incremental sync updates don't re-scan the entire document.
     const preloadText = result.insertedText;

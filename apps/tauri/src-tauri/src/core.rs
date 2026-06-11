@@ -1,3 +1,8 @@
+#[cfg(test)]
+use futo_notes_core::files::set_file_mtime_ms;
+use futo_notes_core::files::{file_mtime_ms, safe_note_path};
+#[cfg(test)]
+use futo_notes_core::hash::hash_sha256_bytes;
 use notify::{
     event::{ModifyKind, RenameMode},
     Config as NotifyConfig, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
@@ -8,11 +13,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use futo_notes_core::files::{file_mtime_ms, safe_note_path};
-#[cfg(test)]
-use futo_notes_core::files::set_file_mtime_ms;
-#[cfg(test)]
-use futo_notes_core::hash::hash_sha256_bytes;
 use tauri::{AppHandle, Emitter, Manager, State};
 use walkdir::WalkDir;
 
@@ -373,7 +373,10 @@ pub async fn fs_save_image(app: AppHandle, source_path: String) -> Result<String
 pub async fn fs_paste_clipboard_image(app: AppHandle) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         use tauri_plugin_clipboard_manager::ClipboardExt;
-        let image = app.clipboard().read_image().map_err(|e| format!("Clipboard read failed: {e}"))?;
+        let image = app
+            .clipboard()
+            .read_image()
+            .map_err(|e| format!("Clipboard read failed: {e}"))?;
         let (width, height) = (image.width(), image.height());
         if width == 0 || height == 0 {
             return Err("No image in clipboard".to_string());
@@ -694,11 +697,9 @@ pub async fn notes_dir_override_load(app: AppHandle) -> Result<Option<String>, S
 
 #[tauri::command]
 pub async fn notes_dir_override_save(app: AppHandle, dir: Option<String>) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        save_notes_dir_override(&app, dir.as_deref())
-    })
-    .await
-    .map_err(task_join_err)?
+    tauri::async_runtime::spawn_blocking(move || save_notes_dir_override(&app, dir.as_deref()))
+        .await
+        .map_err(task_join_err)?
 }
 
 /// Resolves the default notes root, honoring the FUTO_NOTES_DATA_DIR env var
@@ -803,7 +804,9 @@ pub async fn fs_delete_folder(app: AppHandle, path: String) -> Result<(), String
             if let Err(err) = trash::delete(&target) {
                 // Fall back to hard delete if trash isn't available
                 // (e.g. headless CI without a desktop environment).
-                eprintln!("[folder-delete] trash::delete failed: {err}; falling back to hard delete");
+                eprintln!(
+                    "[folder-delete] trash::delete failed: {err}; falling back to hard delete"
+                );
                 fs::remove_dir_all(&target).map_err(io_err_to_string)?;
             }
         }
@@ -818,11 +821,7 @@ pub async fn fs_delete_folder(app: AppHandle, path: String) -> Result<(), String
 }
 
 #[tauri::command]
-pub async fn fs_move_note(
-    app: AppHandle,
-    from_id: String,
-    to_id: String,
-) -> Result<(), String> {
+pub async fn fs_move_note(app: AppHandle, from_id: String, to_id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = notes_root(&app)?;
         let from_abs = safe_note_path(&base, &from_id)?;
@@ -1097,8 +1096,10 @@ mod tests {
         fs::write(dir.join("long.md"), "a".repeat(1024)).unwrap();
 
         let result = fs_list_notes_with_meta_impl(&dir).unwrap();
-        let by_name: std::collections::HashMap<&str, u64> =
-            result.iter().map(|e| (e.name.as_str(), e.size_bytes)).collect();
+        let by_name: std::collections::HashMap<&str, u64> = result
+            .iter()
+            .map(|e| (e.name.as_str(), e.size_bytes))
+            .collect();
         assert_eq!(by_name["short.md"], 2);
         assert_eq!(by_name["long.md"], 1024);
         cleanup_temp_dir(&dir);
@@ -1415,6 +1416,4 @@ mod tests {
             "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
         );
     }
-
-
 }
