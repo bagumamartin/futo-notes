@@ -30,6 +30,46 @@ SettingsScreen.kt *(Android)*, SettingsView.swift *(iOS)*
   files.
 - **Crash reporting**: "Share crash reports" toggle with a nested "Always
   send automatically" (see app.md for the dialog flow).
+- **Labs — Generate Daily Briefing** (iOS native pre-MVP): a manual row opens a
+  run sheet and immediately starts an on-device Apple Foundation Models daily
+  briefing pipeline. While running, it shows the current stage, note-level
+  distillation progress, and a Cancel button; cancel leaves completed
+  distillation checkpoints under `.generated/briefing/distilled/` so a later run
+  resumes. Completion persists stats to `.generated/briefing/last-run.json` and
+  `runs/`, writes/replaces the visible note `Briefings/Daily Briefing
+  YYYY-MM-DD.md`, and shows totals for wall time, selected/distilled/cached
+  notes, digest token estimates/effective tok/s, verification flags, thermal
+  state, battery, iOS version, and device model. The digest cites source notes
+  as `[[wikilinks]]`; verification flags citations of notes outside the
+  distillation bundle and mid-sentence capitalized entities absent from it
+  (sentence/bullet/heading-initial capitalization is ignored as structural). A
+  digest cut off at the response-token cap is trimmed back to the last complete
+  sentence and flagged. Notes whose distillation overflows the model context
+  retry once at half the prompt budget. If the system model is unavailable, the
+  sheet stops with the concrete availability reason and stats — except simulator
+  builds, which fall back to a local heuristic digest (clearly labeled in the
+  output note) so the pipeline stays testable without Apple Intelligence.
+- **Labs — Briefing style** (iOS native): a free-text field where the user
+  describes the briefing they want (focus, tone, structure — e.g. D&D session
+  prep, research review, journal recap). Persisted as `futo.briefingStyle`
+  (UserDefaults); empty = default chief-of-staff brief. The style shapes the
+  digest instructions but the grounding contract (facts only from notes,
+  `[[wikilink]]` citations, word cap) is fixed and stated last so it always
+  applies; style text is clipped to 600 chars. The output note's Run stats
+  record which style was used.
+- **Labs — Digest Experiments** (iOS native, dev tooling): runs every digest
+  prompt/pipeline variant over the same distillation bundle (cache shared with
+  the daily briefing) and writes a side-by-side comparison note
+  `Briefings/Digest Experiments YYYY-MM-DD.md` plus a machine-readable record
+  at `.generated/briefing/experiments-last.json`. Debug builds also accept the
+  `FUTO_BRIEFING_EXPERIMENTS=1` launch environment variable for headless
+  automated runs (restores seeded note mtimes from `.seed-mtimes.json` first).
+
+> **Gap:** Daily briefing Labs is iOS native only; Android has no equivalent
+> manual trigger yet.
+
+> **Gap:** Daily briefing is manual only; scheduled overnight/background runs
+> are not implemented yet.
 - **Danger zone — Full reset**: same two-tap arm/confirm contract as the
   Tauri shell below — first tap arms ("Tap again to confirm" / "this cannot
   be undone!"), second tap deletes everything under the vault root

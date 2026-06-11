@@ -57,6 +57,41 @@ struct FutoNotesApp: App {
                     // a slow/offline server can't delay the crash dialog.
                     await crash.processPendingReports()
                     await sync.restoreSession(notesRoot: store.notesRoot.path)
+                    #if FUTO_DEBUG_BUILD
+                    // Headless digest-experiments trigger for automated device
+                    // runs: `devicectl device process launch -e ...` with
+                    // FUTO_BRIEFING_EXPERIMENTS=1 runs every digest variant and
+                    // writes the comparison note + JSON record, no UI driving
+                    // needed. Debug builds only.
+                    if ProcessInfo.processInfo.environment["FUTO_BRIEFING_EXPERIMENTS"] == "1" {
+                        // Seeded notes arrive with reset mtimes; restore the
+                        // originals (recency selection + variant D depend on
+                        // them), then rescan so the store sees the new dates.
+                        let applied = BriefingSeedMtimes.apply(notesRoot: store.notesRoot)
+                        if applied > 0 {
+                            NSLog("[BriefingExperiments] restored %d seeded mtimes", applied)
+                            store.liveDataChanged()
+                            try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        }
+                        let engine = BriefingEngine()
+                        // FUTO_BRIEFING_PERSONAS="desc1|||desc2" swaps the
+                        // variant set for baseline + per-persona custom styles.
+                        let personas = ProcessInfo.processInfo.environment["FUTO_BRIEFING_PERSONAS"]
+                            .map { $0.components(separatedBy: "|||").filter { !$0.isEmpty } }
+                        // FUTO_BRIEFING_REALPROMPT="<style>" runs the
+                        // real-prompt strategy set (control + 5 strategies).
+                        let realPrompt = ProcessInfo.processInfo.environment["FUTO_BRIEFING_REALPROMPT"]
+                        let result = await engine.runExperiments(
+                            store: store,
+                            personas: personas,
+                            realPromptStyle: realPrompt
+                        ) { p in
+                            NSLog("[BriefingExperiments] %@ — %@", p.stage, p.detail)
+                        }
+                        NSLog("[BriefingExperiments] headless run finished: %@",
+                              result.noteId ?? (result.error ?? "unknown"))
+                    }
+                    #endif
                 }
         }
         // Pause the SSE stream while backgrounded and re-open it on foreground —

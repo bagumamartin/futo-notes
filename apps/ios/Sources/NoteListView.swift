@@ -62,6 +62,7 @@ struct NoteListView: View {
                     } label: {
                         Image(systemName: "gearshape")
                     }
+                    .accessibilityLabel("Settings")
                     .tint(Theme.primary)
                 }
                 ToolbarItem(placement: .topBarLeading) {
@@ -70,6 +71,7 @@ struct NoteListView: View {
                     } label: {
                         Image(systemName: sync.connected ? "checkmark.icloud" : "icloud")
                     }
+                    .accessibilityLabel("Sync")
                     .tint(Theme.primary)
                 }
             }

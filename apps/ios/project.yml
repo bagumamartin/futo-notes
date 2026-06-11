@@ -70,6 +70,7 @@ targets:
       # exception — it must behave byte-identically to before this change.
       configs:
         Debug:
+          ENABLE_TESTABILITY: "YES"
           PRODUCT_BUNDLE_IDENTIFIER: com.futo.notes.dev
           INFOPLIST_KEY_CFBundleDisplayName: "FUTO Notes Dev"
           # Dev keychain group must match the dev bundle id.
@@ -87,3 +88,44 @@ targets:
           INFOPLIST_FILE: Info.debug.plist
         Release:
           PRODUCT_BUNDLE_IDENTIFIER: com.futo.notes
+
+  FutoNotesNativeTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Tests
+    dependencies:
+      - target: FutoNotesNative
+    settings:
+      base:
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/FutoNotesNative.app/FutoNotesNative"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+  FutoNotesNativeUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: UITests
+    dependencies:
+      - target: FutoNotesNative
+    settings:
+      base:
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_TARGET_NAME: FutoNotesNative
+
+schemes:
+  FutoNotesNative:
+    build:
+      targets:
+        FutoNotesNative: all
+        FutoNotesNativeTests: [test]
+        FutoNotesNativeUITests: [test]
+    test:
+      targets:
+        - FutoNotesNativeTests
+        - FutoNotesNativeUITests

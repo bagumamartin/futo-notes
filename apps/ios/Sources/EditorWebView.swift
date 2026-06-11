@@ -145,6 +145,8 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             FutoAssetSchemeHandler(), forURLScheme: FutoAssetSchemeHandler.scheme)
 
         let wv = WKWebView(frame: .zero, configuration: config)
+        wv.accessibilityIdentifier = "MarkdownEditorWebView"
+        wv.accessibilityLabel = "Markdown editor"
         wv.isOpaque = false
         wv.backgroundColor = .clear
         wv.scrollView.backgroundColor = .clear

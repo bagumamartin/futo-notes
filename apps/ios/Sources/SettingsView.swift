@@ -20,6 +20,9 @@ struct SettingsView: View {
     @AppStorage("futo.crashReporting.alwaysSend") private var crashAlwaysSend = false
 
     @State private var showSync = false
+    @State private var showBriefing = false
+    @State private var showExperiments = false
+    @AppStorage("futo.briefingStyle") private var briefingStyle = ""
     /// Full reset is double-confirmed in place: first tap arms the button,
     /// second tap runs. Re-disarmed when the sheet goes away.
     @State private var resetArmed = false
@@ -51,6 +54,37 @@ struct SettingsView: View {
                         Text("Auto").tag("auto")
                     }
                     .pickerStyle(.segmented)
+                }
+
+                Section("Labs") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Briefing style")
+                            .font(.subheadline)
+                        TextField(
+                            "e.g. Focus on my D&D campaign: recap the last session, open plot threads, what to prep next…",
+                            text: $briefingStyle,
+                            axis: .vertical
+                        )
+                        .lineLimit(2...5)
+                        .font(.subheadline)
+                        Text("Describe the briefing you want — focus, tone, structure. Leave empty for the default chief-of-staff brief.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button {
+                        showBriefing = true
+                    } label: {
+                        row(label: "Generate Daily Briefing",
+                            system: "sparkles",
+                            value: "Manual")
+                    }
+                    Button {
+                        showExperiments = true
+                    } label: {
+                        row(label: "Digest Experiments",
+                            system: "flask",
+                            value: "Compare")
+                    }
                 }
 
                 Section("Editor") {
@@ -122,6 +156,13 @@ struct SettingsView: View {
             .sheet(isPresented: $showSync) {
                 SyncView()
                     .environmentObject(sync)
+                    .environmentObject(store)
+            }
+            .sheet(isPresented: $showExperiments) {
+                BriefingExperimentsView()
+            }
+            .sheet(isPresented: $showBriefing) {
+                BriefingView()
                     .environmentObject(store)
             }
             .onDisappear { resetArmed = false }
