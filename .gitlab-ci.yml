@@ -916,6 +916,63 @@ build:ios-native:
 .proxmox_auth: &proxmox_auth
   - export PROXMOX_AUTH="PVEAPIToken=${PROXMOX_USER}!${PROXMOX_TOKEN_ID}=${PROXMOX_TOKEN_SECRET}"
 
+.cleanup_windows_vm: &cleanup_windows_vm
+  - |
+    set +e
+    PROXMOX_HOST="${PROXMOX_HOST:-127.0.0.1}"
+    PROXMOX_NODE="${PROXMOX_NODE:-green}"
+    export PROXMOX_AUTH="PVEAPIToken=${PROXMOX_USER}!${PROXMOX_TOKEN_ID}=${PROXMOX_TOKEN_SECRET}"
+
+    if [ -z "${VMID:-}" ]; then
+      echo "No VMID found, skipping cleanup."
+      exit 0
+    fi
+
+    vm_status() {
+      curl -s -k \
+        -H "Authorization: ${PROXMOX_AUTH}" \
+        "https://${PROXMOX_HOST}:8006/api2/json/nodes/${PROXMOX_NODE}/qemu/${VMID}/status/current" \
+        | jq -r '.data.status // empty' 2>/dev/null
+    }
+
+    STATUS="$(vm_status)"
+    if [ -z "$STATUS" ]; then
+      echo "VM ${VMID} is already absent or status is unavailable."
+      exit 0
+    fi
+
+    if [ "$STATUS" != "stopped" ]; then
+      echo "Stopping VM ${VMID}..."
+      curl -s -k -X POST \
+        -H "Authorization: ${PROXMOX_AUTH}" \
+        "https://${PROXMOX_HOST}:8006/api2/json/nodes/${PROXMOX_NODE}/qemu/${VMID}/status/stop" \
+        >/dev/null || true
+    else
+      echo "VM ${VMID} is already stopped."
+    fi
+
+    echo "Waiting for VM ${VMID} to stop..."
+    for i in $(seq 1 30); do
+      STATUS="$(vm_status)"
+      if [ -z "$STATUS" ]; then
+        echo "VM ${VMID} disappeared before delete."
+        exit 0
+      fi
+      if [ "$STATUS" = "stopped" ]; then
+        echo "VM ${VMID} stopped."
+        break
+      fi
+      sleep 5
+    done
+
+    echo "Deleting VM ${VMID}..."
+    curl -s -k -X DELETE \
+      -H "Authorization: ${PROXMOX_AUTH}" \
+      "https://${PROXMOX_HOST}:8006/api2/json/nodes/${PROXMOX_NODE}/qemu/${VMID}" \
+      >/dev/null || true
+    echo "VM ${VMID} delete requested."
+    exit 0
+
 windows:provision:
   stage: build
   needs:
@@ -1022,6 +1079,9 @@ build:windows:
     - job: windows:provision
       artifacts: true
   before_script: []
+  variables:
+    PROXMOX_HOST: "127.0.0.1"
+    PROXMOX_NODE: "green"
   script:
     # Wait for SSH to be ready
     - |
@@ -1065,6 +1125,7 @@ build:windows:
     paths:
       - windows-artifacts/*
     expire_in: 4 weeks
+  after_script: *cleanup_windows_vm
   rules:
     - if: $CI_COMMIT_TAG
 
@@ -1118,38 +1179,10 @@ windows:cleanup:
       artifacts: true
     - job: build:windows
   when: always
-  before_script:
-    - *proxmox_auth
   variables:
     PROXMOX_HOST: "127.0.0.1"
     PROXMOX_NODE: "green"
-  script:
-    - |
-      if [ -z "$VMID" ]; then
-        echo "No VMID found, skipping cleanup."
-        exit 0
-      fi
-      echo "Stopping VM $VMID..."
-      curl -s -k -X POST \
-        -H "Authorization: ${PROXMOX_AUTH}" \
-        "https://${PROXMOX_HOST}:8006/api2/json/nodes/${PROXMOX_NODE}/qemu/${VMID}/status/stop"
-    - |
-      echo "Waiting for VM to stop..."
-      for i in $(seq 1 30); do
-        STATUS=$(curl -s -k \
-          -H "Authorization: ${PROXMOX_AUTH}" \
-          "https://${PROXMOX_HOST}:8006/api2/json/nodes/${PROXMOX_NODE}/qemu/${VMID}/status/current" | jq -r '.data.status')
-        if [ "$STATUS" = "stopped" ]; then
-          echo "VM stopped!"
-          break
-        fi
-        sleep 5
-      done
-    - |
-      curl -s -k -X DELETE \
-        -H "Authorization: ${PROXMOX_AUTH}" \
-        "https://${PROXMOX_HOST}:8006/api2/json/nodes/${PROXMOX_NODE}/qemu/${VMID}"
-      echo "VM ${VMID} deleted"
+  script: *cleanup_windows_vm
   rules:
     - if: $CI_COMMIT_TAG
 
