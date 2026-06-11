@@ -3,11 +3,19 @@ import XCTest
 
 @available(iOS 26.0, *)
 final class BriefingExperimentsTests: XCTestCase {
-    func testCleanedSourceTitleStripsEchoedHeadingMarkers() {
-        XCTAssertEqual(BriefingExperimentVariants.cleanedSourceTitle("### android bugs"), "android bugs")
-        XCTAssertEqual(BriefingExperimentVariants.cleanedSourceTitle("  Mason takehome "), "Mason takehome")
+    func testStructuredDigestInstructionsCarryQualityRules() {
+        let instructions = BriefingGeneration.structuredDigestInstructions
+        XCTAssertTrue(instructions.contains("never generic advice"))
+        XCTAssertTrue(instructions.contains("more than two points from the same note"))
+        XCTAssertTrue(instructions.contains("exactly match one of the note titles"))
+        XCTAssertTrue(instructions.contains("open questions or blockers"))
+    }
 
-        let markdown = BriefingExperimentVariants.renderFlexibleDigest([
+    func testCleanedSourceTitleStripsEchoedHeadingMarkers() {
+        XCTAssertEqual(BriefingGeneration.cleanedSourceTitle("### android bugs"), "android bugs")
+        XCTAssertEqual(BriefingGeneration.cleanedSourceTitle("  Mason takehome "), "Mason takehome")
+
+        let markdown = BriefingGeneration.renderFlexibleDigest([
             ("Today", [("Fix the sync message", "### android bugs")])
         ])
         XCTAssertTrue(markdown.contains("- Fix the sync message [[android bugs]]"))
@@ -37,15 +45,16 @@ final class BriefingExperimentsTests: XCTestCase {
     }
 
     func testRenderGuidedDigestEmitsSectionsAndWikilinks() {
-        let markdown = BriefingExperimentVariants.renderGuidedDigest(
+        let markdown = BriefingGeneration.renderGuidedDigest(
             topPriorities: [("Ship the takehome demo", "Mason takehome")],
-            blocked: [],
+            openQuestions: [],
             nextActions: [("Fix sync complete message", "android bugs"), ("Review plan", "")]
         )
 
         XCTAssertTrue(markdown.contains("## Top priorities"))
         XCTAssertTrue(markdown.contains("- Ship the takehome demo [[Mason takehome]]"))
-        XCTAssertTrue(markdown.contains("- Nothing is blocked."))
+        XCTAssertTrue(markdown.contains("## Open questions"))
+        XCTAssertTrue(markdown.contains("- No open questions in the notes."))
         XCTAssertTrue(markdown.contains("- Fix sync complete message [[android bugs]]"))
         // An empty source title renders without a dangling wikilink.
         XCTAssertTrue(markdown.contains("- Review plan\n") || markdown.hasSuffix("- Review plan"))
@@ -147,7 +156,7 @@ final class BriefingExperimentsTests: XCTestCase {
     }
 
     func testRenderFlexibleDigestEmitsModelChosenSections() {
-        let markdown = BriefingExperimentVariants.renderFlexibleDigest([
+        let markdown = BriefingGeneration.renderFlexibleDigest([
             ("Most important today", [("Ship the takehome demo", "Mason takehome")]),
             ("Don't forget", [("Reply about the boys trip", "Boys trip pack list"), ("No source", "")])
         ])

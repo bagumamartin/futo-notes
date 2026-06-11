@@ -7,8 +7,8 @@ flag gaps the codebase suggests have been implemented.
 
 ## settings.md
 
-- [settings.md:68](settings.md#L68) — Daily briefing Labs is iOS native only; Android has no equivalent manual trigger yet.
-- [settings.md:71](settings.md#L71) — Daily briefing is manual only; scheduled overnight/background runs are not implemented yet.
+- [settings.md:76](settings.md#L76) — Daily briefing Labs is iOS native only; Android has no equivalent manual trigger yet.
+- [settings.md:79](settings.md#L79) — Daily briefing is manual only; scheduled overnight/background runs are not implemented yet.
 
 ## sync.md
 

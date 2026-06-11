@@ -32,6 +32,48 @@ struct GeneratedNoteDistillation {
     }
 }
 
+@available(iOS 26.0, macOS 26.0, *)
+@Generable(description: "A daily briefing digest grounded in the provided notes")
+struct GeneratedDigestSections {
+    @Guide(description: "The 1 to 3 things that matter most today, most important first")
+    var top_priorities: [GeneratedDigestPoint]
+
+    @Guide(description: "Open questions or blockers found in the notes. Empty if there are none")
+    var open_questions: [GeneratedDigestPoint]
+
+    @Guide(description: "The 2 to 5 concrete next actions, as imperatives, most important first")
+    var next_actions: [GeneratedDigestPoint]
+}
+
+@available(iOS 26.0, macOS 26.0, *)
+@Generable(description: "One briefing point grounded in a single source note")
+struct GeneratedDigestPoint {
+    @Guide(description: "One concrete, specific sentence using facts from the note. No generic advice")
+    var point: String
+
+    @Guide(description: "The exact title of the source note this point came from")
+    var source_note_title: String
+}
+
+/// Structured digest with model-chosen sections — keeps guided generation's
+/// guarantees (citations by construction, no mid-sentence truncation) while
+/// letting a user-described briefing style dictate the sections themselves.
+@available(iOS 26.0, macOS 26.0, *)
+@Generable(description: "A briefing fulfilling the user's requested style, grounded in the provided notes")
+struct GeneratedFlexibleDigest {
+    @Guide(description: "1 to 4 sections that together fulfill the user's requested briefing")
+    var sections: [GeneratedFlexibleSection]
+}
+
+@available(iOS 26.0, macOS 26.0, *)
+@Generable(description: "One section of the briefing")
+struct GeneratedFlexibleSection {
+    @Guide(description: "Short section heading matching the user's request")
+    var heading: String
+
+    var points: [GeneratedDigestPoint]
+}
+
 /// The Foundation Models calls shared by the iOS app (BriefingEngine) and the
 /// macOS harness (apps/ios/Harness). UIKit-free on purpose: everything here
 /// must behave identically on both platforms so a harness run on a Mac
@@ -167,6 +209,53 @@ enum BriefingGeneration {
         )
     }
 
+    /// Production digest instructions for structured generation. Carries the
+    /// strict-template experiment's rules: concrete facts only, no generic
+    /// advice, bounded per-note repetition. Citations and sectioning are
+    /// enforced by the schema, not the prose.
+    static let structuredDigestInstructions = """
+    You are my chief of staff. From the provided notes extract: the things that matter most today, any open questions or blockers recorded in the notes, and the concrete next actions. Every point must state a specific fact from the notes — never generic advice like "gather feedback" or "allocate resources". Most important first. Do not draw more than two points from the same note. source_note_title must exactly match one of the note titles in the input.
+    """
+
+    /// The production digest: structured generation, markdown + [[wikilinks]]
+    /// rendered in code. Chosen over free-form prose after on-device judging
+    /// (2026-06-11): zero grounding defects, citations valid by construction,
+    /// no mid-sentence truncation, ~10× faster than the free-form baseline.
+    /// With a user style, the model picks sections fitting the request but
+    /// every point still carries its source. Free-form `digest()` remains the
+    /// engine's fallback if this throws.
+    static func structuredDigest(
+        todayLine: String,
+        bundle: String,
+        custom: String? = nil
+    ) async throws -> String {
+        let trimmed = custom?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let options = GenerationOptions(temperature: 0.3, maximumResponseTokens: 700)
+        if trimmed.isEmpty {
+            let session = LanguageModelSession(instructions: structuredDigestInstructions)
+            let response = try await session.respond(
+                to: todayLine + "\n\n" + bundle,
+                generating: GeneratedDigestSections.self,
+                options: options
+            )
+            let sections = response.content
+            return renderGuidedDigest(
+                topPriorities: sections.top_priorities.map { ($0.point, $0.source_note_title) },
+                openQuestions: sections.open_questions.map { ($0.point, $0.source_note_title) },
+                nextActions: sections.next_actions.map { ($0.point, $0.source_note_title) }
+            )
+        }
+        let session = LanguageModelSession(instructions: composedDigestInstructions(custom: trimmed))
+        let response = try await session.respond(
+            to: todayLine + "\n\n" + bundle,
+            generating: GeneratedFlexibleDigest.self,
+            options: options
+        )
+        return renderFlexibleDigest(response.content.sections.map { section in
+            (section.heading, section.points.map { ($0.point, $0.source_note_title) })
+        })
+    }
+
     static func digest(
         todayLine: String,
         bundle: String,
@@ -182,6 +271,53 @@ enum BriefingGeneration {
             options: options
         )
         return response.content.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // ── Structured digest rendering (shared by production + experiments) ──
+
+    /// Structured-output source titles sometimes echo the bundle's "### "
+    /// block headers — strip markdown heading markers so [[wikilinks]] match
+    /// real note titles.
+    static func cleanedSourceTitle(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"^#{1,6}\s*"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Markdown for variant C's structured output.
+    static func renderGuidedDigest(
+        topPriorities: [(point: String, title: String)],
+        openQuestions: [(point: String, title: String)],
+        nextActions: [(point: String, title: String)]
+    ) -> String {
+        func bullets(_ points: [(point: String, title: String)]) -> [String] {
+            points.map { point in
+                let text = point.point.trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = cleanedSourceTitle(point.title)
+                return title.isEmpty ? "- \(text)" : "- \(text) [[\(title)]]"
+            }
+        }
+        var lines = ["## Top priorities"]
+        lines += bullets(topPriorities)
+        lines += ["", "## Open questions"]
+        lines += openQuestions.isEmpty ? ["- No open questions in the notes."] : bullets(openQuestions)
+        lines += ["", "## Do next"]
+        lines += bullets(nextActions)
+        return lines.joined(separator: "\n")
+    }
+
+    static func renderFlexibleDigest(_ sections: [(heading: String, points: [(point: String, title: String)])]) -> String {
+        var lines: [String] = []
+        for section in sections {
+            if !lines.isEmpty { lines.append("") }
+            lines.append("## \(section.heading.trimmingCharacters(in: .whitespacesAndNewlines))")
+            for point in section.points {
+                let text = point.point.trimmingCharacters(in: .whitespacesAndNewlines)
+                let title = cleanedSourceTitle(point.title)
+                lines.append(title.isEmpty ? "- \(text)" : "- \(text) [[\(title)]]")
+            }
+        }
+        return lines.joined(separator: "\n")
     }
 
     static func isRateLimited(_ error: Error) -> Bool {

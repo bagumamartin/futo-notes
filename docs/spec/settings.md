@@ -49,6 +49,14 @@ SettingsScreen.kt *(Android)*, SettingsView.swift *(iOS)*
   sheet stops with the concrete availability reason and stats — except simulator
   builds, which fall back to a local heuristic digest (clearly labeled in the
   output note) so the pipeline stays testable without Apple Intelligence.
+- The digest itself is generated structurally (typed sections rendered to
+  markdown in code — citations valid by construction, no mid-sentence
+  truncation): fixed sections Top priorities / Open questions / Do next for
+  the default brief, model-chosen sections under a custom briefing style.
+  The context bundle is ordered by distillation richness (decisions,
+  questions, actions first), and the budget doubles on iOS 26.4+ (8k model
+  window). If structured generation fails, the engine falls back to the
+  free-form prompt and records that in the run stats/flags.
 - **Labs — Briefing style** (iOS native): a free-text field where the user
   describes the briefing they want (focus, tone, structure — e.g. D&D session
   prep, research review, journal recap). Persisted as `futo.briefingStyle`

@@ -130,8 +130,12 @@ final class BriefingEngine {
         stats.customStyle = style
         let digestInstructions = BriefingGeneration.composedDigestInstructions(custom: style)
         let todayLine = "Today is \(BriefingFormatting.outputDateFormatter.string(from: stats.startedAt))."
+        // Value-ranked ordering (decisions/questions/actions first): the only
+        // experiment variant whose top priority was the genuinely most
+        // important decision. Recency stays the tiebreak.
+        let rankedItems = BriefingExperimentVariants.valueRanked(c2Items)
         var c2 = BriefingC2Builder.build(
-            items: c2Items,
+            items: rankedItems,
             instructions: digestInstructions,
             todayLine: todayLine,
             maxPromptTokens: BriefingGeneration.digestPromptTokenBudget
@@ -157,7 +161,23 @@ final class BriefingEngine {
                          indeterminate: true, progress: progress)
             do {
                 do {
-                    digest = try await BriefingGeneration.digest(todayLine: todayLine, bundle: c2.bundle, custom: style)
+                    // Production digest: structured generation (citations by
+                    // construction, no truncation, ~10x faster). Free-form is
+                    // the fallback when the structured pass throws.
+                    do {
+                        digest = try await BriefingGeneration.structuredDigest(
+                            todayLine: todayLine, bundle: c2.bundle, custom: style
+                        )
+                        stats.generationSource = "Apple Foundation Models (structured digest)"
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        stats.verificationFlags.append(
+                            "Structured digest failed (\(BriefingGeneration.errorDescription(error))); used free-form fallback."
+                        )
+                        stats.generationSource = "Apple Foundation Models (free-form fallback)"
+                        digest = try await BriefingGeneration.digest(todayLine: todayLine, bundle: c2.bundle, custom: style)
+                    }
                 } catch {
                     let retryItems: [BriefingC2Item]
                     var retryBudget = BriefingGeneration.digestPromptTokenBudget
@@ -166,15 +186,15 @@ final class BriefingEngine {
                         // whose model window is smaller than the version gate
                         // assumed, this halving is what makes the 8k budget
                         // safe to attempt. Rebuild at half budget.
-                        retryItems = c2Items
+                        retryItems = rankedItems
                         retryBudget = BriefingGeneration.digestPromptTokenBudget / 2
                     } else if BriefingGeneration.isHeuristicFallbackWorthy(error),
                               c2Items.contains(where: { $0.heuristic }) {
                         // Heuristic distillations quote raw note lines; if the
                         // digest guardrails reject the bundle, retry without them.
-                        retryItems = c2Items.filter { !$0.heuristic }
+                        retryItems = rankedItems.filter { !$0.heuristic }
                         stats.verificationFlags.append(
-                            "Digest guardrail rejected the bundle; retried without \(c2Items.count - retryItems.count) heuristic-fallback notes."
+                            "Digest guardrail rejected the bundle; retried without \(rankedItems.count - retryItems.count) heuristic-fallback notes."
                         )
                     } else {
                         throw error
@@ -188,7 +208,15 @@ final class BriefingEngine {
                     )
                     stats.notesIncludedInC2 = c2.included.count
                     stats.digestPromptTokens = c2.promptTokens
-                    digest = try await BriefingGeneration.digest(todayLine: todayLine, bundle: c2.bundle, custom: style)
+                    do {
+                        digest = try await BriefingGeneration.structuredDigest(
+                            todayLine: todayLine, bundle: c2.bundle, custom: style
+                        )
+                        stats.generationSource = "Apple Foundation Models (structured digest)"
+                    } catch {
+                        stats.generationSource = "Apple Foundation Models (free-form fallback)"
+                        digest = try await BriefingGeneration.digest(todayLine: todayLine, bundle: c2.bundle, custom: style)
+                    }
                 }
                 let repair = BriefingDigestRepair.repair(
                     digest,

@@ -13,48 +13,6 @@ import FoundationModels
 ///   E two-pass        — three small per-section calls, assembled in code
 ///   F value-ranked    — bundle ordered by distillation richness, not recency
 
-@available(iOS 26.0, macOS 26.0, *)
-@Generable(description: "A daily briefing digest grounded in the provided notes")
-struct GeneratedDigestSections {
-    @Guide(description: "The 1 to 3 things that matter most today, most important first")
-    var top_priorities: [GeneratedDigestPoint]
-
-    @Guide(description: "Things that are blocked or waiting, and why. Empty if nothing is blocked")
-    var blocked: [GeneratedDigestPoint]
-
-    @Guide(description: "The 2 to 5 concrete next actions, as imperatives, most important first")
-    var next_actions: [GeneratedDigestPoint]
-}
-
-@available(iOS 26.0, macOS 26.0, *)
-@Generable(description: "One briefing point grounded in a single source note")
-struct GeneratedDigestPoint {
-    @Guide(description: "One concrete, specific sentence using facts from the note. No generic advice")
-    var point: String
-
-    @Guide(description: "The exact title of the source note this point came from")
-    var source_note_title: String
-}
-
-/// Structured digest with model-chosen sections — keeps guided generation's
-/// guarantees (citations by construction, no mid-sentence truncation) while
-/// letting a user-described briefing style dictate the sections themselves.
-@available(iOS 26.0, macOS 26.0, *)
-@Generable(description: "A briefing fulfilling the user's requested style, grounded in the provided notes")
-struct GeneratedFlexibleDigest {
-    @Guide(description: "1 to 4 sections that together fulfill the user's requested briefing")
-    var sections: [GeneratedFlexibleSection]
-}
-
-@available(iOS 26.0, macOS 26.0, *)
-@Generable(description: "One section of the briefing")
-struct GeneratedFlexibleSection {
-    @Guide(description: "Short section heading matching the user's request")
-    var heading: String
-
-    var points: [GeneratedDigestPoint]
-}
-
 struct BriefingVariantResult: Codable, Identifiable, Sendable {
     var id: String
     var name: String
@@ -117,37 +75,6 @@ enum BriefingExperimentVariants {
             if l != r { return l > r }
             return lhs.offset < rhs.offset // stable: keep recency order within ties
         }.map { $0.element }
-    }
-
-    /// Structured-output source titles sometimes echo the bundle's "### "
-    /// block headers — strip markdown heading markers so [[wikilinks]] match
-    /// real note titles.
-    static func cleanedSourceTitle(_ raw: String) -> String {
-        raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: #"^#{1,6}\s*"#, with: "", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    /// Markdown for variant C's structured output.
-    static func renderGuidedDigest(
-        topPriorities: [(point: String, title: String)],
-        blocked: [(point: String, title: String)],
-        nextActions: [(point: String, title: String)]
-    ) -> String {
-        func bullets(_ points: [(point: String, title: String)]) -> [String] {
-            points.map { point in
-                let text = point.point.trimmingCharacters(in: .whitespacesAndNewlines)
-                let title = cleanedSourceTitle(point.title)
-                return title.isEmpty ? "- \(text)" : "- \(text) [[\(title)]]"
-            }
-        }
-        var lines = ["## Top priorities"]
-        lines += bullets(topPriorities)
-        lines += ["", "## Blocked"]
-        lines += blocked.isEmpty ? ["- Nothing is blocked."] : bullets(blocked)
-        lines += ["", "## Do next"]
-        lines += bullets(nextActions)
-        return lines.joined(separator: "\n")
     }
 
     /// Assembles variant E's three section responses.
@@ -222,20 +149,6 @@ enum BriefingExperimentVariants {
         )
     }
 
-    static func renderFlexibleDigest(_ sections: [(heading: String, points: [(point: String, title: String)])]) -> String {
-        var lines: [String] = []
-        for section in sections {
-            if !lines.isEmpty { lines.append("") }
-            lines.append("## \(section.heading.trimmingCharacters(in: .whitespacesAndNewlines))")
-            for point in section.points {
-                let text = point.point.trimmingCharacters(in: .whitespacesAndNewlines)
-                let title = cleanedSourceTitle(point.title)
-                lines.append(title.isEmpty ? "- \(text)" : "- \(text) [[\(title)]]")
-            }
-        }
-        return lines.joined(separator: "\n")
-    }
-
     /// Style variant generating with greedy (deterministic) sampling.
     static func customStyleGreedy(id: String, style: String) -> BriefingDigestVariant {
         BriefingDigestVariant(
@@ -274,7 +187,7 @@ enum BriefingExperimentVariants {
                     generating: GeneratedFlexibleDigest.self,
                     options: GenerationOptions(temperature: 0.3, maximumResponseTokens: 700)
                 )
-                return renderFlexibleDigest(response.content.sections.map { section in
+                return BriefingGeneration.renderFlexibleDigest(response.content.sections.map { section in
                     (section.heading, section.points.map { ($0.point, $0.source_note_title) })
                 })
             },
@@ -413,9 +326,9 @@ enum BriefingExperimentVariants {
                         options: GenerationOptions(temperature: 0.3, maximumResponseTokens: 700)
                     )
                     let sections = response.content
-                    return renderGuidedDigest(
+                    return BriefingGeneration.renderGuidedDigest(
                         topPriorities: sections.top_priorities.map { ($0.point, $0.source_note_title) },
-                        blocked: sections.blocked.map { ($0.point, $0.source_note_title) },
+                        openQuestions: sections.open_questions.map { ($0.point, $0.source_note_title) },
                         nextActions: sections.next_actions.map { ($0.point, $0.source_note_title) }
                     )
                 },
