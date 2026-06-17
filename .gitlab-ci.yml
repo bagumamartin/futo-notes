@@ -596,25 +596,23 @@ build:linux-packages:
       optional: true
   image: $LINUX_BUILDER_IMAGE
   variables:
-    # Use the toolchain + registry baked into the image (matches the cooked
-    # deps below). Overrides the global $CI_PROJECT_DIR/.cargo-home.
+    # Use the toolchain + registry baked into the image. CARGO_TARGET_DIR is
+    # inherited from the image (/opt/cargo-deps/target) so the build reuses the
+    # cooked release deps in place — only workspace crates + final link compile.
     CARGO_HOME: /usr/local/cargo
   before_script: &linux-before-script
     - export PATH="$CARGO_HOME/bin:$PATH"
     - pnpm config set store-dir "$PNPM_STORE_DIR"
-    # Warm start: the image baked every release-profile dependency via
-    # cargo-chef into /opt/cargo-cache/target. Drop it into ./target so cargo
-    # reuses the rlibs and only the workspace crates + final binary compile —
-    # same effect as a warm cache restore, but it works on the ephemeral runner
-    # too because it comes from the image (shared registry), not local disk.
-    - mkdir -p target && cp -a /opt/cargo-cache/target/. target/
   cache:
     - !reference [.cache-pnpm, cache]
   script:
     - pnpm install --frozen-lockfile
     - !reference [.set-version, script]
     - node scripts/fetch-ort-linux.mjs
-    - cd apps/tauri && cargo tauri build --bundles deb,rpm
+    - cd apps/tauri && cargo tauri build --bundles deb,rpm && cd ../..
+    # Bundles land in the baked CARGO_TARGET_DIR (outside the repo); copy them
+    # under $CI_PROJECT_DIR so the artifacts step can pick them up.
+    - mkdir -p target/release/bundle && cp -r "$CARGO_TARGET_DIR/release/bundle/." target/release/bundle/
   after_script:
     - |
       echo "=== Linux package artifacts ==="
@@ -658,6 +656,9 @@ build:linux-appimage:
     - !reference [.set-version, script]
     - node scripts/fetch-ort-linux.mjs
     - cd apps/tauri && cargo tauri build --bundles appimage && cd ../..
+    # Bundles land in the baked CARGO_TARGET_DIR (outside the repo); copy them
+    # under $CI_PROJECT_DIR before patching + uploading.
+    - mkdir -p target/release/bundle && cp -r "$CARGO_TARGET_DIR/release/bundle/." target/release/bundle/
     # Strip the bundled libwayland-client.so.0 so the AppImage boots on Mesa 26.
     # Script auto-downloads appimagetool if it isn't already on PATH.
     - node scripts/patch-appimage-mesa26.mjs --dir target/release/bundle/appimage

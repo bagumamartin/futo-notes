@@ -50,14 +50,27 @@ COPY . .
 RUN cargo chef prepare --recipe-path /recipe.json
 
 # ── builder: cook (compile) all dependencies for the release profile ──
-# CARGO_TARGET_DIR is an absolute, repo-independent path so the cooked rlibs
-# are reusable no matter where the CI job checks the source out.
+# Cook into a fixed, repo-independent path. The build jobs inherit this
+# CARGO_TARGET_DIR and build IN this same dir, so the cooked rlibs are reused in
+# place — no relocation, so fingerprints can't drift on a path change.
+#
+# The CARGO_PROFILE_RELEASE_* env vars force the cook to match the workspace's
+# [profile.release] (lto=thin, codegen-units=1, panic=abort, strip=debuginfo).
+# cargo-chef otherwise cooks the DEFAULT release profile, and since panic/lto/
+# codegen-units are part of every crate's fingerprint, the real build (which
+# reads these from Cargo.toml) would treat all cooked deps as stale and rebuild
+# from scratch. env-set and manifest-set profiles produce identical fingerprints.
 FROM base AS builder
-ENV CARGO_TARGET_DIR=/opt/cargo-cache/target
+ENV CARGO_TARGET_DIR=/opt/cargo-deps/target \
+    CARGO_PROFILE_RELEASE_LTO=thin \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+    CARGO_PROFILE_RELEASE_PANIC=abort \
+    CARGO_PROFILE_RELEASE_STRIP=debuginfo
 WORKDIR /app
 COPY --from=planner /recipe.json /recipe.json
 RUN cargo chef cook --release --recipe-path /recipe.json \
     && rm -rf /app
-# /opt/cargo-cache/target now holds every compiled dependency; /usr/local/cargo
-# holds the matching registry sources. The CI job copies target/ into place.
+# /opt/cargo-deps/target now holds every release dependency compiled with the
+# real profile; /usr/local/cargo holds the matching registry sources. The build
+# jobs inherit CARGO_TARGET_DIR=/opt/cargo-deps/target and reuse these in place.
 WORKDIR /builds
