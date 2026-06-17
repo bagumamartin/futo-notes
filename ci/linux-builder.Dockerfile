@@ -68,8 +68,10 @@ ENV CARGO_TARGET_DIR=/opt/cargo-deps/target \
     CARGO_PROFILE_RELEASE_STRIP=debuginfo
 WORKDIR /app
 COPY --from=planner /recipe.json /recipe.json
-RUN cargo chef cook --release --recipe-path /recipe.json \
-    && rm -rf /app
+# Purely additive RUN (no rm) so Kaniko's snapshot reliably layers the cooked
+# target/. A mixed add+delete command previously tripped Kaniko into "No files
+# changed, skipping snapshotting", which dropped the cooked deps from the image.
+RUN cargo chef cook --release --recipe-path /recipe.json
 # /opt/cargo-deps/target now holds every release dependency compiled with the
 # real profile; /usr/local/cargo holds the matching registry sources. The build
 # jobs inherit CARGO_TARGET_DIR=/opt/cargo-deps/target and reuse these in place.

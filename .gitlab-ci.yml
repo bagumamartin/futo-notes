@@ -723,6 +723,10 @@ build:ci-linux-image:
     - |
       AUTH=$(printf "%s:%s" "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')
       printf '{"auths":{"%s":{"auth":"%s"}}}' "$CI_REGISTRY" "$AUTH" > /kaniko/.docker/config.json
+    # NOTE: do NOT add --snapshot-mode=redo here. With redo, Kaniko logged
+    # "No files changed in this command, skipping snapshotting" after the cook
+    # and pushed an image WITHOUT the cooked target/ layer — so the build jobs
+    # started cold. The default (content-hash) snapshotter captures it reliably.
     - >-
       /kaniko/executor
       --context "$CI_PROJECT_DIR"
@@ -730,7 +734,6 @@ build:ci-linux-image:
       --destination "$LINUX_BUILDER_IMAGE"
       --cache=true
       --cache-repo "$CI_REGISTRY_IMAGE/ci/linux-builder/cache"
-      --snapshot-mode=redo
   timeout: 60m
   rules:
     - if: $CI_PIPELINE_SOURCE == "web"
