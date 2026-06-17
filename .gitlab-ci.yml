@@ -708,11 +708,15 @@ build:ci-linux-image:
   needs: []
   image: docker:27
   services:
-    - docker:27-dind
+    - name: docker:27-dind
+      alias: docker
   before_script: []
   variables:
     DOCKER_HOST: tcp://docker:2375
     DOCKER_TLS_CERTDIR: ""
+    # Per-build network so the dind service's `docker` alias is DNS-resolvable.
+    # Without it the generic dind pool fails with "lookup docker ... no such host".
+    FF_NETWORK_PER_BUILD: "true"
   script:
     - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
     - docker build -f ci/linux-builder.Dockerfile -t "$LINUX_BUILDER_IMAGE" .
