@@ -14,6 +14,9 @@ variables:
   CARGO_HOME: $CI_PROJECT_DIR/.cargo-home
   PNPM_STORE_DIR: $CI_PROJECT_DIR/.pnpm-store
   PLAYWRIGHT_BROWSERS_PATH: $CI_PROJECT_DIR/.cache-ms-playwright
+  # Pre-baked Linux release-build image (system deps + toolchain + cargo-chef
+  # cooked dependencies). See ci/linux-builder.Dockerfile + build:ci-linux-image.
+  LINUX_BUILDER_IMAGE: $CI_REGISTRY_IMAGE/ci/linux-builder:latest
 
 workflow:
   rules:
@@ -26,6 +29,15 @@ stages:
   - build
   - verify
   - release
+
+# Release builds run on tag pipelines. They ALSO run on merge requests from the
+# ci/fast-builds* branches, which intentionally mirror the tag pipeline's
+# build+test (minus publishing) so the build path can be iterated/measured
+# without cutting real tags. Other MRs are unaffected.
+.rules-release-build:
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_MERGE_REQUEST_IID && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^ci\/fast-builds/
 
 # ─────────────────────────────────────────────────────────────
 # Reusable script fragments
@@ -68,9 +80,16 @@ stages:
 .set-version:
   script:
     - |
-      VERSION="${CI_COMMIT_TAG#v}"
+      # Tag pipelines stamp the tag's version; MR pipelines (which now mirror
+      # the tag build minus publishing) have no tag, so use a dev version so
+      # the build still succeeds without touching release behavior.
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        VERSION="${CI_COMMIT_TAG#v}"
+      else
+        VERSION="0.0.0-mr${CI_MERGE_REQUEST_IID:-0}"
+      fi
       echo "VERSION=$VERSION" >> build.env
-      echo "Building version $VERSION from tag $CI_COMMIT_TAG"
+      echo "Building version $VERSION (tag=${CI_COMMIT_TAG:-none})"
       node -e "
         const fs = require('fs');
         const f = 'apps/tauri/src-tauri/tauri.conf.json';
@@ -182,32 +201,10 @@ stages:
     policy: pull-push
     when: always
 
-# Separate caches for the release Linux builds. Packages (.deb/.rpm) build on
-# ubuntu:22.04 (glibc 2.35, wide forward-compat); AppImage builds on ubuntu:24.04
-# so the bundled WebKitGTK is new enough for Mesa 26 (Arch/Fedora 40+). Test
-# jobs use the kitchensink image. Each base gets its own cache key — sharing a
-# target/ across images wastes bandwidth and invalidates oddly.
-.cache-cargo-tauri-linux-packages:
-  cache:
-    key:
-      prefix: linux-packages
-      files:
-        - Cargo.lock
-    paths:
-      - .cargo-home/
-      - target/
-    policy: pull-push
-
-.cache-cargo-tauri-linux-appimage:
-  cache:
-    key:
-      prefix: linux-appimage
-      files:
-        - Cargo.lock
-    paths:
-      - .cargo-home/
-      - target/
-    policy: pull-push
+# NOTE: the per-base Linux cargo caches (.cache-cargo-tauri-linux-{packages,appimage})
+# were removed — build:linux-{packages,appimage} now get their warm target/ from
+# the pre-baked ci/linux-builder image instead of a runner-local cache, which
+# also warms the ephemeral DO runner. See build:ci-linux-image.
 
 .cache-playwright:
   cache:
@@ -405,6 +402,15 @@ test:desktop-smoke:
 
 test:cross-platform-sync:
   stage: test
+  # Pin to the persistent office runner (dind_fast), NOT the generic dind pool.
+  # The generic pool includes an ephemeral autoscale DO runner that starts with
+  # a cold cargo cache on every job, so a cold ~25m Rust compile lands here at
+  # random — and this job is the tag-pipeline critical path. The office runner
+  # keeps a warm target/ across tags, turning that compile into ~1m (v1.5.0 ran
+  # warm here in 370s vs 2550s cold on the DO runner). Do NOT revert to plain
+  # `dind`: it re-opens the cold-compile lottery.
+  tags:
+    - dind_fast
   services:
     - name: postgres:15
       alias: postgres
@@ -586,23 +592,26 @@ build:linux-packages:
   stage: build
   needs:
     - job: test
-  image: ubuntu:22.04
+    - job: build:ci-linux-image
+      optional: true
+  image: $LINUX_BUILDER_IMAGE
+  variables:
+    # Use the toolchain + registry baked into the image (matches the cooked
+    # deps below). Overrides the global $CI_PROJECT_DIR/.cargo-home.
+    CARGO_HOME: /usr/local/cargo
   before_script: &linux-before-script
-    - apt-get update
-    - DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl ca-certificates build-essential git file pkg-config
-    - curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-    - DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nodejs
-    - corepack enable
-    - corepack prepare pnpm@10.29.2 --activate
-    - pnpm config set store-dir "$PNPM_STORE_DIR"
     - export PATH="$CARGO_HOME/bin:$PATH"
+    - pnpm config set store-dir "$PNPM_STORE_DIR"
+    # Warm start: the image baked every release-profile dependency via
+    # cargo-chef into /opt/cargo-cache/target. Drop it into ./target so cargo
+    # reuses the rlibs and only the workspace crates + final binary compile —
+    # same effect as a warm cache restore, but it works on the ephemeral runner
+    # too because it comes from the image (shared registry), not local disk.
+    - mkdir -p target && cp -a /opt/cargo-cache/target/. target/
   cache:
     - !reference [.cache-pnpm, cache]
-    - !reference [.cache-cargo-tauri-linux-packages, cache]
   script:
     - pnpm install --frozen-lockfile
-    - !reference [.setup-linux-deps, script]
-    - !reference [.setup-rust, script]
     - !reference [.set-version, script]
     - node scripts/fetch-ort-linux.mjs
     - cd apps/tauri && cargo tauri build --bundles deb,rpm
@@ -615,8 +624,7 @@ build:linux-packages:
       - target/release/bundle/deb/*.deb
       - target/release/bundle/rpm/*.rpm
     expire_in: 4 weeks
-  rules:
-    - if: $CI_COMMIT_TAG
+  rules: !reference [.rules-release-build, rules]
 
 # AppImage bundles its entire userland (WebKitGTK, GLib, GStreamer, libwayland,
 # ...) and relies on the *host's* Mesa at runtime. The failure mode we hit on
@@ -637,15 +645,16 @@ build:linux-appimage:
   stage: build
   needs:
     - job: test
-  image: ubuntu:22.04
+    - job: build:ci-linux-image
+      optional: true
+  image: $LINUX_BUILDER_IMAGE
+  variables:
+    CARGO_HOME: /usr/local/cargo
   before_script: *linux-before-script
   cache:
     - !reference [.cache-pnpm, cache]
-    - !reference [.cache-cargo-tauri-linux-appimage, cache]
   script:
     - pnpm install --frozen-lockfile
-    - !reference [.setup-linux-deps, script]
-    - !reference [.setup-rust, script]
     - !reference [.set-version, script]
     - node scripts/fetch-ort-linux.mjs
     - cd apps/tauri && cargo tauri build --bundles appimage && cd ../..
@@ -660,8 +669,7 @@ build:linux-appimage:
     paths:
       - target/release/bundle/appimage/*.AppImage
     expire_in: 4 weeks
-  rules:
-    - if: $CI_COMMIT_TAG
+  rules: !reference [.rules-release-build, rules]
 
 # Rebuild the pre-baked Android CI image (JDK + SDK/NDK + Rust targets +
 # emulator + system image + desktop Tauri deps). Manual trigger only —
@@ -690,6 +698,38 @@ build:ci-android-image:
         - ci/android.Dockerfile
       when: manual
       allow_failure: true
+
+# Rebuild + push the pre-baked Linux release-build image (system deps +
+# toolchain + cargo-chef cooked release dependencies). Runs automatically when
+# the Dockerfile or Cargo.lock changes so build:linux-{packages,appimage} can
+# pull a warm image. Same docker-in-docker pattern as build:ci-android-image.
+build:ci-linux-image:
+  stage: test
+  needs: []
+  image: docker:27
+  services:
+    - docker:27-dind
+  before_script: []
+  variables:
+    DOCKER_HOST: tcp://docker:2375
+    DOCKER_TLS_CERTDIR: ""
+  script:
+    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+    - docker build -f ci/linux-builder.Dockerfile -t "$LINUX_BUILDER_IMAGE" .
+    - docker push "$LINUX_BUILDER_IMAGE"
+  timeout: 60m
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: manual
+    # Auto-rebuild on the iteration branch (and on tags) when deps/Dockerfile move.
+    - if: $CI_MERGE_REQUEST_IID && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^ci\/fast-builds/
+      changes:
+        - ci/linux-builder.Dockerfile
+        - Cargo.lock
+    - if: $CI_COMMIT_TAG
+      changes:
+        - ci/linux-builder.Dockerfile
+        - Cargo.lock
 
 build:android:
   stage: build

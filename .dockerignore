@@ -1,14 +1,16 @@
-# Deny all by default
-*
-
-# Whitelist Cargo workspace manifests
-!Cargo.toml
-!Cargo.lock
-
-# Whitelist Rust crates
-!crates/
-crates/*/target/
-
-# Whitelist shared package (for future Node.js builds)
-!packages/shared/
-packages/shared/node_modules/
+# Keep the Docker build context lean: exclude build artifacts, deps, and VCS
+# but ship all source + every Cargo workspace manifest. ci/linux-builder.Dockerfile's
+# cargo-chef planner (COPY . .) needs all 7 workspace members' Cargo.toml
+# (crates/* + apps/tauri/src-tauri), so an allow-list would silently drop members.
+.git
+node_modules
+**/node_modules
+target
+**/target
+dist
+.claude
+.pnpm-store
+.cargo-home
+.cache-ms-playwright
+test-screenshots
+factory/captures
