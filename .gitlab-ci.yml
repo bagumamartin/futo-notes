@@ -702,30 +702,34 @@ build:ci-android-image:
 # Rebuild + push the pre-baked Linux release-build image (system deps +
 # toolchain + cargo-chef cooked release dependencies). Runs automatically when
 # the Dockerfile or Cargo.lock changes so build:linux-{packages,appimage} can
-# pull a warm image. Same docker-in-docker pattern as build:ci-android-image.
+# pull a warm image.
+#
+# Uses Kaniko (daemonless), NOT docker-in-docker: dind's daemon fails to start
+# on this instance's shared runners ("failed to load listeners: can't create
+# unix socket /var/run/docker.sock: device or resource busy" + broken nf_tables
+# setup), on both the office and DO runners. Kaniko builds + pushes from a plain
+# unprivileged container, so it sidesteps dind entirely.
 build:ci-linux-image:
   stage: test
   needs: []
-  image: docker:27
-  services:
-    # Force dind to listen on TCP only. The office runner bind-mounts the host
-    # docker socket into containers, so the default dind startup dies with
-    # "can't create unix socket /var/run/docker.sock: device or resource busy"
-    # — and the service never registers its `docker` alias (DNS "no such host").
-    # TCP-only startup sidesteps the busy unix socket entirely.
-    - name: docker:27-dind
-      alias: docker
-      command: ["--host=tcp://0.0.0.0:2375"]
+  image:
+    name: gcr.io/kaniko-project/executor:debug
+    entrypoint: [""]
   before_script: []
-  variables:
-    DOCKER_HOST: tcp://docker:2375
-    DOCKER_TLS_CERTDIR: ""
-    # Per-build network so the dind service's `docker` alias is DNS-resolvable.
-    FF_NETWORK_PER_BUILD: "true"
   script:
-    - echo "$CI_REGISTRY_PASSWORD" | docker login -u "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
-    - docker build -f ci/linux-builder.Dockerfile -t "$LINUX_BUILDER_IMAGE" .
-    - docker push "$LINUX_BUILDER_IMAGE"
+    # Registry auth for Kaniko (pushes to the project registry via CI_JOB_TOKEN).
+    - mkdir -p /kaniko/.docker
+    - |
+      AUTH=$(printf "%s:%s" "$CI_REGISTRY_USER" "$CI_REGISTRY_PASSWORD" | base64 | tr -d '\n')
+      printf '{"auths":{"%s":{"auth":"%s"}}}' "$CI_REGISTRY" "$AUTH" > /kaniko/.docker/config.json
+    - >-
+      /kaniko/executor
+      --context "$CI_PROJECT_DIR"
+      --dockerfile "$CI_PROJECT_DIR/ci/linux-builder.Dockerfile"
+      --destination "$LINUX_BUILDER_IMAGE"
+      --cache=true
+      --cache-repo "$CI_REGISTRY_IMAGE/ci/linux-builder/cache"
+      --snapshot-mode=redo
   timeout: 60m
   rules:
     - if: $CI_PIPELINE_SOURCE == "web"
