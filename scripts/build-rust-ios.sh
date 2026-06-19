@@ -39,6 +39,17 @@ cargo run -p futo-notes-ffi --bin uniffi-bindgen -- generate \
   --language swift \
   --out-dir "$GEN"
 
+# UniFFI 0.28's Swift generator predates the annotations that Swift 6
+# `complete` strict concurrency needs, so its scaffolding globals (callback
+# vtable, handle maps, the lazy init result) trip "not concurrency-safe ...
+# nonisolated global shared mutable state". The app builds under
+# SWIFT_STRICT_CONCURRENCY=complete (apps/ios/project.yml). Apply the same
+# `nonisolated(unsafe)` annotation newer UniFFI emits — each global is either
+# write-once-then-read or backed by an internal NSLock (justification in the
+# script). Idempotent; runs on every regeneration since $GEN is wiped above.
+echo "==> Patching UniFFI bindings for Swift 6 strict concurrency"
+node scripts/patch-uniffi-swift-concurrency.mjs "$GEN/futo_notes_ffi.swift"
+
 echo "==> Assembling module headers"
 rm -rf "$HEADERS"; mkdir -p "$HEADERS"
 cp "$GEN/futo_notes_ffiFFI.h" "$HEADERS/"

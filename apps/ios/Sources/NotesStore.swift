@@ -1,5 +1,13 @@
 import Foundation
-import Combine
+import Observation
+import UIKit
+
+// `NoteMetadata` is a UniFFI value record (id/title/folder/modifiedMs/preview/tags —
+// all value types) returned by `NoteVault`'s actor methods to the @MainActor store.
+// The generated binding carries no `Sendable` annotation, so assert it here (the
+// record is a pure value, trivially safe to cross isolation) — distinct from the
+// `NoteStore` *handle*, which never leaves the actor and so needs nothing.
+extension NoteMetadata: @unchecked Sendable {}
 
 /// Off-main owner of the Rust `NoteStore` (UniFFI) handle. ALL filesystem I/O
 /// (scan/read/write/CRUD/folder ops) runs on this actor's executor, NEVER on
@@ -9,9 +17,10 @@ import Combine
 /// `Send + Sync`, so serializing access through one actor is both safe and the
 /// single point where blocking FS calls happen.
 ///
-/// `@unchecked Sendable`: the generated `NoteStore` binding isn't marked
-/// `Sendable`, but the underlying Rust object is thread-safe and this actor is
-/// the only thing that ever touches the handle.
+/// Isolation: the actor itself provides the isolation. The generated
+/// `NoteStore` binding isn't marked `Sendable`, but the `Arc`-backed Rust
+/// object IS `Send + Sync`, and the handle is only ever touched on this actor's
+/// executor — so no `@unchecked Sendable` escape hatch is needed (or used).
 actor NoteVault {
     private let core: NoteStore
 
@@ -137,22 +146,28 @@ actor NoteVault {
     }
 }
 
-/// Reactive shell around the Rust note domain. Owns the `@Published`
+/// Reactive shell around the Rust note domain. Owns the observable
 /// note/folder state the SwiftUI views observe; ALL business logic
 /// (filename/tag/title rules, scan/preview, CRUD, folder ops) lives in
 /// `futo-notes-model` and is reached through `NoteVault` → `core`. This type is
 /// presentation glue only — like `SyncManager` for sync.
+///
+/// `@Observable` (not `ObservableObject`) so the views observe at the property
+/// level: a write that only touches `notes` won't invalidate a view reading
+/// just `hasBootstrapped`, and the generated setter short-circuits redundant
+/// equal-value writes.
 ///
 /// Concurrency: every method that touches disk `await`s the off-main
 /// `NoteVault`, then publishes results back on the main actor. The first frame
 /// renders with empty `notes`/`folders`; the initial scan populates them
 /// reactively (see `init`).
 @MainActor
-final class NotesStore: ObservableObject {
-    @Published private(set) var notes: [NoteItem] = []
+@Observable
+final class NotesStore {
+    private(set) var notes: [NoteItem] = []
     /// All folder paths relative to root (e.g. "Specs", "Specs/Drafts"),
     /// including empty folders on disk + folders implied by note ids. Sorted.
-    @Published private(set) var folders: [String] = []
+    private(set) var folders: [String] = []
 
     /// False until the first background scan (`bootstrap`) lands. The list must
     /// NOT show its "No notes yet" empty state while this is false — on a cold
@@ -161,7 +176,7 @@ final class NotesStore: ObservableObject {
     /// (We deliberately render with an empty list rather than gate the first
     /// frame on I/O — see `init` — so this flag is how the UI tells "still
     /// loading" apart from "genuinely empty".)
-    @Published private(set) var hasBootstrapped: Bool = false
+    private(set) var hasBootstrapped: Bool = false
 
     /// The notes root, created on first vault access (NOT in init — init must
     /// not touch disk).
@@ -362,8 +377,35 @@ final class NotesStore: ObservableObject {
     /// returns immediately. Re-checks existence inside the task so a note
     /// deleted while open is never resurrected. Mirrors Android's
     /// `NotesStore.flushAsync` (NoteEditorScreen.kt onDispose / onStop).
+    ///
+    /// The scenePhase caller fires this exactly as the app is being suspended,
+    /// so we wrap the disk write in an OS-granted background-task window: the
+    /// system holds suspension off until `endBackgroundTask` (or the expiration
+    /// handler fires), giving the `await vault.write` time to land before
+    /// jetsam (F8 data-loss guard). `UIApplication` is `@MainActor`, so this
+    /// stays on the main actor. The id is balanced on EVERY path via `defer`,
+    /// and again in the expiration handler, so the OS never logs a
+    /// "background task was not ended" warning.
     func flushAsync(_ id: String, content: String) {
+        let app = UIApplication.shared
+        var bgTask: UIBackgroundTaskIdentifier = .invalid
+        bgTask = app.beginBackgroundTask(withName: "futo.editor.flush") {
+            // Expiration handler (main actor): the OS is about to suspend us
+            // anyway — end the task so it isn't leaked. The Task below is
+            // already racing the same deadline; whichever ends it first wins,
+            // and the `.invalid` reset makes the `defer` a no-op.
+            if bgTask != .invalid {
+                app.endBackgroundTask(bgTask)
+                bgTask = .invalid
+            }
+        }
         Task {
+            defer {
+                if bgTask != .invalid {
+                    app.endBackgroundTask(bgTask)
+                    bgTask = .invalid
+                }
+            }
             guard await vault.exists(id) else { return }
             await write(id, content: content)
         }
@@ -479,15 +521,21 @@ final class NotesStore: ObservableObject {
     /// so the deletions are never pushed to peers. Runs off-main; does NOT
     /// re-seed (seeding is bootstrap-only).
     func fullReset() async {
-        let root = notesRoot
-        await Task.detached(priority: .userInitiated) {
-            let fm = FileManager.default
-            let entries = (try? fm.contentsOfDirectory(atPath: root.path)) ?? []
-            for entry in entries {
-                try? fm.removeItem(at: root.appendingPathComponent(entry))
-            }
-        }.value
+        await Self.removeAllEntries(under: notesRoot)
         search.rescanAsync()
         reload()
+    }
+
+    /// Off-main recursive wipe of everything under the vault root. `@concurrent`
+    /// offloads the blocking `FileManager` work to the concurrent pool so the
+    /// main actor isn't held during the delete (replaces the old
+    /// `Task.detached`; same behavior, but the offload is explicit and the
+    /// helper is `await`ed directly rather than via an unstructured task).
+    @concurrent nonisolated private static func removeAllEntries(under root: URL) async {
+        let fm = FileManager.default
+        let entries = (try? fm.contentsOfDirectory(atPath: root.path)) ?? []
+        for entry in entries {
+            try? fm.removeItem(at: root.appendingPathComponent(entry))
+        }
     }
 }

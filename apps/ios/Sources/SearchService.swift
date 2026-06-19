@@ -1,5 +1,10 @@
 import Foundation
 
+// `SearchHit` is a UniFFI value record returned by this actor's `query` to the
+// @MainActor list. The generated binding carries no `Sendable` annotation, so
+// assert it here — a pure value record is trivially safe to cross isolation.
+extension SearchHit: @unchecked Sendable {}
+
 /// Off-main owner of the Rust `SearchEngine` (UniFFI) — BM25 keyword search
 /// over the vault (no SPLADE model on native). Mirrors the `NoteVault` pattern:
 /// the engine is reached only through this actor's executor, so index opens,
@@ -15,8 +20,67 @@ actor SearchService {
     /// Set when the engine constructor failed — don't retry on every keystroke.
     private var engineFailed = false
 
+    /// A single index mutation. Carries only `String`s, so it crosses the
+    /// continuation boundary without any `Sendable` work.
+    private enum IndexOp: Sendable {
+        case changed(id: String)
+        case removed(id: String)
+        case renamed(old: String, new: String)
+        case rescan
+    }
+
+    /// The ordered queue of pending index mutations. The `nonisolated` wrappers
+    /// `yield` onto this continuation synchronously (no `Task` hop) so callers
+    /// on the main actor never await, and a single long-lived consumer applies
+    /// the ops to the engine in submission order — eliminating the inter-Task
+    /// ordering hazard the old per-call fire-and-forget `Task {}`s had.
+    ///
+    /// `AsyncStream.Continuation` is `Sendable`, so it is reachable from the
+    /// `nonisolated` wrappers as a `nonisolated let`. The stream + continuation
+    /// are created in `init` (cheap, immortal — no engine work happens here; the
+    /// engine itself stays lazy inside `apply(_:)`) rather than lazily, because a
+    /// synchronous, non-awaiting `nonisolated` yield can't trigger lazy creation
+    /// on the actor's executor.
+    private nonisolated let opContinuation: AsyncStream<IndexOp>.Continuation
+
     init(notesRoot: String) {
         self.notesRoot = notesRoot
+        let (stream, continuation) = AsyncStream.makeStream(of: IndexOp.self)
+        self.opContinuation = continuation
+        // One ordered consumer. Each `apply` hops onto this actor's executor, so
+        // ops run serially in the exact order they were yielded. Weak `self` so
+        // the loop's capture can't keep the actor alive past its owner. The task
+        // is unstored: an unawaited `Task` stays alive on the runtime while it
+        // awaits the stream, and `deinit`'s `opContinuation.finish()` ends it, so
+        // no stored handle is needed — and storing one would mean assigning an
+        // actor-isolated property *after* `self` escapes into this closure, which
+        // a `nonisolated` actor `init` forbids under complete concurrency checking.
+        Task { [weak self, stream] in
+            for await op in stream {
+                await self?.apply(op)
+            }
+        }
+    }
+
+    deinit {
+        // Break the consumer out of its `for await`: finishing the stream ends
+        // the loop, the task completes, and it drops its `stream` capture. Weak
+        // `self` (above) is what lets `deinit` run at all.
+        opContinuation.finish()
+    }
+
+    /// Apply one op to the engine, on the actor, in submission order.
+    private func apply(_ op: IndexOp) {
+        switch op {
+        case .changed(let id):
+            ensureEngine()?.notifyChanged(relPath: id)
+        case .removed(let id):
+            ensureEngine()?.notifyRemoved(relPath: id)
+        case .renamed(let old, let new):
+            ensureEngine()?.notifyRenamed(from: old, to: new)
+        case .rescan:
+            ensureEngine()?.rescan()
+        }
     }
 
     /// Lazily construct the engine with its index under Application
@@ -63,34 +127,26 @@ actor SearchService {
     }
 
     // ── Incremental notifications (NotesStore mutations) ──
-    // Fire-and-forget nonisolated wrappers so main-actor callers never await
-    // the actor hop on hot paths (write fires per autosave debounce).
+    // nonisolated wrappers that synchronously yield onto the ordered op stream,
+    // so main-actor callers never await the actor hop on hot paths (write fires
+    // per autosave debounce). Unlike the old per-call `Task {}`s, these preserve
+    // submission order: the single consumer applies them in `yield` order, so a
+    // rename-then-edit or delete-then-rescan can't reorder against each other and
+    // leave the index stale.
 
     nonisolated func noteChanged(_ id: String) {
-        Task { await self.notifyChanged(relPath: id + ".md") }
+        opContinuation.yield(.changed(id: id + ".md"))
     }
 
     nonisolated func noteRemoved(_ id: String) {
-        Task { await self.notifyRemoved(relPath: id + ".md") }
+        opContinuation.yield(.removed(id: id + ".md"))
     }
 
     nonisolated func noteRenamed(from oldId: String, to newId: String) {
-        Task { await self.notifyRenamed(from: oldId + ".md", to: newId + ".md") }
+        opContinuation.yield(.renamed(old: oldId + ".md", new: newId + ".md"))
     }
 
     nonisolated func rescanAsync() {
-        Task { await self.rescan() }
-    }
-
-    private func notifyChanged(relPath: String) {
-        ensureEngine()?.notifyChanged(relPath: relPath)
-    }
-
-    private func notifyRemoved(relPath: String) {
-        ensureEngine()?.notifyRemoved(relPath: relPath)
-    }
-
-    private func notifyRenamed(from: String, to: String) {
-        ensureEngine()?.notifyRenamed(from: from, to: to)
+        opContinuation.yield(.rescan)
     }
 }

@@ -10,8 +10,15 @@ settings:
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
     CODE_SIGN_IDENTITY: ""
-    SWIFT_VERSION: "5.0"
-    SWIFT_STRICT_CONCURRENCY: minimal
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    # The FutoNotesFfi.xcframework ships only arm64 slices (device + arm64
+    # simulator — see scripts/build-rust-ios.sh, which builds aarch64-apple-ios
+    # and aarch64-apple-ios-sim only). On an Apple Silicon host a generic
+    # `iOS Simulator` destination otherwise also builds an x86_64 slice that has
+    # no Rust symbols to link against, so the compile-only build fails at link.
+    # Exclude x86_64 for the simulator (device builds, which are arm64, untouched).
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
 
 targets:
   FutoNotesNative:
@@ -102,3 +109,60 @@ targets:
           INFOPLIST_FILE: Info.debug.plist
         Release:
           PRODUCT_BUNDLE_IDENTIFIER: com.futo.notes
+
+  # ── Swift Testing unit/integration target ──
+  # HOSTED test bundle (host = the FutoNotesNative app). xcodegen sets TEST_HOST +
+  # BUNDLE_LOADER automatically because this unit-test target depends on the
+  # application target below. Hosting (rather than a standalone logic bundle) is
+  # required so the suites run with the app's identity — a standalone/unsigned
+  # bundle hits errSecMissingEntitlement (-34018) on the simulator, failing the
+  # KeychainTests round-trip. The app builds with ENABLE_TESTABILITY (Debug), so
+  # the suites reach the app's internal symbols — the extracted seams
+  # (validatedFilename / mimeType / save / resolveConflict), Keychain, NoteVault —
+  # AND the UniFFI surface via `@testable import FutoNotesNative`. The app (not the
+  # bundle) links FutoNotesFfi.xcframework + system frameworks, so nothing is
+  # double-linked. Suite files live under Tests/.
+  #
+  # NOTE: SWIFT_VERSION / SWIFT_STRICT_CONCURRENCY are intentionally NOT set here
+  # — they inherit from settings.base (Swift 6 + complete), owned by CONC-1.
+  FutoNotesNativeTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Tests
+    dependencies:
+      # The host app. Makes this a hosted bundle (xcodegen auto-derives TEST_HOST +
+      # BUNDLE_LOADER) so keychain ops have an app identity, and exposes the app's
+      # symbols to `@testable import FutoNotesNative`. The app links the FFI
+      # xcframework + system frameworks, so the bundle needs none of them itself.
+      - target: FutoNotesNative
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.futo.notes.tests
+        PRODUCT_NAME: FutoNotesNativeTests
+        GENERATE_INFOPLIST_FILE: "YES"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+        # The dev/prod-split marker the test's #if FUTO_DEBUG_BUILD reads to pick
+        # the expected service string (com.futo.notes.dev.sync) — matches the host
+        # app's Debug compilation.
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG FUTO_DEBUG_BUILD"
+
+schemes:
+  FutoNotesNative:
+    build:
+      targets:
+        FutoNotesNative: all
+        FutoNotesNativeTests: [test]
+    test:
+      targets:
+        - FutoNotesNativeTests
+    run:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

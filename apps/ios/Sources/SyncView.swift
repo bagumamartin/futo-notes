@@ -3,8 +3,8 @@ import SwiftUI
 /// Sync settings + actions sheet. Server URL + password, connect/sync/disconnect,
 /// and live status. After a sync, reloads the note store to surface pulled notes.
 struct SyncView: View {
-    @EnvironmentObject private var sync: SyncManager
-    @EnvironmentObject private var store: NotesStore
+    @Environment(SyncManager.self) private var sync
+    @Environment(NotesStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
     /// Seeded from the Keychain so the masked field reflects the REAL saved
@@ -18,7 +18,10 @@ struct SyncView: View {
     @State private var password = Keychain.syncPassword ?? ""
 
     var body: some View {
-        NavigationStack {
+        // @Bindable projects bindings into the @Environment-injected @Observable
+        // SyncManager so the Server URL field can two-way bind ($sync.serverURL).
+        @Bindable var sync = sync
+        return NavigationStack {
             Form {
                 Section("Server") {
                     TextField("Server URL", text: $sync.serverURL)
@@ -118,3 +121,4 @@ struct SyncView: View {
         }
     }
 }
+

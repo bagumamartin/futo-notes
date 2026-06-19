@@ -26,6 +26,14 @@ private let futoImageExtensions: Set<String> = [
 /// as is any non-image extension. Registered on the shared editor WKWebView's
 /// configuration (EditorHost); the editor resolves local image filenames via
 /// `setImageBaseUrl('futo-asset:///')`.
+///
+/// `@MainActor`: `WKURLSchemeHandler`'s callbacks arrive on the main thread, so
+/// the handler's mutable `stopped` set is provably main-isolated under complete
+/// strict-concurrency checking — no lock, no `@unchecked Sendable`. The blocking
+/// file read is the one thing that must NOT run on main; it hops off via the
+/// `nonisolated` `readFileOffMain(_:)` below, then resumes on the main actor to
+/// answer the task.
+@MainActor
 final class FutoAssetSchemeHandler: NSObject, WKURLSchemeHandler {
     static let scheme = "futo-asset"
 
@@ -41,34 +49,39 @@ final class FutoAssetSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
         // futo-asset:///my%20pic.png → url.path is the percent-DECODED
-        // "/my pic.png"; drop the leading slash to get the bare filename.
-        let filename = String(url.path.dropFirst())
-        guard !filename.isEmpty, !filename.contains("/"), !filename.contains("..") else {
+        // "/my pic.png"; the pure guard drops the leading slash and rejects
+        // empties, path separators, `..`, and non-image extensions.
+        guard let filename = Self.validatedFilename(forPath: url.path) else {
             fail(urlSchemeTask)
             return
         }
+        // mimeType is re-derived here because validatedFilename only proves the
+        // extension is allowed; we still need the concrete Content-Type.
         guard let mime = VaultImages.mimeType(for: filename) else {
             fail(urlSchemeTask) // not an allowed image extension
             return
         }
         let fileURL = root.appendingPathComponent(filename)
         let id = ObjectIdentifier(urlSchemeTask)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let data = try? Data(contentsOf: fileURL)
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if self.stopped.remove(id) != nil { return }
-                guard let data else {
-                    self.fail(urlSchemeTask)
-                    return
-                }
-                let response = URLResponse(
-                    url: url, mimeType: mime,
-                    expectedContentLength: data.count, textEncodingName: nil)
-                urlSchemeTask.didReceive(response)
-                urlSchemeTask.didReceive(data)
-                urlSchemeTask.didFinish()
+        // Read off-main (blocking disk I/O), then resume on the main actor to
+        // re-check the stopped-set and answer the task. The Task inherits the
+        // main actor; `readFileOffMain` is `nonisolated`, so awaiting it leaves
+        // the main actor for the read and hops back here afterward — replacing
+        // the old DispatchQueue.global→.main double hop.
+        Task { [weak self] in
+            let data = await Self.readFileOffMain(fileURL)
+            guard let self else { return }
+            if self.stopped.remove(id) != nil { return }
+            guard let data else {
+                self.fail(urlSchemeTask)
+                return
             }
+            let response = URLResponse(
+                url: url, mimeType: mime,
+                expectedContentLength: data.count, textEncodingName: nil)
+            urlSchemeTask.didReceive(response)
+            urlSchemeTask.didReceive(data)
+            urlSchemeTask.didFinish()
         }
     }
 
@@ -78,6 +91,32 @@ final class FutoAssetSchemeHandler: NSObject, WKURLSchemeHandler {
 
     private func fail(_ task: WKURLSchemeTask) {
         task.didFailWithError(URLError(.fileDoesNotExist))
+    }
+
+    /// Pure path-traversal / allow-list guard for a percent-DECODED URL path
+    /// (`url.path`). Returns the bare flat filename to serve, or nil to reject.
+    /// Extracted as a `static` seam so the security gate is testable without
+    /// WebKit (TEST-3). Reject rules, in order: drop the leading slash, then
+    /// reject empty / any `/` (no subdirectories) / any `..` (traversal) / any
+    /// extension not in the shared image list.
+    static func validatedFilename(forPath path: String) -> String? {
+        let filename = String(path.dropFirst())
+        guard !filename.isEmpty, !filename.contains("/"), !filename.contains("..") else {
+            return nil
+        }
+        guard VaultImages.mimeType(for: filename) != nil else { return nil }
+        return filename
+    }
+
+    /// Blocking file read, isolated off the main actor. `nonisolated` so that
+    /// awaiting it from the main-actor `Task` above offloads the read instead of
+    /// pinning it to main. (Under the Swift 6.0 language mode this codebase
+    /// builds in, a `nonisolated async` function already runs off the caller's
+    /// actor, so `@concurrent` — a `NonisolatedNonsendingByDefault` attribute
+    /// not enabled here — is neither needed nor available; the spec's intent of
+    /// "off-main file I/O, no Task.detached" is met by plain `nonisolated`.)
+    nonisolated static func readFileOffMain(_ fileURL: URL) async -> Data? {
+        try? Data(contentsOf: fileURL)
     }
 }
 
@@ -108,30 +147,39 @@ enum VaultImages {
     /// `![](…)` references — or nil on write failure. Extensions outside the
     /// shared image list are coerced to jpg (the pickers only ever hand us
     /// known formats; this is belt-and-suspenders). Runs off-main.
-    static func save(data: Data, preferredExtension: String) async -> String? {
+    ///
+    /// `root` and `now` default so existing call sites stay unchanged; they are
+    /// injected by TEST-8 to drive the uniqueness loop + jpg coercion
+    /// deterministically (a fixed `now` makes the timestamp base stable, so two
+    /// saves collide and exercise the `-2` suffix). Both default args are pure
+    /// (`resolveNotesRoot()` is `nonisolated`; `Date()` has no isolation), so
+    /// they evaluate fine in this `nonisolated` context.
+    nonisolated static func save(
+        data: Data,
+        preferredExtension: String,
+        root: URL = NotesStore.resolveNotesRoot(),
+        now: Date = Date()
+    ) async -> String? {
         let lowered = preferredExtension.lowercased()
         let ext = futoImageExtensions.contains(lowered) ? lowered : "jpg"
-        let root = NotesStore.resolveNotesRoot()
-        return await Task.detached(priority: .userInitiated) { () -> String? in
-            let fm = FileManager.default
-            try? fm.createDirectory(at: root, withIntermediateDirectories: true)
-            let formatter = DateFormatter()
-            formatter.dateFormat = "yyyyMMdd-HHmmss"
-            let base = "image-\(formatter.string(from: Date()))"
-            var name = "\(base).\(ext)"
-            var n = 2
-            while fm.fileExists(atPath: root.appendingPathComponent(name).path) {
-                name = "\(base)-\(n).\(ext)"
-                n += 1
-            }
-            do {
-                try data.write(to: root.appendingPathComponent(name), options: .atomic)
-                return name
-            } catch {
-                print("VaultImages.save failed: \(error)")
-                return nil
-            }
-        }.value
+        let fm = FileManager.default
+        try? fm.createDirectory(at: root, withIntermediateDirectories: true)
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let base = "image-\(formatter.string(from: now))"
+        var name = "\(base).\(ext)"
+        var n = 2
+        while fm.fileExists(atPath: root.appendingPathComponent(name).path) {
+            name = "\(base)-\(n).\(ext)"
+            n += 1
+        }
+        do {
+            try data.write(to: root.appendingPathComponent(name), options: .atomic)
+            return name
+        } catch {
+            print("VaultImages.save failed: \(error)")
+            return nil
+        }
     }
 }
 

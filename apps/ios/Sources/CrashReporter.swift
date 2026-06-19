@@ -51,12 +51,13 @@ private func futoHandleException(_ exception: NSException) {
 // ── Reporter ─────────────────────────────────────────────────────────────────
 
 @MainActor
-final class CrashReporter: ObservableObject {
+@Observable
+final class CrashReporter {
     static let shared = CrashReporter()
 
     /// Reports found on launch that need the user's decision (reporting enabled
     /// but not always-send). Non-empty drives the Crash Report sheet.
-    @Published var pendingReports: [PendingReport] = []
+    var pendingReports: [PendingReport] = []
 
     struct PendingReport: Identifiable {
         /// The on-disk filename — doubles as the stable identity.
@@ -197,27 +198,29 @@ final class CrashReporter: ObservableObject {
 
     // ── File + network plumbing ──
 
-    private static func loadReports() async -> [PendingReport] {
+    /// `@concurrent` offloads the blocking `.crashlogs` directory read + JSON
+    /// parse to the concurrent pool (replaces the old `Task.detached`; same
+    /// behavior, explicit offload, `await`ed directly). `nonisolated` so it
+    /// never touches `@MainActor` state — `dir` is passed in.
+    @concurrent nonisolated private static func loadReports() async -> [PendingReport] {
         guard let dir = futoCrashlogsDir else { return [] }
-        return await Task.detached(priority: .utility) { () -> [PendingReport] in
-            let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
-            return files.filter { $0.hasSuffix(".json") }.sorted().compactMap { name in
-                guard
-                    let data = try? Data(contentsOf: dir.appendingPathComponent(name)),
-                    let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
-                else { return nil }
-                return PendingReport(id: name, report: dict)
-            }
-        }.value
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []
+        return files.filter { $0.hasSuffix(".json") }.sorted().compactMap { name in
+            guard
+                let data = try? Data(contentsOf: dir.appendingPathComponent(name)),
+                let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            else { return nil }
+            return PendingReport(id: name, report: dict)
+        }
     }
 
-    private static func deleteFiles(_ names: [String]) async {
+    /// `@concurrent` offloads the blocking file deletes off the main actor
+    /// (replaces the old `Task.detached`; same behavior, explicit offload).
+    @concurrent nonisolated private static func deleteFiles(_ names: [String]) async {
         guard let dir = futoCrashlogsDir else { return }
-        await Task.detached(priority: .utility) {
-            for name in names {
-                try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
-            }
-        }.value
+        for name in names {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        }
     }
 
     /// Batch POST first ({crashes: [...]}), individual fallback — the same
@@ -261,7 +264,12 @@ final class CrashReporter: ObservableObject {
 /// report, optional "What were you doing?", Always-send toggle, Send / Don't
 /// Send (Don't Send = permanent opt-out, re-enable in Settings).
 struct CrashReportSheet: View {
-    @ObservedObject var reporter: CrashReporter
+    /// Injected from `FutoNotesApp` (the same `CrashReporter.shared` instance).
+    /// A plain `var` — `CrashReporter` is `@Observable`, so reading
+    /// `reporter.pendingReports` in `body` is a tracked dependency without
+    /// `@ObservedObject` (and the sheet only reads it; the resolve happens
+    /// through `reporter.resolve`).
+    var reporter: CrashReporter
 
     @State private var userNote = ""
     @State private var alwaysSend = false

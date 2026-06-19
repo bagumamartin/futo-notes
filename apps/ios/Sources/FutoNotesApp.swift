@@ -2,9 +2,14 @@ import SwiftUI
 
 @main
 struct FutoNotesApp: App {
-    @StateObject private var store = NotesStore()
-    @StateObject private var sync = SyncManager()
-    @ObservedObject private var crash = CrashReporter.shared
+    // App-owned @Observable models. `@State` (not `@StateObject`) is the iOS 17+
+    // ownership wrapper for `@Observable` types: it preserves the instance across
+    // body re-evaluations and feeds the value into the environment below.
+    @State private var store = NotesStore()
+    @State private var sync = SyncManager()
+    // The crash reporter is a singleton; `@State` still owns the reference and
+    // tracks its `@Observable` reads (pendingReports) without recreating it.
+    @State private var crash = CrashReporter.shared
     @Environment(\.scenePhase) private var scenePhase
 
     /// "light" | "dark" | "auto" — set from Settings (futo.themeMode), applied
@@ -22,8 +27,10 @@ struct FutoNotesApp: App {
     var body: some Scene {
         WindowGroup {
             NoteListView()
-                .environmentObject(store)
-                .environmentObject(sync)
+                // Inject the @Observable models into the environment; consumers
+                // read them via @Environment(NotesStore.self) / (SyncManager.self).
+                .environment(store)
+                .environment(sync)
                 .tint(Theme.primary)
                 .preferredColorScheme(
                     themeMode == "light" ? .light : themeMode == "dark" ? .dark : nil)

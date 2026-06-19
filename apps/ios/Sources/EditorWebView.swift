@@ -109,10 +109,17 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     private var desiredContent = ""
     /// The last content we pushed in, so we don't re-push our own echoes.
     private var lastPushedContent: String?
-    /// The note universe JSON (setNotes) to (re)push when ready. The JSON string
-    /// doubles as the dedupe signature — identical pushes are skipped.
+    /// The note universe JSON (setNotes) to (re)push when ready.
     private var desiredNotesJson: String?
     private var lastPushedNotesJson: String?
+    /// Dedupe signature of the last pushed universe, computed from each note's
+    /// id|title|sorted-tags but EXCLUDING modifiedMs. The raw JSON carries
+    /// modifiedMs (which changes on every save), so deduping on the raw string
+    /// re-pushed the whole universe on every keystroke-save even when the
+    /// resolution-relevant fields (id/title/tags) were unchanged. Deduping on
+    /// this signature instead skips those content-only re-pushes while the
+    /// pushed payload is left untouched.
+    private var lastPushedNotesSignature: String?
 
     /// Incremented per attach; detach only clears if its token is still current.
     private var generation = 0
@@ -244,13 +251,17 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
 
     /// Host → editor: the note universe ([{id,title,modifiedMs,tags}] JSON) for
     /// suffix-resolution, wikilink autocomplete, and decoration refresh. Deduped
-    /// on the JSON string so repeated `$notes` publishes don't spam
-    /// evaluateJavaScript; the page persists across note-opens, so the universe
-    /// only needs re-pushing when it actually changes (or after a fresh ready).
+    /// on a signature derived from id|title|sorted-tags (NOT the raw JSON) so
+    /// repeated `$notes` publishes — which re-serialize a fresh modifiedMs on
+    /// every save — don't spam evaluateJavaScript on content-only edits; the
+    /// page persists across note-opens, so the universe only needs re-pushing
+    /// when the resolution-relevant fields actually change (or after a fresh
+    /// ready). The full payload (including modifiedMs) is still pushed unchanged.
     func setNotes(_ json: String) {
         desiredNotesJson = json
-        guard isReady, json != lastPushedNotesJson else { return }
-        pushNotes(json)
+        let signature = Self.notesSignature(forJson: json)
+        guard isReady, signature != lastPushedNotesSignature else { return }
+        pushNotes(json, signature: signature)
     }
 
     /// Selection/scroll-preserving, history-suppressed adopt of an external
@@ -378,6 +389,7 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         currentTheme = nil
         lastPushedContent = nil
         lastPushedNotesJson = nil
+        lastPushedNotesSignature = nil
         loadEditor()
     }
 
@@ -417,10 +429,29 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
-    private func pushNotes(_ json: String) {
+    private func pushNotes(_ json: String, signature: String? = nil) {
         lastPushedNotesJson = json
+        lastPushedNotesSignature = signature ?? Self.notesSignature(forJson: json)
         let js = "window.FutoEditor && window.FutoEditor.setNotes(\(jsLiteral(json)));"
         webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    /// Stable dedupe signature for the note universe that EXCLUDES modifiedMs.
+    /// Built from each note's id|title|sorted-tags so two universes that differ
+    /// only in modifiedMs (a content-only edit) produce the same signature and
+    /// are not re-pushed. Falls back to the raw JSON on a parse failure so a
+    /// malformed payload still pushes (never silently swallowed).
+    private static func notesSignature(forJson json: String) -> String {
+        guard let data = json.data(using: .utf8),
+              let items = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
+        else { return json }
+        let lines = items.map { item -> String in
+            let id = item["id"] as? String ?? ""
+            let title = item["title"] as? String ?? ""
+            let tags = (item["tags"] as? [String] ?? []).sorted()
+            return "\(id)|\(title)|\(tags.joined(separator: ","))"
+        }
+        return lines.joined(separator: "\n")
     }
 
     private func pushImageBaseUrl() {

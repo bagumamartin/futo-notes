@@ -5,8 +5,8 @@ import SwiftUI
 /// storage readout, crash reporting, about, and the danger-zone full reset.
 /// Sync details/actions stay in SyncView — the Sync row just opens it.
 struct SettingsView: View {
-    @EnvironmentObject private var store: NotesStore
-    @EnvironmentObject private var sync: SyncManager
+    @Environment(NotesStore.self) private var store
+    @Environment(SyncManager.self) private var sync
     @Environment(\.dismiss) private var dismiss
 
     /// "light" | "dark" | "auto". Applied app-wide via preferredColorScheme in
@@ -125,9 +125,9 @@ struct SettingsView: View {
                 }
             }
             .sheet(isPresented: $showSync) {
+                // No explicit re-injection: @Environment propagates through the
+                // sheet automatically (the models are injected at the app root).
                 SyncView()
-                    .environmentObject(sync)
-                    .environmentObject(store)
             }
             .onDisappear { resetArmed = false }
             .overlay {
@@ -148,7 +148,8 @@ struct SettingsView: View {
         .interactiveDismissDisabled(resetting)
     }
 
-    /// SYNCED / LOCAL pill shown on the single "Self-hosted sync" row.
+    /// SYNCED / LOCAL pill shown on the single "Self-hosted sync" row — a
+    /// translucent-fill capsule tinted green when connected.
     private var syncBadge: some View {
         Text(sync.connected ? "SYNCED" : "LOCAL")
             .font(.caption2.bold())

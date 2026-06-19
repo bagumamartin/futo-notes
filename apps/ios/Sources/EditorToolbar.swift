@@ -18,10 +18,16 @@ enum ToolbarMetrics {
 
 /// Reactive inputs the native markdown toolbar renders from. Owned by
 /// EditorHost, which updates it from bridge messages (`cursorContext`).
+///
+/// `@Observable` (not `ObservableObject`): the toolbar view observes
+/// `onListLine` at the property level, and because `Bool` is `Equatable` the
+/// generated setter short-circuits redundant `cursorContext` writes (the bridge
+/// re-sends the same value on every keystroke that stays on/off a list line).
 @MainActor
-final class EditorToolbarState: ObservableObject {
+@Observable
+final class EditorToolbarState {
     /// Cursor is on a list line — shows the Indent/Outdent items.
-    @Published var onListLine = false
+    var onListLine = false
 }
 
 /// Native SwiftUI rendering of the shared toolbar manifest
@@ -35,12 +41,22 @@ final class EditorToolbarState: ObservableObject {
 /// which EditorHost routes over the bridge (`FutoEditor.exec`) into the same
 /// markdownToolbar.ts commands the web toolbar runs.
 struct EditorToolbarView: View {
-    @ObservedObject var state: EditorToolbarState
+    /// Injected by `EditorToolbarAccessory` (constructed in EditorWebView).
+    /// A plain `var` — `EditorToolbarState` is `@Observable`, so reading
+    /// `state.onListLine` in `body` is a property-level tracked dependency
+    /// without `@ObservedObject` (which no longer applies post-migration).
+    var state: EditorToolbarState
     /// Dispatch the tapped item — exec over the bridge, native image picker,
     /// or blur (dismiss).
     let perform: (ToolbarItemSpec) -> Void
 
     var body: some View {
+        bar
+    }
+
+    /// The accessory bar: a 44pt band of horizontally scrollable button groups
+    /// with hairline separators, plus a fixed dismiss chevron at the right edge.
+    private var bar: some View {
         HStack(spacing: 0) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {

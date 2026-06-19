@@ -1,12 +1,28 @@
 import Foundation
 import SwiftUI
 
+// The UniFFI bindings (Sources/Generated) predate Swift 6 and ship no `Sendable`
+// annotations, but these types are safe to cross isolation boundaries: `SyncClient`
+// wraps an Arc-backed `Send + Sync` Rust object, and `ConnectInfo` / `SyncSummary`
+// are plain value records (counts + strings). Asserting it here — rather than in the
+// regenerated bindings — lets `@MainActor SyncManager` `await` the FFI and receive its
+// results under complete concurrency checking. `@unchecked` because the compiler can't
+// see across the FFI; thread-safety is guaranteed by the Rust side.
+extension SyncClient: @unchecked Sendable {}
+extension SyncSummary: @unchecked Sendable {}
+extension ConnectInfo: @unchecked Sendable {}
+
 /// Thin Swift wrapper over the Rust `SyncClient` (UniFFI). All sync/auth/E2EE
 /// logic lives in Rust (crates/futo-notes-sync); this just drives it and
 /// surfaces status to the UI.
+///
+/// `@Observable` (not `ObservableObject`): the views observe at the property
+/// level, and the generated setter short-circuits redundant equal-value writes
+/// (the status string is reassigned the same value on repeated no-op syncs).
 @MainActor
-final class SyncManager: ObservableObject {
-    @Published var serverURL: String =
+@Observable
+final class SyncManager {
+    var serverURL: String =
         UserDefaults.standard.string(forKey: "futo.serverURL") ?? SyncManager.defaultServerURL()
 
     /// The server URL fallback used only when the user hasn't persisted one.
@@ -19,21 +35,21 @@ final class SyncManager: ObservableObject {
         return ""
         #endif
     }
-    @Published private(set) var connected = false
-    @Published private(set) var status = "Not connected"
-    @Published private(set) var busy = false
+    private(set) var connected = false
+    private(set) var status = "Not connected"
+    private(set) var busy = false
     /// A real pull/push/connect failure — shown in alarming red.
-    @Published var lastError: String?
+    var lastError: String?
 
     /// Live-stream (SSE) health, separate from `lastError`. A live-connect/stream
     /// error is NOT a sync failure: the loop reconnects with backoff and the
     /// periodic safety poll keeps reconciling. Kept distinct so a server without
     /// SSE (HTTP 404 on /api/sync/events) or a transient stream drop surfaces as
     /// a muted "live sync unavailable" hint, not a red "your sync broke" alarm.
-    @Published private(set) var liveError: String?
+    private(set) var liveError: String?
 
     /// Whether the SSE live stream is currently connected.
-    @Published private(set) var live = false
+    private(set) var live = false
 
     /// The Rust client (holds token + vault key + object map in memory).
     private var client: SyncClient?
@@ -205,10 +221,14 @@ final class SyncManager: ObservableObject {
 
 /// Receives live-sync events from Rust. NOT `@MainActor`: UniFFI invokes these on
 /// a tokio worker thread, so each callback hops to the main actor before touching
-/// `SyncManager`'s `@Published` state. `weak manager` breaks the retain cycle
+/// `SyncManager`'s observable state. `weak manager` breaks the retain cycle
 /// (SyncManager → client → (Rust) listener → SyncManager). Never call back into
 /// `SyncClient` here (e.g. `status()`) — that would deadlock a runtime worker.
-final class LiveListener: SyncEventListener {
+///
+/// `@unchecked Sendable`: the only stored property is a `weak` ref set once at init,
+/// and every callback merely hops to the main actor — so it is safe to hand to
+/// `startLive(listener:)` and capture in the `@MainActor` Task under complete checking.
+final class LiveListener: SyncEventListener, @unchecked Sendable {
     weak var manager: SyncManager?
     init(manager: SyncManager) { self.manager = manager }
 

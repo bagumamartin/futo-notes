@@ -17,10 +17,16 @@ enum Keychain {
     // collide (F10). Debug builds (FUTO_DEBUG_BUILD, set only by the Debug config
     // in project.yml) use the .dev service; Release uses the prod string
     // unchanged. Mirrors the dev/prod bundle-id + data-root + entitlement split.
+    //
+    // Exposed as `internal` (not `private`) so KeychainTests (TEST-5) can assert
+    // the service string under the SAME `#if FUTO_DEBUG_BUILD` condition the
+    // value is selected by — rather than hard-coding a literal that would silently
+    // drift if the dev/prod split changed. The test bundle compiles these Sources
+    // directly (no @testable import), so internal visibility is all it needs.
     #if FUTO_DEBUG_BUILD
-    private static let service = "com.futo.notes.dev.sync"
+    static let service = "com.futo.notes.dev.sync"
     #else
-    private static let service = "com.futo.notes.sync"
+    static let service = "com.futo.notes.sync"
     #endif
     private static let account = "syncPassword"
 

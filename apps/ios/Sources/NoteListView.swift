@@ -10,8 +10,8 @@ enum Route: Hashable {
 }
 
 struct NoteListView: View {
-    @EnvironmentObject private var store: NotesStore
-    @EnvironmentObject private var sync: SyncManager
+    @Environment(NotesStore.self) private var store
+    @Environment(SyncManager.self) private var sync
     @State private var search = ""
     @State private var navPath: [Route] = []
     @State private var showSync = false
@@ -22,6 +22,10 @@ struct NoteListView: View {
     /// Rust BM25 results for the current query, or nil while the engine warms /
     /// the query is blank — then the substring fallback below applies.
     @State private var engineHits: [NoteItem]?
+    /// Bumped on a search-results delete to drive declarative haptic feedback
+    /// (`.sensoryFeedback` fires on each change). Compile-only verifiable in the
+    /// simulator (no haptics there); real feedback on device.
+    @State private var deleteFeedback = 0
 
     private var filtered: [NoteItem] {
         let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -55,33 +59,14 @@ struct NoteListView: View {
                 // fallback while the index warms; blank queries never hit it.
                 await runEngineSearch()
             }
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        showSettings = true
-                    } label: {
-                        Image(systemName: "gearshape")
-                    }
-                    .tint(Theme.primary)
-                }
-                ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        showSync = true
-                    } label: {
-                        Image(systemName: sync.connected ? "checkmark.icloud" : "icloud")
-                    }
-                    .tint(Theme.primary)
-                }
-            }
+            .toolbar { leadingToolbar }
             .sheet(isPresented: $showSync) {
+                // No re-injection needed: @Environment(_:) values propagate to
+                // sheets presented from within this NavigationStack.
                 SyncView()
-                    .environmentObject(sync)
-                    .environmentObject(store)
             }
             .sheet(isPresented: $showSettings) {
                 SettingsView()
-                    .environmentObject(sync)
-                    .environmentObject(store)
             }
             .confirmationDialog(
                 "Delete this note? This action cannot be undone.",
@@ -90,28 +75,49 @@ struct NoteListView: View {
                 Button("Delete Note", role: .destructive) {
                     for id in searchDeleteIds { store.delete(id) }
                     searchDeleteIds = []
+                    deleteFeedback += 1
                 }
                 Button("Cancel", role: .cancel) { searchDeleteIds = [] }
             }
             .navigationDestination(for: Route.self) { route in
+                // @Environment propagates down the NavigationStack automatically,
+                // so destinations need no per-route re-injection.
                 switch route {
                 case .folder(let path):
                     FolderContentsView(folder: path, navPath: $navPath)
-                        .environmentObject(store)
                 case .note(let id):
                     // .id(id): a wikilink tap REPLACES the top path entry in
                     // place (openLinkedNote), and without an explicit identity
                     // SwiftUI reuses the destination view — @State (title,
                     // content, loaded) would survive from the previous note.
                     NoteEditorView(noteId: id, autoFocus: false, navPath: $navPath)
-                        .environmentObject(store)
                         .id(id)
                 case .newNote(let id):
                     NoteEditorView(noteId: id, autoFocus: true, navPath: $navPath)
-                        .environmentObject(store)
                         .id(id)
                 }
             }
+        }
+    }
+
+    /// The two leading bar icons (Settings + Sync).
+    @ToolbarContentBuilder
+    private var leadingToolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Button {
+                showSettings = true
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .tint(Theme.primary)
+        }
+        ToolbarItem(placement: .topBarLeading) {
+            Button {
+                showSync = true
+            } label: {
+                Image(systemName: sync.connected ? "checkmark.icloud" : "icloud")
+            }
+            .tint(Theme.primary)
         }
     }
 
@@ -141,14 +147,8 @@ struct NoteListView: View {
     private var searchResults: some View {
         Group {
             if filtered.isEmpty {
-                VStack(spacing: 16) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 48))
-                        .foregroundStyle(Theme.primary)
-                    Text("No matches")
-                        .font(.title3.bold())
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ContentUnavailableView.search(text: search)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
                     ForEach(filtered) { note in
@@ -163,6 +163,9 @@ struct NoteListView: View {
                 .scrollContentBackground(.hidden)
             }
         }
+        // Declarative delete haptic — fires when a search-results row is
+        // removed (bumped in deleteSearchRows' confirmation path).
+        .sensoryFeedback(.impact, trigger: deleteFeedback)
     }
 
     private func deleteSearchRows(_ offsets: IndexSet) {
@@ -175,7 +178,7 @@ struct NoteListView: View {
 /// Lists the immediate subfolders and notes of a single folder. Recursive:
 /// tapping a subfolder pushes another FolderContentsView via Route.folder.
 struct FolderContentsView: View {
-    @EnvironmentObject private var store: NotesStore
+    @Environment(NotesStore.self) private var store
     /// The folder this view shows ("" = root).
     let folder: String
     @Binding var navPath: [Route]
@@ -184,6 +187,9 @@ struct FolderContentsView: View {
     @State private var newFolderName = ""
     @State private var showingNewNote = false
     @State private var newNoteTitle = "Untitled"
+    /// Bumped when a note is created here, driving a success haptic via
+    /// `.sensoryFeedback` (declarative; compile-only verifiable in the sim).
+    @State private var createFeedback = 0
 
     /// Note being moved (drives the move sheet).
     @State private var moveTarget: NoteItem?
@@ -219,6 +225,9 @@ struct FolderContentsView: View {
             }
         }
         .background(Theme.background)
+        // Declarative create haptic — fires when a note is created in this
+        // folder (bumped in createNote()).
+        .sensoryFeedback(.success, trigger: createFeedback)
         .navigationTitle(title)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -256,8 +265,8 @@ struct FolderContentsView: View {
             Text("Create a folder in \(folder.isEmpty ? "Notes" : title).")
         }
         .sheet(item: $moveTarget) { note in
+            // @Environment propagates to the sheet; no re-injection needed.
             MoveToFolderSheet(note: note, currentFolder: folder)
-                .environmentObject(store)
         }
         .confirmationDialog(
             "Delete this note? This action cannot be undone.",
@@ -299,6 +308,7 @@ struct FolderContentsView: View {
                             } icon: {
                                 Image(systemName: "folder.fill")
                                     .foregroundStyle(Theme.primary)
+                                    .accessibilityHidden(true)
                             }
                         }
                         .listRowBackground(Theme.surface)
@@ -363,14 +373,12 @@ struct FolderContentsView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 16) {
-            Image(systemName: folder.isEmpty ? "note.text" : "folder")
-                .font(.system(size: 56))
-                .foregroundStyle(Theme.primary)
-            Text(folder.isEmpty ? "No notes yet" : "Empty folder")
-                .font(.title2.bold())
+        ContentUnavailableView {
+            Label(
+                folder.isEmpty ? "No notes yet" : "Empty folder",
+                systemImage: folder.isEmpty ? "note.text" : "folder")
+        } description: {
             Text("Tap + to add a note or folder.")
-                .foregroundStyle(.secondary)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -379,6 +387,7 @@ struct FolderContentsView: View {
         Task {
             if let id = await store.createNote(title: newNoteTitle, folder: folder) {
                 // .newNote → editor opens focused with the keyboard up.
+                createFeedback += 1
                 navPath.append(.newNote(id))
             }
         }
@@ -395,7 +404,7 @@ struct FolderContentsView: View {
 /// folder, and a "New Folder…" option that creates a folder (under the note's
 /// current folder) and moves the note into it.
 struct MoveToFolderSheet: View {
-    @EnvironmentObject private var store: NotesStore
+    @Environment(NotesStore.self) private var store
     @Environment(\.dismiss) private var dismiss
 
     let note: NoteItem
@@ -528,5 +537,8 @@ struct NoteRow: View {
             }
         }
         .padding(.vertical, 2)
+        // VoiceOver reads the whole row (title, relative date, folder, preview)
+        // as one element instead of focusing each Text/icon separately.
+        .accessibilityElement(children: .combine)
     }
 }

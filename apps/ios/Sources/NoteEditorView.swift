@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 struct NoteEditorView: View {
-    @EnvironmentObject private var store: NotesStore
+    @Environment(NotesStore.self) private var store
     @Environment(\.colorScheme) private var colorScheme
 
     /// Current note id. Mutable because renaming changes the file path.
@@ -141,7 +141,6 @@ struct NoteEditorView: View {
                     titleField = splitId(id: newId).title
                 }
             )
-            .environmentObject(store)
         }
         .task {
             // Off-main initial load of the note body. Runs once; SwiftUI cancels
@@ -153,11 +152,17 @@ struct NoteEditorView: View {
             savedContent = disk
             loaded = true
         }
-        .onReceive(store.$notes) { _ in
+        .onChange(of: store.notes, initial: true) {
+            // `@Observable` removed the `$notes` Combine publisher, so we watch
+            // `store.notes` directly. `initial: true` reproduces the old
+            // subscription's immediate first publish (the universe push that
+            // `.onReceive` fired on subscribe); subsequent runs fire on every
+            // real change to the note set.
+            //
             // Keep the embed's note universe (wikilink resolution/autocomplete)
             // current. Independent of the open note's load state; deduped by
-            // EditorHost on the JSON string. The initial subscription publish
-            // covers the first push; EditorHost re-pushes on a fresh 'ready'.
+            // EditorHost on the JSON string. The initial run covers the first
+            // push; EditorHost re-pushes on a fresh 'ready'.
             pushNotesUniverse()
             // Live-sync refresh for the OPEN note. A live pull rewrites the file
             // and reloads the store; without this, the open editor keeps showing
@@ -183,7 +188,7 @@ struct NoteEditorView: View {
     private func scheduleSave(_ newContent: String) {
         saveTask?.cancel()
         saveTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 400_000_000) // 0.4s debounce
+            try? await Task.sleep(for: .milliseconds(400)) // 0.4s debounce
             if Task.isCancelled { return }
             // Re-read `noteId` at FIRE time (not schedule time) so a save that
             // lands after a rename writes to the renamed note, not the stale id.
@@ -241,24 +246,31 @@ struct NoteEditorView: View {
     /// path (sync.md: a remote update must not reset the caret). Dirty draft →
     /// the draft is parked as a "<title> (conflict YYYY-MM-DD)" copy and the
     /// disk content adopted, so neither side is silently lost.
+    ///
+    /// The DECISION (which of the four branches) is the pure, View-free
+    /// `resolveConflict(draft:saved:disk:)` below so it is exhaustively testable
+    /// (TEST-4); this method only reads disk, asks for the resolution, and runs
+    /// the per-case side effects.
     private func adoptExternalChange() async {
         guard await store.exists(noteId) else { return }
         let disk = await store.read(noteId)
         // Branch on the CURRENT draft state — the user may have typed while the
         // read was in flight (we're back on the main actor here).
-        if content == savedContent {
+        switch resolveConflict(draft: content, saved: savedContent, disk: disk) {
+        case .adoptDisk:
             // Clean draft: adopt silently, caret/scroll preserved.
-            guard disk != savedContent else { return }
             EditorHost.shared.applyExternal(content: disk)
             content = disk
             savedContent = disk
-        } else if disk == savedContent {
-            // Disk unchanged (reload was about some other note) — draft wins.
-        } else if disk == content {
+        case .keepDraft:
+            // Clean draft + disk unchanged, OR dirty draft + disk unchanged
+            // (the reload was about some other note) — the draft wins, no-op.
+            break
+        case .converged:
             // Draft and remote converged on the same text — nothing to park.
             savedContent = disk
             store.setPendingDraft(nil)
-        } else {
+        case .conflictCopyThenAdopt:
             // True three-way conflict: cancel the pending save (it would clobber
             // the remote edit), park the draft as a conflict copy, then adopt.
             saveTask?.cancel()
@@ -337,3 +349,51 @@ struct NoteEditorView: View {
         if !navPath.isEmpty { navPath.removeLast() }
     }
 }
+
+/// The decision an external (live-pull / on-disk) change of the OPEN note maps
+/// to, given the editor's three texts. Pure data so the resolver is testable
+/// without a View (TEST-4).
+///
+/// - `adoptDisk`: take the disk content (clean draft, disk differs).
+/// - `keepDraft`: the in-memory draft wins; no-op (clean+unchanged, or
+///   dirty+disk-unchanged — the reload was about some other note).
+/// - `converged`: draft and disk already match; just mark the draft clean.
+/// - `conflictCopyThenAdopt`: a true three-way divergence; park the draft as a
+///   conflict copy, then adopt disk.
+enum ConflictResolution {
+    case adoptDisk
+    case keepDraft
+    case converged
+    case conflictCopyThenAdopt
+}
+
+/// Pure conflict-resolution decision for an external change of the open note,
+/// extracted from `NoteEditorView.adoptExternalChange` so it can be tested
+/// exhaustively without a View (TEST-4). The branch ORDER below is the
+/// data-loss contract — it MUST match the order the editor relies on:
+///
+///   1. clean draft (`draft == saved`): adopt disk when it differs, else no-op.
+///   2. dirty draft + disk unchanged (`disk == saved`): keep the draft.
+///   3. dirty draft + disk converged on the draft (`disk == draft`): converged.
+///   4. dirty draft + all three differ: park a conflict copy, then adopt.
+///
+/// - Parameters:
+///   - draft: the editor's current in-memory text (`content`).
+///   - saved: the text last written to disk by this editor (`savedContent`).
+///   - disk: the text just read back from disk.
+func resolveConflict(draft: String, saved: String, disk: String) -> ConflictResolution {
+    if draft == saved {
+        // Clean draft: adopt silently when disk differs; otherwise nothing to do.
+        return disk != saved ? .adoptDisk : .keepDraft
+    } else if disk == saved {
+        // Disk unchanged (reload was about some other note) — draft wins.
+        return .keepDraft
+    } else if disk == draft {
+        // Draft and remote converged on the same text — nothing to park.
+        return .converged
+    } else {
+        // True three-way conflict.
+        return .conflictCopyThenAdopt
+    }
+}
+
