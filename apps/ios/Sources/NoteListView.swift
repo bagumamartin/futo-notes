@@ -184,8 +184,6 @@ struct FolderContentsView: View {
 
     @State private var showingNewFolder = false
     @State private var newFolderName = ""
-    @State private var showingNewNote = false
-    @State private var newNoteTitle = "Untitled"
 
     /// Note being moved (drives the move sheet).
     @State private var moveTarget: NoteItem?
@@ -219,8 +217,11 @@ struct FolderContentsView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
-                        newNoteTitle = "Untitled"
-                        showingNewNote = true
+                        // No title prompt — create an "Untitled" note (the Rust
+                        // core dedupes the id) and drop straight into the editor.
+                        // The title is set later via the magic-wand suggestion or
+                        // the Rename menu.
+                        createNote()
                     } label: {
                         Label("New Note", systemImage: "square.and.pencil")
                     }
@@ -235,13 +236,6 @@ struct FolderContentsView: View {
                 }
                 .tint(Theme.primary)
             }
-        }
-        .alert("New Note", isPresented: $showingNewNote) {
-            TextField("Title", text: $newNoteTitle)
-            Button("Cancel", role: .cancel) {}
-            Button("Create") { createNote() }
-        } message: {
-            Text("Create a note in \(folder.isEmpty ? "Notes" : title).")
         }
         .alert("New Folder", isPresented: $showingNewFolder) {
             TextField("Folder name", text: $newFolderName)
@@ -372,7 +366,7 @@ struct FolderContentsView: View {
 
     private func createNote() {
         Task {
-            if let id = await store.createNote(title: newNoteTitle, folder: folder) {
+            if let id = await store.createNote(title: "Untitled", folder: folder) {
                 // .newNote → editor opens focused with the keyboard up.
                 navPath.append(.newNote(id))
             }

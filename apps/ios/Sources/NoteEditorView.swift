@@ -30,6 +30,10 @@ struct NoteEditorView: View {
     @State private var showMove = false
     /// Destructive delete is always confirmed (list.md parity).
     @State private var showDeleteConfirm = false
+    /// Magic-wand on-device auto-title: shows an undismissable "Generating…"
+    /// dialog while Foundation Models writes the title, then applies it.
+    @State private var generating = false
+    @State private var autoTitleError: String?
 
     /// Path of the enclosing NavigationStack. A resolved-wikilink tap REPLACES
     /// the current editor entry (Back returns to the list, not a chain of
@@ -84,6 +88,18 @@ struct NoteEditorView: View {
         .navigationTitle(titleField)
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            if #available(iOS 26.0, *) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        autoTitle()
+                    } label: {
+                        Image(systemName: "wand.and.stars")
+                    }
+                    .tint(Theme.primary)
+                    .disabled(content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || generating)
+                    .accessibilityLabel("Generate a title")
+                }
+            }
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
@@ -123,6 +139,22 @@ struct NoteEditorView: View {
             Button("Rename") { commitRename() }
         } message: {
             Text("Enter a new name for this note.")
+        }
+        .fullScreenCover(isPresented: $generating) {
+            // Undismissable progress dialog while the on-device model writes the
+            // title. There is intentionally no cancel/dismiss affordance — it
+            // closes itself when autoTitle() finishes (success OR error).
+            GeneratingTitleView()
+        }
+        .alert(
+            "Couldn't generate a title",
+            isPresented: Binding(
+                get: { autoTitleError != nil },
+                set: { if !$0 { autoTitleError = nil } })
+        ) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(autoTitleError ?? "")
         }
         .confirmationDialog(
             "Delete this note? This action cannot be undone.",
@@ -195,34 +227,66 @@ struct NoteEditorView: View {
         }
     }
 
+    /// Apply `newTitle` to the open note. Shared by the Rename menu and the
+    /// magic-wand auto-title so both go through the identical ghost-note-safe path.
+    private func performRename(to newTitle: String) async {
+        let parts = splitId(id: noteId)
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Reject empty (sanitizeTitle would coerce to "Untitled" and lose the
+        // note's identity).
+        guard !trimmed.isEmpty else { return }
+        let sanitized = sanitizeTitle(title: trimmed)
+        guard sanitized != parts.title else { return }
+
+        // GHOST-NOTE FIX (F7): cancel the in-flight debounced save AND flush
+        // any pending body edit to the CURRENT id before the file moves.
+        // Without this, a stale save (which captured the OLD id) would run
+        // after the rename and recreate a ghost note at the old path
+        // (write_note creates files unconditionally) — data loss. Mirrors
+        // Android's NoteEditorScreen.kt rename path.
+        saveTask?.cancel()
+        if content != savedContent {
+            await store.write(noteId, content: content)
+            savedContent = content
+        }
+        // The body is now flushed to the current id; the draft is clean.
+        store.setPendingDraft(nil)
+
+        let targetId = makeId(folder: parts.folder, title: sanitized)
+        let finalId = await store.rename(oldId: noteId, newId: targetId)
+        noteId = finalId
+        titleField = splitId(id: finalId).title
+    }
+
     private func commitRename() {
-        Task {
-            let parts = splitId(id: noteId)
-            let trimmed = renameField.trimmingCharacters(in: .whitespacesAndNewlines)
-            // Reject empty (sanitizeTitle would coerce to "Untitled" and lose the
-            // note's identity).
-            guard !trimmed.isEmpty else { return }
-            let sanitized = sanitizeTitle(title: trimmed)
-            guard sanitized != parts.title else { return }
+        Task { await performRename(to: renameField) }
+    }
 
-            // GHOST-NOTE FIX (F7): cancel the in-flight debounced save AND flush
-            // any pending body edit to the CURRENT id before the file moves.
-            // Without this, a stale save (which captured the OLD id) would run
-            // after the rename and recreate a ghost note at the old path
-            // (write_note creates files unconditionally) — data loss. Mirrors
-            // Android's NoteEditorScreen.kt rename path.
-            saveTask?.cancel()
-            if content != savedContent {
-                await store.write(noteId, content: content)
-                savedContent = content
+    /// Magic-wand auto-title: raise the undismissable "Generating…" dialog, ask
+    /// Foundation Models for a title (V4 title-list anchor + extractive rule, the
+    /// best-performing config from experiments/auto-title), apply it via the
+    /// shared rename path, then close the dialog. On failure, close and alert.
+    @available(iOS 26.0, *)
+    private func autoTitle() {
+        Task { @MainActor in
+            generating = true
+            let started = Date()
+            do {
+                let suggestion = try await TitleSuggestionService.suggest(
+                    body: content,
+                    recentTitles: store.recentTitles(excludingId: noteId))
+                await performRename(to: suggestion.title)
+            } catch {
+                autoTitleError = (error as? LocalizedError)?.errorDescription
+                    ?? "Couldn't generate a title for this note."
             }
-            // The body is now flushed to the current id; the draft is clean.
-            store.setPendingDraft(nil)
-
-            let targetId = makeId(folder: parts.folder, title: sanitized)
-            let finalId = await store.rename(oldId: noteId, newId: targetId)
-            noteId = finalId
-            titleField = splitId(id: finalId).title
+            // Keep the undismissable dialog on screen long enough to read, even
+            // when the model returns almost instantly (avoids a jarring flicker).
+            let elapsed = Date().timeIntervalSince(started)
+            if elapsed < 1.2 {
+                try? await Task.sleep(nanoseconds: UInt64((1.2 - elapsed) * 1_000_000_000))
+            }
+            generating = false
         }
     }
 
@@ -335,5 +399,32 @@ struct NoteEditorView: View {
         savedContent = content
         store.delete(noteId)
         if !navPath.isEmpty { navPath.removeLast() }
+    }
+}
+
+/// Undismissable progress dialog shown over the editor while the on-device model
+/// writes a title. Transparent presentation background so the editor stays
+/// visible (dimmed) behind the card; no dismiss control, by design.
+private struct GeneratingTitleView: View {
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.28).ignoresSafeArea()
+            VStack(spacing: 14) {
+                ProgressView()
+                    .controlSize(.large)
+                Text("Generating your note title…")
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                Text("This only takes a moment.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(28)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+            .shadow(radius: 24)
+            .padding(40)
+        }
+        .presentationBackground(.clear)
+        .interactiveDismissDisabled(true)
     }
 }

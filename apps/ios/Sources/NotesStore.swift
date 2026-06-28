@@ -344,6 +344,18 @@ final class NotesStore: ObservableObject {
         }
     }
 
+    /// A sample of the user's most-recently-modified note titles, as a style
+    /// anchor for auto-title suggestion (the title-list approach the experiment
+    /// found best). Excludes `excludingId` (the note being titled) and bare
+    /// "Untitled" placeholders so the model anchors on real titles.
+    func recentTitles(limit: Int = 40, excludingId: String? = nil) -> [String] {
+        notes
+            .filter { $0.id != excludingId && !$0.title.lowercased().hasPrefix("untitled") }
+            .sorted { $0.modified > $1.modified }
+            .prefix(limit)
+            .map(\.title)
+    }
+
     /// Fire-and-forget flush of a pending edit from a context that cannot
     /// `await` — `NoteEditorView.onDisappear` and the app's scenePhase
     /// background handler. Runs on the store (main-actor) but `await`s the
