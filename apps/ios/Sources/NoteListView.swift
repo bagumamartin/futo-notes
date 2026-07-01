@@ -9,176 +9,42 @@ enum Route: Hashable {
     case newNote(String)
 }
 
-struct NoteListView: View {
+/// The shared editor/folder navigation destinations for a tab's
+/// `NavigationStack`. Home, Search, and Recents all push notes (and Home pushes
+/// subfolders) into these, so the routing lives in one place. Reads the store
+/// from the environment and re-injects it into each destination (navigation
+/// destinations don't always inherit `environmentObject`).
+private struct NoteDestinations: ViewModifier {
     @EnvironmentObject private var store: NotesStore
-    @EnvironmentObject private var sync: SyncManager
-    @State private var search = ""
-    @State private var navPath: [Route] = []
-    @State private var showSync = false
-    @State private var showSettings = false
-    /// Note ids pending the search-results delete confirmation.
-    @State private var searchDeleteIds: [String] = []
-    @State private var showSearchDelete = false
-    /// Rust BM25 results for the current query, or nil while the engine warms /
-    /// the query is blank — then the substring fallback below applies.
-    @State private var engineHits: [NoteItem]?
+    @Binding var navPath: [Route]
 
-    private var filtered: [NoteItem] {
-        let q = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !q.isEmpty else { return store.notes }
-        if let engineHits { return engineHits }
-        return store.notes.filter { note in
-            note.title.lowercased().contains(q)
-                || note.preview.lowercased().contains(q)
-                || note.tags.contains { $0.lowercased().contains(q) }
-        }
-    }
-
-    var body: some View {
-        NavigationStack(path: $navPath) {
-            Group {
-                if !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    // Search bypasses the folder browser: a flat, cross-folder
-                    // list of matching notes.
-                    searchResults
-                } else {
-                    // Root folder browser.
-                    FolderContentsView(folder: "", navPath: $navPath)
-                }
-            }
-            .background(Theme.background)
-            .navigationTitle("Notes")
-            .searchable(text: $search, prompt: "Search notes")
-            .task(id: search) {
-                // Engine-backed search (Rust BM25, off-main). Re-runs per query
-                // edit; .task(id:) cancels the stale run. Substring stays the
-                // fallback while the index warms; blank queries never hit it.
-                await runEngineSearch()
-            }
-            .toolbar {
-                // Distinct ToolbarItem `id:`s so the two leading controls expose
-                // as SEPARATE accessibility elements instead of collapsing into
-                // one unlabeled container (VoiceOver/idb couldn't read or tap
-                // them). [nav.md:13]
-                ToolbarItem(id: "settings", placement: .topBarLeading) {
-                    Button {
-                        showSettings = true
-                    } label: {
-                        Image(systemName: "gearshape")
-                    }
-                    .tint(Theme.primary)
-                    .accessibilityLabel("Settings")
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityIdentifier("nav-settings")
-                }
-                ToolbarItem(id: "sync", placement: .topBarLeading) {
-                    Button {
-                        showSync = true
-                    } label: {
-                        Image(systemName: sync.connected ? "checkmark.icloud" : "icloud")
-                    }
-                    .tint(Theme.primary)
-                    .accessibilityLabel("Sync")
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityIdentifier("nav-sync")
-                }
-            }
-            .sheet(isPresented: $showSync) {
-                SyncView()
-                    .environmentObject(sync)
+    func body(content: Content) -> some View {
+        content.navigationDestination(for: Route.self) { route in
+            switch route {
+            case .folder(let path):
+                FolderContentsView(folder: path)
                     .environmentObject(store)
-            }
-            .sheet(isPresented: $showSettings) {
-                SettingsView()
-                    .environmentObject(sync)
+            case .note(let id):
+                // .id(id): a wikilink tap REPLACES the top path entry in place
+                // (openLinkedNote), and without an explicit identity SwiftUI
+                // reuses the destination view — @State (title, content, loaded)
+                // would survive from the previous note.
+                NoteEditorView(noteId: id, autoFocus: false, navPath: $navPath)
                     .environmentObject(store)
-            }
-            .confirmationDialog(
-                "Delete this note? This action cannot be undone.",
-                isPresented: $showSearchDelete, titleVisibility: .visible
-            ) {
-                Button("Delete Note", role: .destructive) {
-                    for id in searchDeleteIds { store.delete(id) }
-                    searchDeleteIds = []
-                }
-                Button("Cancel", role: .cancel) { searchDeleteIds = [] }
-            }
-            .navigationDestination(for: Route.self) { route in
-                switch route {
-                case .folder(let path):
-                    FolderContentsView(folder: path, navPath: $navPath)
-                        .environmentObject(store)
-                case .note(let id):
-                    // .id(id): a wikilink tap REPLACES the top path entry in
-                    // place (openLinkedNote), and without an explicit identity
-                    // SwiftUI reuses the destination view — @State (title,
-                    // content, loaded) would survive from the previous note.
-                    NoteEditorView(noteId: id, autoFocus: false, navPath: $navPath)
-                        .environmentObject(store)
-                        .id(id)
-                case .newNote(let id):
-                    NoteEditorView(noteId: id, autoFocus: true, navPath: $navPath)
-                        .environmentObject(store)
-                        .id(id)
-                }
+                    .id(id)
+            case .newNote(let id):
+                NoteEditorView(noteId: id, autoFocus: true, navPath: $navPath)
+                    .environmentObject(store)
+                    .id(id)
             }
         }
     }
+}
 
-    /// Query the Rust engine when it's warm; otherwise leave `engineHits` nil so
-    /// `filtered` falls back to the in-memory substring scan.
-    private func runEngineSearch() async {
-        let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else {
-            engineHits = nil
-            return
-        }
-        guard await store.search.keywordReady() else {
-            engineHits = nil
-            return
-        }
-        let hits = await store.search.query(q, limit: 50)
-        // Map hits back to live NoteItems; drop ids the store doesn't know
-        // (stale index entries disappear instead of rendering ghosts).
-        let byId = Dictionary(store.notes.map { ($0.id, $0) }) { first, _ in first }
-        let items = hits.compactMap { byId[$0.noteId] }
-        // The query may have moved on while we were off-main — don't show stale
-        // hits (.task(id:) cancellation usually catches this; belt-and-braces).
-        guard q == search.trimmingCharacters(in: .whitespacesAndNewlines) else { return }
-        engineHits = items
-    }
-
-    private var searchResults: some View {
-        Group {
-            if filtered.isEmpty {
-                VStack(spacing: 16) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 48))
-                        .foregroundStyle(Theme.primary)
-                    Text("No matches")
-                        .font(.title3.bold())
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                List {
-                    ForEach(filtered) { note in
-                        NavigationLink(value: Route.note(note.id)) {
-                            NoteRow(note: note, showFolder: true)
-                        }
-                        .listRowBackground(Theme.surface)
-                    }
-                    .onDelete(perform: deleteSearchRows)
-                }
-                .listStyle(.insetGrouped)
-                .scrollContentBackground(.hidden)
-            }
-        }
-    }
-
-    private func deleteSearchRows(_ offsets: IndexSet) {
-        // Destructive: stash the ids and confirm before deleting (list.md).
-        searchDeleteIds = offsets.map { filtered[$0].id }
-        showSearchDelete = true
+extension View {
+    /// Register the note/folder/newNote destinations for a tab's NavigationStack.
+    func noteDestinations(navPath: Binding<[Route]>) -> some View {
+        modifier(NoteDestinations(navPath: navPath))
     }
 }
 
@@ -188,12 +54,6 @@ struct FolderContentsView: View {
     @EnvironmentObject private var store: NotesStore
     /// The folder this view shows ("" = root).
     let folder: String
-    @Binding var navPath: [Route]
-
-    @State private var showingNewFolder = false
-    @State private var newFolderName = ""
-    @State private var showingNewNote = false
-    @State private var newNoteTitle = "Untitled"
 
     /// Note being moved (drives the move sheet).
     @State private var moveTarget: NoteItem?
@@ -202,28 +62,8 @@ struct FolderContentsView: View {
     /// Subfolder pending the delete-folder confirmation.
     @State private var folderDeleteTarget: String?
 
-    /// Subfolder path pending deletion (drives the destructive confirmation).
-
     private var subfolders: [String] { store.subfolders(of: folder) }
     private var notes: [NoteItem] { store.notes(in: folder) }
-
-    /// The new-folder name run through the SAME Rust filename rules a note title
-    /// uses (a folder name is a path segment). "" once trimmed/sanitized away.
-    private var newFolderClean: String {
-        sanitizeTitle(title: newFolderName.trimmingCharacters(in: .whitespacesAndNewlines))
-    }
-
-    /// Whether `newFolderClean` collides (case-insensitively) with an existing
-    /// sibling folder. Rust `create_folder` is `create_dir_all` (idempotent), so
-    /// without this guard creating "Specs" when "specs" exists would silently
-    /// MERGE into the existing folder. Same lastPathComponent comparison Android
-    /// uses (NewFolderDialog.kt). [list.md:152]
-    private var newFolderIsDuplicate: Bool {
-        !newFolderClean.isEmpty && subfolders.contains { child in
-            (child.split(separator: "/").last.map(String.init) ?? child)
-                .lowercased() == newFolderClean.lowercased()
-        }
-    }
 
     private var title: String {
         folder.isEmpty ? "Notes" : (folder.split(separator: "/").last.map(String.init) ?? folder)
@@ -246,7 +86,7 @@ struct FolderContentsView: View {
                 list
             }
         }
-        .background(Theme.background)
+        .background(backgroundView)
         .navigationTitle(title)
         .onAppear {
             // Resort the list when it re-appears — including when a pushed
@@ -256,54 +96,6 @@ struct FolderContentsView: View {
             // in-memory sort, no rescan; first-appear is already-sorted → no-op.
             // [list.md:24]
             store.resortInPlace()
-        }
-        .toolbar {
-            ToolbarItem(id: "create", placement: .topBarTrailing) {
-                Menu {
-                    Button {
-                        newNoteTitle = "Untitled"
-                        showingNewNote = true
-                    } label: {
-                        Label("New Note", systemImage: "square.and.pencil")
-                    }
-                    Button {
-                        newFolderName = ""
-                        showingNewFolder = true
-                    } label: {
-                        Label("New Folder", systemImage: "folder.badge.plus")
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .tint(Theme.primary)
-                // Explicit AX so VoiceOver/idb can read + activate the create
-                // menu (it otherwise collapses into an unlabeled container).
-                // [nav.md:13]
-                .accessibilityLabel("New note or folder")
-                .accessibilityAddTraits(.isButton)
-                .accessibilityIdentifier("nav-create")
-            }
-        }
-        .alert("New Note", isPresented: $showingNewNote) {
-            TextField("Title", text: $newNoteTitle)
-            Button("Cancel", role: .cancel) {}
-            Button("Create") { createNote() }
-        } message: {
-            Text("Create a note in \(folder.isEmpty ? "Notes" : title).")
-        }
-        .alert("New Folder", isPresented: $showingNewFolder) {
-            TextField("Folder name", text: $newFolderName)
-            Button("Cancel", role: .cancel) {}
-            // Mirror Android: Create is disabled on an empty or
-            // case-insensitive-duplicate sibling name (NewFolderDialog.kt). A
-            // SwiftUI .alert can't render an inline error under the field, so
-            // the duplicate reason surfaces in the message text below.
-            Button("Create") { createFolder() }
-                .disabled(newFolderClean.isEmpty || newFolderIsDuplicate)
-        } message: {
-            Text(newFolderIsDuplicate
-                ? "A folder with this name already exists"
-                : "Create a folder in \(folder.isEmpty ? "Notes" : title).")
         }
         .sheet(item: $moveTarget) { note in
             MoveToFolderSheet(note: note, currentFolder: folder)
@@ -410,39 +202,46 @@ struct FolderContentsView: View {
         }
         .listStyle(.insetGrouped)
         .scrollContentBackground(.hidden)
+        // Reserve room so the last rows clear the floating tab bar.
+        .contentMargins(.bottom, TabBarMetrics.reserve, for: .scrollContent)
+    }
+
+    /// Root Home background carries the concept's soft accent glow in the
+    /// top-trailing corner; subfolders are plain.
+    @ViewBuilder private var backgroundView: some View {
+        if folder.isEmpty {
+            Theme.background
+                .overlay(alignment: .topTrailing) {
+                    Circle()
+                        .fill(RadialGradient(
+                            colors: [Theme.accentGlow.opacity(0.22), .clear],
+                            center: .center, startRadius: 0, endRadius: 190))
+                        .frame(width: 380, height: 380)
+                        .offset(x: 150, y: -170)
+                        .allowsHitTesting(false)
+                }
+                .ignoresSafeArea()
+        } else {
+            Theme.background
+        }
     }
 
     private var emptyState: some View {
-        VStack(spacing: 16) {
-            Image(systemName: folder.isEmpty ? "note.text" : "folder")
-                .font(.system(size: 56))
+        // Concept's Home / Empty copy: file glyph + "Nothing here yet…".
+        VStack(spacing: 24) {
+            Image(systemName: folder.isEmpty ? "doc.text" : "folder")
+                .font(.system(size: 48))
                 .foregroundStyle(Theme.primary)
-            Text(folder.isEmpty ? "No notes yet" : "Empty folder")
-                .font(.title2.bold())
-            Text("Tap + to add a note or folder.")
-                .foregroundStyle(.secondary)
+            VStack(spacing: 8) {
+                Text(folder.isEmpty ? "Nothing here yet…" : "Empty folder")
+                    .font(.title3.bold())
+                Text("Add something to get started")
+                    .foregroundStyle(.secondary)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func createNote() {
-        Task {
-            if let id = await store.createNote(title: newNoteTitle, folder: folder) {
-                // .newNote → editor opens focused with the keyboard up.
-                navPath.append(.newNote(id))
-            }
-        }
-    }
-
-    private func createFolder() {
-        // Hard guard behind the disabled Create button: never call through to
-        // the idempotent Rust create_dir_all on an empty name or a
-        // case-insensitive sibling collision — that would silently MERGE into
-        // the existing folder. [list.md:152]
-        let clean = newFolderClean
-        guard !clean.isEmpty, !newFolderIsDuplicate else { return }
-        store.createFolder(folder.isEmpty ? clean : folder + "/" + clean)
-    }
 }
 
 /// Sheet for moving a note to a destination folder. Lists Root, every existing

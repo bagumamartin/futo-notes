@@ -23,6 +23,45 @@ enum Theme {
         light: Color(hex: 0xF2F2F2),
         dark: Color(hex: 0x171717)
     )
+
+    // ── Floating tab bar / compose FAB (Figma "App Concepts" navbar) ──
+    // The concept's accent + neutral tokens, each made adaptive so the floating
+    // surface reads correctly in dark mode too.
+
+    /// Active-tab accent (icon + label + indicator dot). Light: accent/600
+    /// #B26400; dark: accent/400 #FAB862 for contrast on a dark pill.
+    static let accent = Color.adaptive(
+        light: Color(hex: 0xB26400),
+        dark: Color(hex: 0xFAB862)
+    )
+
+    /// Fill of the active-tab pill behind the accent icon/label. Light:
+    /// accent/50 #FBF2E9; dark: a dim warm tint.
+    static let accentSoft = Color.adaptive(
+        light: Color(hex: 0xFBF2E9),
+        dark: Color(hex: 0x3A2C18)
+    )
+
+    /// Warm glow behind the compose FAB (accent/400 #FAB862).
+    static let accentGlow = Color(hex: 0xFAB862)
+
+    /// Inactive tab icon + label (neutral/700 #606060 light).
+    static let tabInactive = Color.adaptive(
+        light: Color(hex: 0x606060),
+        dark: Color(hex: 0x9A9A9A)
+    )
+
+    /// Floating navbar / FAB surface (neutral/50 #F7F7F7 light).
+    static let floatingSurface = Color.adaptive(
+        light: Color(hex: 0xF7F7F7),
+        dark: Color(hex: 0x1F1F1F)
+    )
+
+    /// Hairline border on the floating navbar / FAB (#E6E6E6 light).
+    static let hairline = Color.adaptive(
+        light: Color(hex: 0xE6E6E6),
+        dark: Color(hex: 0x333333)
+    )
 }
 
 extension Color {

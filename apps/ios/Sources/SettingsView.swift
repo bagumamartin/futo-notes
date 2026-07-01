@@ -1,13 +1,12 @@
 import SwiftUI
 
-/// App settings sheet (gear button in the note list). Mirrors the desktop
+/// App settings (the Settings tab). Mirrors the desktop
 /// Settings surface (settings.md): a single "Self-hosted sync" row, appearance,
 /// storage readout, crash reporting, about, and the danger-zone full reset.
 /// Sync details/actions stay in SyncView — the Sync row just opens it.
 struct SettingsView: View {
     @EnvironmentObject private var store: NotesStore
     @EnvironmentObject private var sync: SyncManager
-    @Environment(\.dismiss) private var dismiss
 
     /// "light" | "dark" | "auto". Applied app-wide via preferredColorScheme in
     /// FutoNotesApp; the editor WebView follows automatically because
@@ -121,14 +120,9 @@ struct SettingsView: View {
                 }
             }
             .navigationTitle("Settings")
-            .navigationBarTitleDisplayMode(.inline)
             .tint(Theme.primary)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") { dismiss() }
-                        .disabled(resetting)
-                }
-            }
+            // Reserve room so the last section clears the floating tab bar.
+            .contentMargins(.bottom, TabBarMetrics.reserve, for: .scrollContent)
             .sheet(isPresented: $showSync) {
                 SyncView()
                     .environmentObject(sync)
@@ -149,7 +143,6 @@ struct SettingsView: View {
                 }
             }
         }
-        .interactiveDismissDisabled(resetting)
     }
 
     /// SYNCED / LOCAL pill shown on the single "Self-hosted sync" row.

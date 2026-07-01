@@ -144,6 +144,9 @@ struct NoteEditorView: View {
             .environmentObject(store)
         }
         .task {
+            // Record the open for the Recents tab (before the load guard so a
+            // re-view re-promotes the note to the front).
+            store.markOpened(noteId)
             // Off-main initial load of the note body. Runs once; SwiftUI cancels
             // the task on disappear, and `loaded` guards re-entry on reappear so
             // a reloaded view never discards in-memory edits.

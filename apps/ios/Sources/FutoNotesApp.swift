@@ -21,7 +21,7 @@ struct FutoNotesApp: App {
 
     var body: some Scene {
         WindowGroup {
-            NoteListView()
+            RootTabView()
                 .environmentObject(store)
                 .environmentObject(sync)
                 .tint(Theme.primary)

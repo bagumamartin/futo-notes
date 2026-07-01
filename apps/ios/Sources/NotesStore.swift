@@ -121,6 +121,14 @@ final class NotesStore: ObservableObject {
     /// loading" apart from "genuinely empty".)
     @Published private(set) var hasBootstrapped: Bool = false
 
+    /// Recently-opened note ids, most-recent first, feeding the Recents tab.
+    /// Persisted (UserDefaults) so it survives relaunch; ids that no longer
+    /// exist are reconciled by the mutation methods below and filtered when the
+    /// tab resolves them to live notes. Capped at `recentsCap`.
+    @Published private(set) var recentIds: [String] = []
+    private static let recentsKey = "futo.recentNoteIds"
+    private static let recentsCap = 40
+
     /// The notes root, created on first vault access (NOT in init — init must
     /// not touch disk).
     let notesRoot: URL
@@ -180,6 +188,9 @@ final class NotesStore: ObservableObject {
         self.notesRoot = root
         self.vault = NoteVault(notesRoot: root.path)
         self.search = SearchService(notesRoot: root.path)
+        // Recents come from UserDefaults (cached, no disk scan) so the tab is
+        // populated on the first frame.
+        self.recentIds = UserDefaults.standard.stringArray(forKey: Self.recentsKey) ?? []
         // CRITICAL: do NOT scan/seed synchronously here — that would gate the
         // first frame on filesystem I/O. Fire a background bootstrap; the list
         // populates reactively when it lands.
@@ -250,6 +261,38 @@ final class NotesStore: ObservableObject {
         )
     }
 
+    // MARK: - Recents
+
+    /// Record a note as just-opened: move it to the front of the recents list,
+    /// cap the length, and persist. Called from the editor on open.
+    func markOpened(_ id: String) {
+        var ids = recentIds.filter { $0 != id }
+        ids.insert(id, at: 0)
+        if ids.count > Self.recentsCap { ids = Array(ids.prefix(Self.recentsCap)) }
+        recentIds = ids
+        persistRecents()
+    }
+
+    /// Keep a recent entry pointing at a note whose id changed (rename/move).
+    private func remapRecent(from old: String, to new: String) {
+        guard old != new, recentIds.contains(old) else { return }
+        var seen = Set<String>()
+        recentIds = recentIds
+            .map { $0 == old ? new : $0 }
+            .filter { seen.insert($0).inserted }  // dedup if `new` was present
+        persistRecents()
+    }
+
+    private func removeRecent(_ id: String) {
+        guard recentIds.contains(id) else { return }
+        recentIds.removeAll { $0 == id }
+        persistRecents()
+    }
+
+    private func persistRecents() {
+        UserDefaults.standard.set(recentIds, forKey: Self.recentsKey)
+    }
+
     // MARK: - CRUD (delegates to the off-main vault)
 
     /// Read a note's content off-main. Returns "" if missing.
@@ -311,6 +354,7 @@ final class NotesStore: ObservableObject {
             do {
                 try await vault.delete(id)
                 search.noteRemoved(id)
+                removeRecent(id)
                 onLocalChange?()
             } catch { print("delete failed for \(id): \(error)") }
             reload()
@@ -324,6 +368,7 @@ final class NotesStore: ObservableObject {
             let finalId = try await vault.rename(oldId: oldId, newId: newId)
             reload()
             search.noteRenamed(from: oldId, to: finalId)
+            remapRecent(from: oldId, to: finalId)
             onLocalChange?()
             return finalId
         } catch {
@@ -356,6 +401,7 @@ final class NotesStore: ObservableObject {
             let finalId = try await vault.moveNote(id, folder: folder)
             reload()
             search.noteRenamed(from: id, to: finalId)
+            remapRecent(from: id, to: finalId)
             onLocalChange?()
             return finalId
         } catch {
@@ -375,6 +421,7 @@ final class NotesStore: ObservableObject {
             let finalId = try await vault.moveNote(id, folder: folder)
             reload()
             search.noteRenamed(from: id, to: finalId)
+            remapRecent(from: id, to: finalId)
             onLocalChange?()
             return finalId
         } catch {
@@ -464,6 +511,8 @@ final class NotesStore: ObservableObject {
                 try? fm.removeItem(at: root.appendingPathComponent(entry))
             }
         }.value
+        recentIds = []
+        persistRecents()
         search.rescanAsync()
         reload()
     }
