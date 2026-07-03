@@ -50,6 +50,22 @@ tauri-build:
   # strip matches, so this is local-only noise.
   cd apps/tauri && NO_STRIP=true cargo tauri build
 
+# ── Desktop (GPUI — native-Rust rewrite in apps/gpui, in progress) ──
+# Debug builds default the vault to ~/Documents/fake-notes and honor
+# FUTO_NOTES_DATA_DIR, same contract as the Tauri shell (see apps/gpui/src/paths.rs).
+
+# Run the native GPUI desktop app (debug profile).
+gpui-dev:
+  cargo run -p futo-notes-gpui
+
+# Release build of the GPUI desktop app.
+build-gpui:
+  cargo build --release -p futo-notes-gpui
+
+# GPUI shell + native editor tests (incl. the markdown-spec conformance harness).
+test-gpui:
+  cargo test -p futo-notes-gpui -p futo-notes-editor
+
 # ── Native mobile shells (SwiftUI / Compose — the SHIPPING mobile apps) ──
 # These reuse the shared Rust core (futo-notes-ffi) + the embedded web editor.
 # There is no longer a Tauri mobile shell; mobile = native.

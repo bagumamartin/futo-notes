@@ -1,0 +1,29 @@
+[package]
+name = "futo-notes-editor"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "futo_notes_editor"
+
+# The native live-preview markdown editor for the GPUI desktop app. Replaces
+# the CodeMirror 6 WebView stack (src/lib/liveMarkdownTransform.ts + editorUX)
+# with a pure-Rust implementation. Architecture rule: buffer, parser,
+# decorations, reveal, and motion are gpui-free pure layers so the
+# markdown-spec fixture harness (tests/markdown-spec-conformance.rs) runs
+# headlessly; gpui appears only in the element/input/popup layers.
+[dependencies]
+# runtime_shaders: see apps/gpui/Cargo.toml — avoids the build-time Metal CLI.
+gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+ropey = "1.6"
+smallvec = "1"
+serde = { version = "1", features = ["derive"] }
+futo-notes-model = { path = "../futo-notes-model" }
+futo-notes-core = { path = "../futo-notes-core" }
+
+[dev-dependencies]
+serde_yaml = "0.9"
+serde_json = "1"
+# Test-only oracle for the inline emphasis parser (never shipped: it cannot
+# disable setext headings, which the markdown spec requires disabled).
+pulldown-cmark = "0.13"

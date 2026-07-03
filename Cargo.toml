@@ -6,7 +6,9 @@ members = [
   "crates/futo-notes-model",
   "crates/futo-notes-ffi",
   "crates/futo-notes-search",
+  "crates/futo-notes-editor",
   "apps/tauri/src-tauri",
+  "apps/gpui",
 ]
 
 # Tighten release builds. `lto = "thin"` keeps link times tolerable while
