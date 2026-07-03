@@ -9,13 +9,22 @@ use crate::store::notes::{NotesEvent, NotesStore};
 use crate::theme::Theme;
 use gpui::{
     div, list, prelude::*, px, AnyElement, Context, Entity, EventEmitter, ListAlignment,
-    ListState, MouseButton, SharedString, Window,
+    ListState, Modifiers, MouseButton, SharedString, Window,
 };
 use std::collections::HashSet;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SidebarEvent {
-    OpenNote(String),
+    /// A note row was clicked; `modifiers`/`middle` drive the tab open-mode.
+    OpenNote {
+        id: String,
+        modifiers: Modifiers,
+        middle: bool,
+    },
+    /// The expanded-folder set changed (persist openFolders).
+    FoldersChanged,
+    /// The header collapse button was clicked.
+    ToggleCollapse,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +74,21 @@ impl Sidebar {
         if !self.expanded.remove(path) {
             self.expanded.insert(path.to_string());
         }
+        self.rebuild_rows(cx);
+        cx.emit(SidebarEvent::FoldersChanged);
+    }
+
+    /// The expanded-folder paths (sorted, for a stable persisted snapshot).
+    pub fn expanded_folders(&self) -> Vec<String> {
+        let mut folders: Vec<String> = self.expanded.iter().cloned().collect();
+        folders.sort();
+        folders
+    }
+
+    /// Restore the expanded-folder set (session hydration). Does NOT emit
+    /// `FoldersChanged` — this is a restore, not a user edit.
+    pub fn set_expanded(&mut self, folders: impl IntoIterator<Item = String>, cx: &mut Context<Self>) {
+        self.expanded = folders.into_iter().collect();
         self.rebuild_rows(cx);
     }
 
@@ -180,6 +204,7 @@ impl Sidebar {
                 preview,
                 depth,
             } => {
+                let id_mid = id.clone();
                 let mut el = div()
                     .id(SharedString::from(format!("note-{id}")))
                     .w_full()
@@ -194,8 +219,22 @@ impl Sidebar {
                     .hover(move |s| s.bg(colors.border))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |_, _, _, cx| {
-                            cx.emit(SidebarEvent::OpenNote(id.clone()));
+                        cx.listener(move |_, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.emit(SidebarEvent::OpenNote {
+                                id: id.clone(),
+                                modifiers: ev.modifiers,
+                                middle: false,
+                            });
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |_, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.emit(SidebarEvent::OpenNote {
+                                id: id_mid.clone(),
+                                modifiers: ev.modifiers,
+                                middle: true,
+                            });
                         }),
                     )
                     .child(
@@ -237,10 +276,35 @@ impl Render for Sidebar {
                 div()
                     .px_3()
                     .py_2()
-                    .text_size(px(11.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(colors.muted)
-                    .child("NOTES"),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(colors.muted)
+                            .child("NOTES"),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-collapse")
+                            .flex_none()
+                            .size(px(20.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_size(px(13.))
+                            .text_color(colors.muted)
+                            .hover(move |s| s.bg(colors.border).text_color(colors.text))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::ToggleCollapse)),
+                            )
+                            .child("«"),
+                    ),
             )
             .child(if loaded && empty {
                 div()

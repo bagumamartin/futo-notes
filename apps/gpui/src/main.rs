@@ -6,6 +6,7 @@
 
 mod keymap;
 mod paths;
+mod persist;
 mod services;
 mod store;
 mod theme;
@@ -15,7 +16,7 @@ use gpui::{
     prelude::*, px, size, App, Application, AsyncApp, Bounds, Entity, TitlebarOptions,
     WindowBounds, WindowOptions,
 };
-use store::{dialogs::DialogState, notes::NotesStore, toasts::ToastState};
+use store::{dialogs::DialogState, notes::NotesStore, tabs::Tabs, toasts::ToastState};
 use theme::{Theme, ThemeMode};
 use ui::workspace::Workspace;
 
@@ -74,6 +75,12 @@ fn main() {
         let notes = cx.new(|_| NotesStore::new());
         let toasts = cx.new(|_| ToastState::new());
         let dialogs = cx.new(|_| DialogState::new());
+        let tabs = cx.new(|_| Tabs::new());
+
+        // The vault key for session persistence. Resolved once here (creating
+        // the dir) so the window callback and background hydration agree; a
+        // failure falls back to the build default (never blocks first render).
+        let vault_root = paths::notes_root().unwrap_or_else(|_| paths::default_notes_root());
 
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         cx.open_window(
@@ -89,9 +96,10 @@ fn main() {
                 let notes = notes.clone();
                 let toasts = toasts.clone();
                 let dialogs = dialogs.clone();
+                let tabs = tabs.clone();
                 move |window, cx| {
                     cx.set_global(Theme::resolve(ThemeMode::Auto, window.appearance()));
-                    cx.new(|cx| Workspace::new(notes, toasts, dialogs, cx))
+                    cx.new(|cx| Workspace::new(notes, toasts, dialogs, tabs, vault_root, cx))
                 }
             },
         )

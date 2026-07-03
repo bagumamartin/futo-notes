@@ -1,12 +1,63 @@
-//! Central key-binding table. Workspace-level shortcuts (tabs.md) land in
-//! M2; the `TextInput` context bindings are needed from M0 on.
+//! Central key-binding table. The `TextInput` and `Editor` context bindings
+//! are needed from M0/M-E1 on; the `Workspace` tab shortcuts (tabs.md) landed
+//! in M2.
 
 use crate::ui::text_input;
+use crate::ui::workspace as ws;
 use gpui::{App, KeyBinding};
 
 pub fn init(cx: &mut App) {
     bind_text_input(cx);
+    bind_workspace(cx);
     futo_notes_editor::editor::init(cx);
+}
+
+/// Workspace-context shortcuts (docs/spec/tabs.md "Keyboard shortcuts"). These
+/// bind under `"Workspace"`, an ancestor of the `Editor`/`TextInput` contexts,
+/// so they fire while the editor is focused — but none of these chords collide
+/// with the editor/text-input bindings (which own cmd-a/c/x/z, arrows, etc.),
+/// so a focused text field never loses a keystroke it needs.
+fn bind_workspace(cx: &mut App) {
+    const CTX: Option<&str> = Some("Workspace");
+    cx.bind_keys([
+        KeyBinding::new("cmd-t", ws::NewTab, CTX),
+        KeyBinding::new("ctrl-t", ws::NewTab, CTX),
+        KeyBinding::new("cmd-w", ws::CloseTab, CTX),
+        KeyBinding::new("ctrl-w", ws::CloseTab, CTX),
+        KeyBinding::new("cmd-shift-t", ws::ReopenClosedTab, CTX),
+        KeyBinding::new("ctrl-shift-t", ws::ReopenClosedTab, CTX),
+        // Next / previous tab.
+        KeyBinding::new("ctrl-tab", ws::NextTab, CTX),
+        KeyBinding::new("ctrl-pagedown", ws::NextTab, CTX),
+        KeyBinding::new("cmd-alt-right", ws::NextTab, CTX),
+        KeyBinding::new("ctrl-shift-tab", ws::PrevTab, CTX),
+        KeyBinding::new("ctrl-pageup", ws::PrevTab, CTX),
+        KeyBinding::new("cmd-alt-left", ws::PrevTab, CTX),
+        // Jump to tab N (9 → last).
+        KeyBinding::new("cmd-1", ws::ActivateTab1, CTX),
+        KeyBinding::new("ctrl-1", ws::ActivateTab1, CTX),
+        KeyBinding::new("cmd-2", ws::ActivateTab2, CTX),
+        KeyBinding::new("ctrl-2", ws::ActivateTab2, CTX),
+        KeyBinding::new("cmd-3", ws::ActivateTab3, CTX),
+        KeyBinding::new("ctrl-3", ws::ActivateTab3, CTX),
+        KeyBinding::new("cmd-4", ws::ActivateTab4, CTX),
+        KeyBinding::new("ctrl-4", ws::ActivateTab4, CTX),
+        KeyBinding::new("cmd-5", ws::ActivateTab5, CTX),
+        KeyBinding::new("ctrl-5", ws::ActivateTab5, CTX),
+        KeyBinding::new("cmd-6", ws::ActivateTab6, CTX),
+        KeyBinding::new("ctrl-6", ws::ActivateTab6, CTX),
+        KeyBinding::new("cmd-7", ws::ActivateTab7, CTX),
+        KeyBinding::new("ctrl-7", ws::ActivateTab7, CTX),
+        KeyBinding::new("cmd-8", ws::ActivateTab8, CTX),
+        KeyBinding::new("ctrl-8", ws::ActivateTab8, CTX),
+        KeyBinding::new("cmd-9", ws::ActivateLastTab, CTX),
+        KeyBinding::new("ctrl-9", ws::ActivateLastTab, CTX),
+        // Stubs (creation → M3, search → M5).
+        KeyBinding::new("cmd-n", ws::NewNote, CTX),
+        KeyBinding::new("ctrl-n", ws::NewNote, CTX),
+        KeyBinding::new("cmd-p", ws::OpenSearch, CTX),
+        KeyBinding::new("ctrl-p", ws::OpenSearch, CTX),
+    ]);
 }
 
 fn bind_text_input(cx: &mut App) {

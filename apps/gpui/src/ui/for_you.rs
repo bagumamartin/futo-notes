@@ -4,7 +4,7 @@
 
 use crate::theme::Theme;
 use futo_notes_model::NoteMetadata;
-use gpui::{div, prelude::*, px, App, MouseButton, SharedString};
+use gpui::{div, prelude::*, px, App, Modifiers, MouseButton, SharedString};
 
 const FEED_COUNT: usize = 20;
 
@@ -26,11 +26,14 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// The feed (or the empty-vault state). `on_open` receives the note id.
+/// The feed (or the empty-vault state). `on_open` receives the note id, the
+/// modifiers held at click time, and whether it was a middle-click — so the
+/// caller can resolve the tab open-mode (Ctrl/Cmd → new tab, Shift → new
+/// background tab; tabs.md).
 pub fn for_you_feed(
     notes: &[NoteMetadata],
     loaded: bool,
-    on_open: impl Fn(String, &mut gpui::Window, &mut App) + Clone + 'static,
+    on_open: impl Fn(String, Modifiers, bool, &mut gpui::Window, &mut App) + Clone + 'static,
     cx: &App,
 ) -> gpui::AnyElement {
     let colors = cx.global::<Theme>().colors;
@@ -77,7 +80,9 @@ pub fn for_you_feed(
                 .px_4()
                 .children(notes.iter().take(FEED_COUNT).map(|note| {
                     let id = note.id.clone();
-                    let on_open = on_open.clone();
+                    let on_open_left = on_open.clone();
+                    let on_open_mid = on_open.clone();
+                    let id_mid = id.clone();
                     div()
                         .id(SharedString::from(format!("fy-{}", note.id)))
                         .w_full()
@@ -88,8 +93,11 @@ pub fn for_you_feed(
                         .border_color(colors.border)
                         .cursor_pointer()
                         .hover(move |s| s.border_color(colors.muted))
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            on_open(id.clone(), window, cx);
+                        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+                            on_open_left(id.clone(), ev.modifiers, false, window, cx);
+                        })
+                        .on_mouse_down(MouseButton::Middle, move |ev, window, cx| {
+                            on_open_mid(id_mid.clone(), ev.modifiers, true, window, cx);
                         })
                         .flex()
                         .flex_col()
