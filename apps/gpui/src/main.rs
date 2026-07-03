@@ -99,7 +99,13 @@ fn main() {
                 let tabs = tabs.clone();
                 move |window, cx| {
                     cx.set_global(Theme::resolve(ThemeMode::Auto, window.appearance()));
-                    cx.new(|cx| Workspace::new(notes, toasts, dialogs, tabs, vault_root, cx))
+                    let workspace =
+                        cx.new(|cx| Workspace::new(notes, toasts, dialogs, tabs, vault_root, cx));
+                    // Focus the workspace root so its key context (tab
+                    // shortcuts etc.) dispatches before any click lands.
+                    let handle = gpui::Focusable::focus_handle(workspace.read(cx), cx);
+                    window.focus(&handle);
+                    workspace
                 }
             },
         )
