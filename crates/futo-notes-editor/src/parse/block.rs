@@ -34,6 +34,27 @@ pub enum BlockKind {
         /// fence but an optional single charset-limited word.
         hideable: bool,
     },
+    /// A `>`-prefixed line. `depth` is the max nesting level (`> >` → 2).
+    /// Per-line (no lazy continuation — the fixtures require only explicit
+    /// `>` markers), so each quote line classifies from its own text.
+    Blockquote { depth: u8 },
+    /// A list-item line: bullet (`- `/`* `/`+ `), ordered (`N. `), or task
+    /// (`- [ ] `/`N. [ ] `). `indent` is the leading-whitespace byte count;
+    /// the render derives the nesting level from it (`floor(indent / 2)`).
+    ListItem { marker: ListMarker, indent: u16 },
+}
+
+/// The marker flavor of a [`BlockKind::ListItem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListMarker {
+    /// `- `/`* `/`+ ` → bullet glyph widget.
+    Bullet,
+    /// `N. ` → number widget.
+    Ordered(u32),
+    /// `- [ ] ` → checkbox widget.
+    Task { checked: bool },
+    /// `N. [ ] ` → number widget + checkbox widget.
+    OrderedTask { num: u32, checked: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +129,177 @@ pub fn atx_heading(text: &str) -> Option<(u8, Range<usize>)> {
         Some(b' ') => Some((level as u8, start..i + 1)),
         _ => None,
     }
+}
+
+/// A blockquote line, located by [`parse_quote_line`]. Byte offsets are
+/// line-local.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteLine {
+    pub depth: u8,
+    /// One `(range, level)` per `>` marker (the `>` plus its optional trailing
+    /// space), outermost first.
+    pub markers: Vec<(Range<usize>, u8)>,
+    /// Byte offset where the quote content begins (after the last marker).
+    pub content_start: usize,
+}
+
+/// Parse a blockquote line: up to 3 leading spaces, then a run of `>` markers
+/// (each optionally followed by one space). Mirrors the TS `processBlockQuote`
+/// marker walk. `None` when the line is not a blockquote.
+pub fn parse_quote_line(text: &str) -> Option<QuoteLine> {
+    let b = text.as_bytes();
+    let mut pos = 0;
+    while pos < b.len() && b[pos] == b' ' {
+        pos += 1;
+    }
+    if pos > 3 || pos >= b.len() || b[pos] != b'>' {
+        return None;
+    }
+    let mut markers = Vec::new();
+    let mut level = 0u8;
+    while pos < b.len() && b[pos] == b'>' {
+        level += 1;
+        let start = pos;
+        pos += 1;
+        if pos < b.len() && b[pos] == b' ' {
+            pos += 1;
+        }
+        markers.push((start..pos, level));
+    }
+    Some(QuoteLine {
+        depth: level,
+        markers,
+        content_start: pos,
+    })
+}
+
+/// A list-item line, located by [`parse_list_line`]. Byte offsets are
+/// line-local.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListLine {
+    pub marker: ListMarker,
+    /// Leading-whitespace byte count (the marker char begins here).
+    pub indent: usize,
+    /// Nesting level, `floor(indent / 2)` (the TS heuristic).
+    pub indent_level: usize,
+    /// Byte offset of the marker char (== `indent`).
+    pub marker_start: usize,
+    /// Byte offset where the content begins (after the whole marker).
+    pub content_start: usize,
+    /// For ordered / ordered-task: byte offset after the `N. ` run (the split
+    /// point between the number widget and any checkbox). `None` otherwise.
+    pub number_end: Option<usize>,
+}
+
+/// Count `[ ]` / `[x] `-style checkbox at `text[after..]`: returns
+/// `(checked, bytes_consumed_including_trailing_space)` or `None`.
+fn checkbox_at(text: &str, after: usize) -> Option<(bool, usize)> {
+    let b = text.as_bytes();
+    if b.get(after) != Some(&b'[') {
+        return None;
+    }
+    let mark = *b.get(after + 1)?;
+    let checked = match mark {
+        b' ' => false,
+        b'x' | b'X' => true,
+        _ => return None,
+    };
+    if b.get(after + 2) != Some(&b']') {
+        return None;
+    }
+    let mut end = after + 3;
+    // Require at least one trailing space (matches the TS `\]\s*` where a task
+    // needs the marker separated from the content). Consume the run.
+    if b.get(end) != Some(&b' ') {
+        return None;
+    }
+    while end < b.len() && b[end] == b' ' {
+        end += 1;
+    }
+    Some((checked, end))
+}
+
+/// Parse a list-item line. Order matches the TS `processListItem`: unordered
+/// task, ordered task, bullet, ordered. `None` when the line is not a list.
+pub fn parse_list_line(text: &str) -> Option<ListLine> {
+    let b = text.as_bytes();
+    let mut indent = 0;
+    while indent < b.len() && b[indent] == b' ' {
+        indent += 1;
+    }
+    let indent_level = indent / 2;
+    let rest = &b[indent..];
+    let first = *rest.first()?;
+
+    // Bullet-based marker (`- `, `* `, `+ `), possibly a task.
+    if matches!(first, b'-' | b'*' | b'+') {
+        // Require a space after the bullet char.
+        if rest.get(1) != Some(&b' ') {
+            return None;
+        }
+        let mut after = indent + 1;
+        while after < b.len() && b[after] == b' ' {
+            after += 1;
+        }
+        if let Some((checked, end)) = checkbox_at(text, after) {
+            return Some(ListLine {
+                marker: ListMarker::Task { checked },
+                indent,
+                indent_level,
+                marker_start: indent,
+                content_start: end,
+                number_end: None,
+            });
+        }
+        return Some(ListLine {
+            marker: ListMarker::Bullet,
+            indent,
+            indent_level,
+            marker_start: indent,
+            content_start: after,
+            number_end: None,
+        });
+    }
+
+    // Ordered marker (`N. `), possibly a task.
+    if first.is_ascii_digit() {
+        let mut j = indent;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if b.get(j) != Some(&b'.') {
+            return None;
+        }
+        j += 1;
+        if b.get(j) != Some(&b' ') {
+            return None;
+        }
+        let mut number_end = j;
+        while number_end < b.len() && b[number_end] == b' ' {
+            number_end += 1;
+        }
+        let num: u32 = text[indent..j - 1].parse().ok()?;
+        if let Some((checked, end)) = checkbox_at(text, number_end) {
+            return Some(ListLine {
+                marker: ListMarker::OrderedTask { num, checked },
+                indent,
+                indent_level,
+                marker_start: indent,
+                content_start: end,
+                number_end: Some(number_end),
+            });
+        }
+        return Some(ListLine {
+            marker: ListMarker::Ordered(num),
+            indent,
+            indent_level,
+            marker_start: indent,
+            content_start: number_end,
+            number_end: Some(number_end),
+        });
+    }
+
+    None
 }
 
 /// Opening fence: `(fence_char, fence_len, lang, hideable)`. CommonMark
@@ -198,6 +390,19 @@ fn classify(text: &str, carry: &Carry) -> (BlockKind, Option<FenceRole>, Carry) 
     }
     if let Some((level, _)) = atx_heading(text) {
         return (BlockKind::AtxHeading { level }, None, Carry::default());
+    }
+    if let Some(q) = parse_quote_line(text) {
+        return (BlockKind::Blockquote { depth: q.depth }, None, Carry::default());
+    }
+    if let Some(l) = parse_list_line(text) {
+        return (
+            BlockKind::ListItem {
+                marker: l.marker,
+                indent: l.indent.min(u16::MAX as usize) as u16,
+            },
+            None,
+            Carry::default(),
+        );
     }
     (BlockKind::Paragraph, None, Carry::default())
 }
@@ -421,6 +626,69 @@ mod tests {
             }
             other => panic!("expected fence, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn blockquote_depth_and_markers() {
+        assert_eq!(kinds("> a")[0], BlockKind::Blockquote { depth: 1 });
+        assert_eq!(kinds("> > a")[0], BlockKind::Blockquote { depth: 2 });
+        assert_eq!(kinds("> > > a")[0], BlockKind::Blockquote { depth: 3 });
+        let q = parse_quote_line("> > inner").unwrap();
+        assert_eq!(q.depth, 2);
+        assert_eq!(q.markers, vec![(0..2, 1), (2..4, 2)]);
+        assert_eq!(q.content_start, 4);
+        // Not a quote (no `>`), fence beats quote via carry.
+        assert!(parse_quote_line("just text").is_none());
+    }
+
+    #[test]
+    fn list_markers_bullet_ordered_task() {
+        assert_eq!(
+            kinds("- item")[0],
+            BlockKind::ListItem { marker: ListMarker::Bullet, indent: 0 }
+        );
+        assert_eq!(
+            kinds("  - nested")[0],
+            BlockKind::ListItem { marker: ListMarker::Bullet, indent: 2 }
+        );
+        assert_eq!(
+            kinds("1. item")[0],
+            BlockKind::ListItem { marker: ListMarker::Ordered(1), indent: 0 }
+        );
+        assert_eq!(
+            kinds("- [ ] todo")[0],
+            BlockKind::ListItem { marker: ListMarker::Task { checked: false }, indent: 0 }
+        );
+        assert_eq!(
+            kinds("- [x] done")[0],
+            BlockKind::ListItem { marker: ListMarker::Task { checked: true }, indent: 0 }
+        );
+        assert_eq!(
+            kinds("2. [X] done")[0],
+            BlockKind::ListItem { marker: ListMarker::OrderedTask { num: 2, checked: true }, indent: 0 }
+        );
+        // Not lists.
+        assert_eq!(kinds("---")[0], BlockKind::Paragraph); // HR, not a bullet
+        assert_eq!(kinds("-notaspace")[0], BlockKind::Paragraph);
+        assert_eq!(kinds("1.notaspace")[0], BlockKind::Paragraph);
+    }
+
+    #[test]
+    fn list_line_offsets() {
+        let l = parse_list_line("1. [x] First").unwrap();
+        assert_eq!(l.marker, ListMarker::OrderedTask { num: 1, checked: true });
+        assert_eq!(l.number_end, Some(3)); // after "1. "
+        assert_eq!(l.content_start, 7); // after "1. [x] "
+        let b = parse_list_line("- hi").unwrap();
+        assert_eq!((b.marker_start, b.content_start), (0, 2));
+    }
+
+    #[test]
+    fn list_and_quote_inside_fence_are_code() {
+        let buf = Buffer::new("```\n- not a list\n> not a quote\n```");
+        let map = BlockMap::build(&buf);
+        assert!(matches!(map.line(1).kind, BlockKind::FencedCode { .. }));
+        assert!(matches!(map.line(2).kind, BlockKind::FencedCode { .. }));
     }
 
     #[test]

@@ -51,6 +51,7 @@ pub struct HeadlessEditor {
     focused: bool,
     wrap_width: f32,
     layout: MonoLayout,
+    note_ids: Vec<String>,
 }
 
 impl HeadlessEditor {
@@ -65,7 +66,14 @@ impl HeadlessEditor {
             focused: true,
             wrap_width,
             layout: MonoLayout,
+            note_ids: Vec::new(),
         }
+    }
+
+    /// Inject the vault's note ids so wikilink fixtures with resolvable targets
+    /// render as live links (empty by default → every wikilink is broken).
+    pub fn set_note_ids(&mut self, ids: Vec<String>) {
+        self.note_ids = ids;
     }
 
     fn reveal_state(&self) -> RevealState {
@@ -84,6 +92,7 @@ impl HeadlessEditor {
             self.wrap_width,
             &blocks,
             self.reveal_state(),
+            &self.note_ids,
         );
         f(&map)
     }
@@ -217,6 +226,15 @@ pub fn style_classes(kind: &StyleKind) -> String {
         StyleKind::Wikilink { broken: true } => {
             "cm-md-link cm-md-wikilink cm-md-wikilink-broken".into()
         }
+        StyleKind::Link => "cm-md-link".into(),
+        StyleKind::InlineMarker => "cm-md-inline-marker".into(),
+        StyleKind::Tag => "cm-md-tag".into(),
+        StyleKind::QuoteMarker { level } => {
+            format!("cm-md-quote-marker cm-md-quote-marker-{level}")
+        }
+        StyleKind::UlItem => "cm-md-ul-item".into(),
+        StyleKind::OlItem => "cm-md-ol-item".into(),
+        StyleKind::TaskContent => "cm-md-task".into(),
     }
 }
 
@@ -238,12 +256,20 @@ pub fn line_style_classes(style: &LineStyle) -> String {
             };
             format!("cm-md-code-block {suffix}")
         }
+        LineStyle::Quote { depth } => {
+            format!("cm-md-quote cm-md-quote-level-{depth}")
+        }
+        LineStyle::List { .. } => "cm-md-list-line".into(),
     }
 }
 
 pub fn widget_classes(kind: &WidgetKind) -> &'static str {
     match kind {
         WidgetKind::CodeLangLabel(_) => "cm-md-code-lang-label",
+        WidgetKind::Bullet { .. } => "cm-md-bullet",
+        WidgetKind::Number { .. } => "cm-md-number",
+        WidgetKind::Checkbox { .. } => "cm-md-task-checkbox",
+        WidgetKind::Image => "cm-md-image-widget",
     }
 }
 

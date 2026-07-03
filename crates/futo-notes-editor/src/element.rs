@@ -162,7 +162,9 @@ fn style_runs(
                     run.font = style.code_font();
                     run.background_color = Some(style.code_background());
                 }
-                StyleKind::Wikilink { .. } => run.color = style.caret_color,
+                StyleKind::Wikilink { .. } | StyleKind::Link | StyleKind::Tag => {
+                    run.color = style.caret_color;
+                }
                 kind if kind.is_marker() => run.color = style.marker_color(),
                 _ => {}
             }
@@ -255,6 +257,7 @@ impl Element for EditorElement {
 
         let blocks = BlockMap::build(&editor.buffer);
         let reveal: RevealState = editor.reveal_state(focused);
+        let note_ids = editor.notes.all_note_ids();
 
         // Walk lines with estimated heights until the viewport is filled;
         // decorate + shape only the visible ones (real heights take over
@@ -272,7 +275,7 @@ impl Element for EditorElement {
 
             let visible = y + est_height > scroll_top && y < scroll_top + viewport;
             if visible {
-                let decor = line_decorations(&editor.buffer, &blocks, doc_line, &reveal);
+                let decor = line_decorations(&editor.buffer, &blocks, doc_line, &reveal, &note_ids);
                 let (display_text, segments) = compose_display(&text, &decor);
                 let font_size = style.font_size_for(decor.line_style.as_ref());
                 let line_height = style.line_height_for(decor.line_style.as_ref());
@@ -324,6 +327,44 @@ impl Element for EditorElement {
                         ),
                         style.code_background(),
                     ));
+                }
+
+                // Blockquote lines carry one vertical bar per nesting level.
+                if let Some(LineStyle::Quote { depth }) = decor.line_style {
+                    for level in 0..depth as usize {
+                        let bar_x = bounds.left() + px(2.) + px(10.) * level as f32;
+                        quads.push(fill(
+                            Bounds::new(
+                                point(bar_x, bounds.top() + y - scroll_top),
+                                size(px(3.), real_height),
+                            ),
+                            style.marker_color(),
+                        ));
+                    }
+                }
+
+                // Task checkboxes render as a small square glyph (a zero-width
+                // widget in the display text). Click-toggle lands in M-E4.
+                for (range, w) in &decor.widgets {
+                    if let crate::decor::WidgetKind::Checkbox { checked } = w {
+                        let disp = display.display_for_doc(range.start, MapBias::Start);
+                        if let Some(pos) = wrapped.position_for_index(disp, line_height) {
+                            let sq = px(13.);
+                            let origin = point(
+                                bounds.left() + pos.x,
+                                bounds.top() + y + pos.y - scroll_top
+                                    + (line_height - sq) / 2.,
+                            );
+                            quads.push(fill(
+                                Bounds::new(origin, size(sq, sq)),
+                                if *checked {
+                                    style.caret_color
+                                } else {
+                                    style.code_background()
+                                },
+                            ));
+                        }
+                    }
                 }
 
                 // Selection quads for this line (doc → display offsets).

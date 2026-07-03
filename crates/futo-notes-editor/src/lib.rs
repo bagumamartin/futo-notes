@@ -14,4 +14,4 @@ pub mod history;
 pub mod motion;
 pub mod parse;
 
-pub use editor::{EditorEvent, EditorStyle, MarkdownEditor};
+pub use editor::{EditorEvent, EditorStyle, MarkdownEditor, NoNotes, NotesProvider};

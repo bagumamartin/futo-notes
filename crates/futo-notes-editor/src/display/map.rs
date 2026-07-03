@@ -54,6 +54,8 @@ pub struct RenderedLine {
 pub struct DecorSource<'a> {
     pub blocks: &'a BlockMap,
     pub reveal: RevealState,
+    /// Note ids the wikilink resolver checks against (empty → all broken).
+    pub note_ids: &'a [String],
 }
 
 pub struct DisplayMap<'a> {
@@ -67,7 +69,7 @@ pub struct DisplayMap<'a> {
 /// Shared by the headless path (rows from a [`TextLayout`]) and the gpui
 /// element (rows from real shaping).
 pub fn compose_display(text: &str, decor: &LineDecor) -> (String, Vec<Segment>) {
-    let mut replaced: Vec<(Range<usize>, Option<&str>)> = decor
+    let mut replaced: Vec<(Range<usize>, Option<String>)> = decor
         .conceals
         .iter()
         .map(|r| (r.clone(), None))
@@ -113,7 +115,7 @@ pub fn compose_display(text: &str, decor: &LineDecor) -> (String, Vec<Segment>) 
             }),
             Some(l) => {
                 let s = out.len();
-                out.push_str(l);
+                out.push_str(&l);
                 segments.push(Segment {
                     doc: start..end,
                     display: s..out.len(),
@@ -150,12 +152,17 @@ impl<'a> DisplayMap<'a> {
         wrap_width: f32,
         blocks: &'a BlockMap,
         reveal: RevealState,
+        note_ids: &'a [String],
     ) -> Self {
         DisplayMap {
             buffer,
             layout,
             wrap_width,
-            decor: Some(DecorSource { blocks, reveal }),
+            decor: Some(DecorSource {
+                blocks,
+                reveal,
+                note_ids,
+            }),
         }
     }
 
@@ -172,7 +179,7 @@ impl<'a> DisplayMap<'a> {
             };
         };
 
-        let ld = line_decorations(self.buffer, decor.blocks, line, &decor.reveal);
+        let ld = line_decorations(self.buffer, decor.blocks, line, &decor.reveal, decor.note_ids);
         let (display_text, segments) = compose_display(&text, &ld);
         let rows = self.layout.wrap(&display_text, self.wrap_width);
         let display = DisplayLine {
@@ -295,6 +302,7 @@ mod tests {
             80.0,
             &blocks,
             RevealState::blurred(),
+            &[],
         );
         let rl = map.render_line(0);
         assert_eq!(rl.display.display_text, "Hello");
@@ -317,6 +325,7 @@ mod tests {
             80.0,
             &blocks,
             RevealState::blurred(),
+            &[],
         );
         let rl = map.render_line(0);
         assert_eq!(rl.display.display_text, "Ruby");

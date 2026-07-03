@@ -228,32 +228,21 @@ fn is_tag_line(line: &str) -> bool {
     })
 }
 
-/// Movement cases run when the markdown uses only constructs the M-E2
-/// engine renders: plain text, headings, emphasis/strong/strike, inline +
-/// fenced code, wikilinks. Lists, quotes, tables, links, images, HTML and
-/// header tag blocks keep their cases skipped until their milestone.
-/// (A bare `---`/`***` line renders as a paragraph rather than an HR
-/// widget; that only affects lines the enabled cases never move onto.)
+/// Movement cases run when the markdown uses only constructs the engine
+/// renders with in-place motion: plain text, headings, emphasis/code,
+/// wikilinks, blockquotes, and lists (M-E3 enables the list-marker reveal
+/// motion cases). Tables and images still need widget-skip motion (M-E4), so
+/// their cases stay skipped; a header-tag-block opener also stays out (its
+/// lines hide as a unit). A bare `---`/`***` renders as a paragraph, which the
+/// enabled cases only ever sit *below*.
 fn movement_supported(markdown: &str) -> bool {
     for (ix, line) in markdown.lines().enumerate() {
         let t = line.trim_start();
-        if t.starts_with('>') || t.starts_with('|') || t.starts_with("![") {
-            return false;
-        }
-        if let Some(rest) = t.strip_prefix(['-', '*', '+']) {
-            if rest.starts_with(' ') {
-                return false; // bullet list / task
-            }
-        }
-        let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            let rest = &t[digits.len()..];
-            if rest.starts_with('.') || rest.starts_with(')') {
-                return false; // ordered list
-            }
+        if t.starts_with('|') || t.starts_with("![") {
+            return false; // table / image → widget-skip motion (M-E4)
         }
         if ix == 0 && is_tag_line(line) {
-            return false; // header tag block
+            return false; // header tag block hides as a unit
         }
     }
     !markdown.contains("](") && !markdown.contains('<')
@@ -368,15 +357,54 @@ fn corpus_loads_completely() {
 // ── Static-case driver (decorations / visible text) ──
 
 /// Categories whose static cases are gated green. Everything else stays
-/// skipped (counted) until its milestone: M-E3 = 04-06, 08, 09, 13, 14;
-/// M-E4 = all.
-const STATIC_CATEGORIES: &[&str] = &["01-headings", "02-emphasis", "03-code"];
+/// skipped (counted) until its milestone. M-E3 adds links/quotes/lists/
+/// wikilinks/tags/cursor-reveal/server + commonmark-extras + adversarial.
+/// Still out (M-E4): 07-tables, 11-interactions (HR/table/image *interaction*
+/// widgets), and the named table cases in `CAT13_TABLE_SKIPS` below.
+const STATIC_CATEGORIES: &[&str] = &[
+    "01-headings",
+    "02-emphasis",
+    "03-code",
+    "04-links",
+    "05-blockquotes",
+    "06-lists",
+    "08-wikilinks",
+    "09-tags",
+    "10-cursor-reveal",
+    "12-server",
+    "13-adversarial",
+    "14-commonmark-extras",
+];
+
+/// Cat-13 cases that assert a `sf-table` widget — tables land in M-E4, so these
+/// are skipped by name (each counted). `table-no-separator` is NOT here: it
+/// asserts `sf-table count: 0`, which a table-less engine already satisfies.
+const CAT13_TABLE_SKIPS: &[&str] = &["table-single-column", "table-empty-cells"];
+
+/// Cases whose bare (count-less/text-less) class expectation legitimately
+/// matches no rendered element, exactly as in the Playwright runner (a bare
+/// class asserts nothing there). Only the empty ATX heading qualifies.
+const BARE_CLASS_MAY_BE_EMPTY: &[&str] = &["heading-with-only-hashes"];
 
 fn category(path: &Path) -> &str {
     path.parent()
         .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
         .unwrap_or("")
+}
+
+/// Elements whose class-set contains every token of `class` — the headless
+/// equivalent of `querySelectorAll('.a.b')`. Both decoration and widget
+/// expectations resolve against the same `decorations()` output (in the DOM
+/// they are both just elements with a class), so this backs both.
+fn matching<'a>(all: &'a [DecoSpan], class: &str) -> Vec<&'a DecoSpan> {
+    let want: Vec<&str> = class.split_whitespace().collect();
+    all.iter()
+        .filter(|d| {
+            let have: std::collections::HashSet<&str> = d.class.split_whitespace().collect();
+            want.iter().all(|c| have.contains(c))
+        })
+        .collect()
 }
 
 fn run_static_case(case: &SpecCase) -> Result<(), String> {
@@ -391,18 +419,10 @@ fn run_static_case(case: &SpecCase) -> Result<(), String> {
     }
     let expect = case.expect.as_ref().expect("static case has expect");
 
+    let all = ed.decorations();
     if let Some(expectations) = &expect.decorations {
-        let all = ed.decorations();
         for exp in expectations {
-            let want: Vec<&str> = exp.class.split_whitespace().collect();
-            let matches: Vec<&DecoSpan> = all
-                .iter()
-                .filter(|d| {
-                    let have: std::collections::HashSet<&str> =
-                        d.class.split_whitespace().collect();
-                    want.iter().all(|c| have.contains(c))
-                })
-                .collect();
+            let matches = matching(&all, &exp.class);
             if let Some(count) = exp.count {
                 if matches.len() != count {
                     return err(format!(
@@ -440,12 +460,67 @@ fn run_static_case(case: &SpecCase) -> Result<(), String> {
             }
             // Bare class expectation: require presence. (Stricter than the
             // Playwright runner, which asserts nothing without count/text/
-            // attrs — presence is the fixture's evident intent.)
+            // attrs — presence is the fixture's evident intent.) Exception:
+            // `heading-with-only-hashes` ("######") is an empty ATX heading, so
+            // its `cm-md-h6` content element genuinely can't exist (marker
+            // hidden, no text) — the Playwright runner passes it precisely
+            // because a bare class asserts nothing. FIXTURE WINS.
             if exp.count.is_none() && exp.text.is_none() && exp.attrs.is_none() {
-                if matches.is_empty() {
+                if matches.is_empty() && !BARE_CLASS_MAY_BE_EMPTY.contains(&case.name.as_str()) {
                     return err(format!("{:?} matched no elements", exp.class));
                 }
             }
+        }
+    }
+
+    // Widgets are DOM elements too (`checkWidgets` = `querySelectorAll('.c')`),
+    // so they resolve against the same rendered-element list.
+    if let Some(widgets) = &expect.widgets {
+        for exp in widgets {
+            let matches = matching(&all, &exp.class);
+            match exp.count {
+                Some(count) if matches.len() != count => {
+                    return err(format!(
+                        "widget {:?} count {} != expected {count}",
+                        exp.class,
+                        matches.len()
+                    ));
+                }
+                None if matches.is_empty() => {
+                    return err(format!("widget {:?} matched no elements", exp.class));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Tags + header-tag-block are server-side rules → delegate to the shared
+    // model crate (the same source the sync server uses), not the editor's
+    // decoration layer.
+    if let Some(expected_tags) = &expect.tags {
+        let actual = futo_notes_model::extract_tags(&case.markdown);
+        if &actual != expected_tags {
+            return err(format!(
+                "extract_tags = {actual:?}, expected {expected_tags:?}"
+            ));
+        }
+    }
+    if let Some(htb) = &expect.header_tag_block {
+        let block = futo_notes_model::extract_header_tag_block(&case.markdown);
+        if block.tags != htb.tags {
+            return err(format!(
+                "header_tag_block tags = {:?}, expected {:?}",
+                block.tags, htb.tags
+            ));
+        }
+        // These cases are all cursor-null (blurred), so the block hides iff it
+        // exists (`endOffset > 0`), matching the schema's definition.
+        let hidden = block.end_offset > 0;
+        if hidden != htb.hidden {
+            return err(format!(
+                "header_tag_block hidden = {hidden}, expected {}",
+                htb.hidden
+            ));
         }
     }
 
@@ -478,13 +553,17 @@ fn run_static_case(case: &SpecCase) -> Result<(), String> {
     Ok(())
 }
 
-/// M-E2 gate: every static case in categories 01–03 passes; the rest are
-/// counted as skipped.
+/// M-E3 gate: every static case in [`STATIC_CATEGORIES`] passes, minus the
+/// named table skip-list in cat-13 (M-E4). Cases carrying `chunk_count` still
+/// run their other assertions but the chunk count itself is a counted skip
+/// (chunking is a server concern, not the editor's).
 #[test]
 fn static_cases_enabled_categories() {
     let cases = load_spec_cases();
     let mut ran_by_cat: std::collections::BTreeMap<&str, usize> = Default::default();
     let mut skipped = 0;
+    let mut table_skips = 0;
+    let mut chunk_skips = 0;
     let mut failures = Vec::new();
     for (path, case) in &cases {
         if case.expect.is_none() || case.moves.is_some() {
@@ -495,6 +574,15 @@ fn static_cases_enabled_categories() {
             skipped += 1;
             continue;
         }
+        if cat == "13-adversarial" && CAT13_TABLE_SKIPS.contains(&case.name.as_str()) {
+            table_skips += 1;
+            continue;
+        }
+        if case.expect.as_ref().and_then(|e| e.chunk_count).is_some() {
+            // The chunk_count assertion is skipped (counted), but any tags /
+            // header-block / decoration assertions on the same case still run.
+            chunk_skips += 1;
+        }
         *ran_by_cat.entry(cat).or_default() += 1;
         if let Err(msg) = run_static_case(case) {
             failures.push(format!("[{cat}] {msg}"));
@@ -504,6 +592,8 @@ fn static_cases_enabled_categories() {
         println!("static {cat}: {n} cases");
     }
     println!("static skipped (later milestones): {skipped}");
+    println!("cat-13 table cases skipped (M-E4): {table_skips} {CAT13_TABLE_SKIPS:?}");
+    println!("chunk_count assertions skipped (server concern): {chunk_skips}");
     assert!(
         failures.is_empty(),
         "{} static cases failed:\n{}",

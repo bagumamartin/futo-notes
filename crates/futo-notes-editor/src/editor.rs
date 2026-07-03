@@ -52,6 +52,20 @@ actions!(
     ]
 );
 
+/// Read-only view of the vault's note ids, used by the editor's wikilink
+/// resolver to distinguish live links from broken ones (and, later, to compute
+/// the shortest-unique-suffix display). Pure and gpui-free; the shell injects a
+/// real implementation, the default resolves nothing.
+pub trait NotesProvider: Send + Sync {
+    fn all_note_ids(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// The default provider: an empty vault (every wikilink is "broken").
+pub struct NoNotes;
+impl NotesProvider for NoNotes {}
+
 /// Events the shell subscribes to. `ContentChanged` fires once per USER
 /// transaction — programmatic `set_content`/external adoption never emit it
 /// (echo-free by construction).
@@ -188,6 +202,7 @@ pub struct MarkdownEditor {
     pub(crate) style: EditorStyle,
     pub(crate) wrap_width: Option<Pixels>,
     pub(crate) last_frame: Option<FrameLayout>,
+    pub(crate) notes: std::sync::Arc<dyn NotesProvider>,
     last_user_edit: Option<(Instant, usize)>,
     is_selecting: bool,
 }
@@ -208,9 +223,16 @@ impl MarkdownEditor {
             style,
             wrap_width: None,
             last_frame: None,
+            notes: std::sync::Arc::new(NoNotes),
             last_user_edit: None,
             is_selecting: false,
         }
+    }
+
+    /// Inject the vault's note-id provider for wikilink resolution. Defaults to
+    /// [`NoNotes`] (every wikilink broken) until the shell sets a real one.
+    pub fn set_notes_provider(&mut self, notes: std::sync::Arc<dyn NotesProvider>) {
+        self.notes = notes;
     }
 
     pub fn text(&self) -> String {
@@ -344,7 +366,8 @@ impl MarkdownEditor {
             .unwrap_or(f32::INFINITY);
         let blocks = BlockMap::build(&self.buffer);
         let reveal = self.reveal_state(self.focus_handle.is_focused(window));
-        let map = DisplayMap::decorated(&self.buffer, &layout, wrap, &blocks, reveal);
+        let note_ids = self.notes.all_note_ids();
+        let map = DisplayMap::decorated(&self.buffer, &layout, wrap, &blocks, reveal, &note_ids);
         f(&map)
     }
 
