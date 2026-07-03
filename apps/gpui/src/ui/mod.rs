@@ -1,4 +1,5 @@
 pub mod components;
+pub mod folder_picker;
 pub mod for_you;
 pub mod search_popup;
 pub mod settings_sheet;

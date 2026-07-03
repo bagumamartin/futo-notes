@@ -31,6 +31,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "5"
 futures = "0.3"
+# Filesystem watcher for external note edits (docs/spec/list.md). Verbatim port
+# of the Tauri shell's `notify`-based watcher (rename-cookie pairing, one-shot
+# self-write suppression). Already in the workspace lock via the Tauri app.
+notify = "8.2.0"
 # Native folder picker (Settings → Storage → Change directory). Already in the
 # workspace lock via tauri-plugin-dialog; AsyncFileDialog keeps the panel off
 # the UI thread.

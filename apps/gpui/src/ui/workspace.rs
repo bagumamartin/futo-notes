@@ -8,13 +8,15 @@
 //! migration. Note *saving* still lands in M3; per-tab **scroll** restore is a
 //! no-op pending an editor-crate accessor (see the module notes below).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::paths;
 use crate::persist;
 use crate::persist::session::SessionEntry;
+use crate::services::watcher::{self, FsEvent, SuppressionMap};
 use crate::services::{crash, vault};
 use crate::store::dialogs::DialogState;
 use crate::store::notes::{NotesEvent, NotesStore};
@@ -24,15 +26,17 @@ use crate::store::tabs::{OpenMode, Tabs, TabViewState, TabsState, NEW};
 use crate::store::toasts::ToastState;
 use crate::theme::{apply_theme_mode, Theme, ThemeMode};
 use crate::ui::components::{button, ButtonKind};
+use crate::ui::folder_picker::{self, FolderNameAction, FolderNameDialog, FolderNameEvent};
 use crate::ui::for_you::for_you_feed;
 use crate::ui::search_popup::{SearchPopup, SearchPopupEvent};
 use crate::ui::sidebar::{Sidebar, SidebarEvent};
 use crate::ui::settings_sheet;
 use crate::ui::tab_strip::render_tab_strip;
 use futo_notes_editor::{EditorStyle, MarkdownEditor};
+use futures::StreamExt;
 use gpui::{
-    actions, div, prelude::*, px, Context, CursorStyle, Entity, FocusHandle, Focusable, Modifiers,
-    MouseButton, MouseMoveEvent, MouseUpEvent, SharedString, Timer, Window,
+    actions, div, prelude::*, px, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
+    Focusable, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, SharedString, Timer, Window,
 };
 
 pub const SIDEBAR_MIN_WIDTH: f32 = 200.0;
@@ -76,7 +80,18 @@ pub struct Workspace {
     sidebar: Entity<Sidebar>,
     editor: Entity<MarkdownEditor>,
     pub tabs: Entity<Tabs>,
+    search: Entity<SearchController>,
     search_popup: Entity<SearchPopup>,
+    folder_dialog: Entity<FolderNameDialog>,
+
+    /// Shared self-write suppression map (watcher ↔ vault mutations). Every
+    /// UI-driven write registers its filename here before touching disk.
+    suppressions: SuppressionMap,
+    /// The live filesystem watcher (kept alive; replaced on a notes-dir change).
+    watcher: Option<watcher::FsWatcher>,
+    /// The note id awaiting a Move-to-folder destination pick, if the picker
+    /// modal is open.
+    move_picker: Option<String>,
 
     /// The note id currently materialized in the editor (skip redundant reads).
     loaded_note: Option<String>,
@@ -125,6 +140,7 @@ impl Workspace {
         let editor = cx.new(|cx| MarkdownEditor::new("", editor_style(&theme), cx));
         let sidebar = cx.new(|cx| Sidebar::new(notes.clone(), cx));
         let search_popup = cx.new(|cx| SearchPopup::new(search.clone(), cx));
+        let folder_dialog = cx.new(FolderNameDialog::new);
 
         cx.subscribe(&sidebar, |this: &mut Self, _, event: &SidebarEvent, cx| match event {
             SidebarEvent::OpenNote {
@@ -135,8 +151,39 @@ impl Workspace {
             SidebarEvent::FoldersChanged => this.schedule_session_save(cx),
             SidebarEvent::ToggleCollapse => this.collapse_sidebar(cx),
             SidebarEvent::OpenSettings => this.open_settings(cx),
+            SidebarEvent::CreateNote { folder } => this.create_note_in(folder.clone(), cx),
+            SidebarEvent::RequestNewFolder { parent } => this.open_new_folder_dialog(parent.clone(), cx),
+            SidebarEvent::RequestRenameFolder { path } => this.open_rename_folder_dialog(path.clone(), cx),
+            SidebarEvent::DeleteFolder { path } => this.delete_folder(path.clone(), cx),
+            SidebarEvent::RequestMoveNote { id } => {
+                this.move_picker = Some(id.clone());
+                cx.notify();
+            }
+            SidebarEvent::DeleteNote { id } => this.delete_note(id.clone(), cx),
+            SidebarEvent::GraphView => this
+                .toasts
+                .update(cx, |t, cx| t.show("Graph visualization coming soon", cx)),
+            SidebarEvent::CopyPath { id } => this.copy_note_path(id, cx),
+            SidebarEvent::MoveNoteToFolder { id, folder } => {
+                this.move_note_to(id.clone(), folder.clone(), cx)
+            }
+            SidebarEvent::MoveFolderToFolder { from, to } => {
+                this.drag_move_folder(from.clone(), to.clone(), cx)
+            }
+            SidebarEvent::DeleteImage { name } => this.delete_image(name.clone(), cx),
         })
         .detach();
+
+        // Folder create/rename dialog outcomes.
+        cx.subscribe(
+            &folder_dialog,
+            |this: &mut Self, _, event: &FolderNameEvent, cx| match event {
+                FolderNameEvent::Submitted(action) => this.perform_folder_action(action.clone(), cx),
+                FolderNameEvent::Cancelled => cx.notify(),
+            },
+        )
+        .detach();
+        cx.observe(&folder_dialog, |_, _, cx| cx.notify()).detach();
 
         // Search popup → open a hit / return focus on close.
         cx.subscribe(
@@ -172,6 +219,12 @@ impl Workspace {
 
         let vault_key = vault_root.to_string_lossy().to_string();
 
+        // Shared self-write suppression map (watcher ↔ vault mutations).
+        let suppressions: SuppressionMap = Arc::new(Mutex::new(HashMap::new()));
+        // Start the filesystem watcher + its foreground drain. Spawned, so
+        // nothing is awaited before first render (app.md never-gate-render).
+        Self::spawn_watcher(vault_root.clone(), suppressions.clone(), cx);
+
         Workspace {
             focus_handle: cx.focus_handle(),
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
@@ -183,7 +236,12 @@ impl Workspace {
             sidebar,
             editor,
             tabs,
+            search,
             search_popup,
+            folder_dialog,
+            suppressions,
+            watcher: None,
+            move_picker: None,
             loaded_note: None,
             drop_target: None,
             resizing_sidebar: false,
@@ -193,6 +251,123 @@ impl Workspace {
             hydration_started: false,
             persist_generation: 0,
         }
+    }
+
+    // ── Filesystem watcher + incremental application (docs/spec/list.md) ──
+
+    /// Start the `notify` watcher on the background executor and drain its
+    /// [`FsEvent`]s on the foreground, applying each to `NotesStore` / tabs /
+    /// search incrementally. Never touches the open editor's content — external
+    /// adoption is M3/M7; here a change to the open note only refreshes its list
+    /// metadata (the editor keeps its buffer).
+    fn spawn_watcher(base: PathBuf, suppressions: SuppressionMap, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let (tx, mut rx) = futures::channel::mpsc::unbounded::<FsEvent>();
+            let started = cx
+                .background_spawn(async move { watcher::start(base, suppressions, tx) })
+                .await;
+            match started {
+                Ok(w) => {
+                    if this.update(cx, |ws, _| ws.watcher = Some(w)).is_err() {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[watcher] failed to start: {err}");
+                    return;
+                }
+            }
+            while let Some(event) = rx.next().await {
+                match event {
+                    FsEvent::Add(rel) | FsEvent::Change(rel) => {
+                        let Some(id) = rel.strip_suffix(".md").map(str::to_string) else {
+                            continue;
+                        };
+                        let read_id = id.clone();
+                        let meta = cx
+                            .background_spawn(async move { vault::read_metadata(&read_id) })
+                            .await;
+                        if let Ok(meta) = meta {
+                            if this.update(cx, |ws, cx| ws.on_fs_upsert(meta, rel, cx)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    FsEvent::Unlink(rel) => {
+                        let Some(id) = rel.strip_suffix(".md").map(str::to_string) else {
+                            continue;
+                        };
+                        if this.update(cx, |ws, cx| ws.on_fs_unlink(&id, &rel, cx)).is_err() {
+                            break;
+                        }
+                    }
+                    FsEvent::Rename { from, to } => {
+                        let (Some(from_id), Some(to_id)) = (
+                            from.strip_suffix(".md").map(str::to_string),
+                            to.strip_suffix(".md").map(str::to_string),
+                        ) else {
+                            continue;
+                        };
+                        let read_id = to_id.clone();
+                        let meta = cx
+                            .background_spawn(async move { vault::read_metadata(&read_id) })
+                            .await;
+                        if let Ok(meta) = meta {
+                            if this
+                                .update(cx, |ws, cx| ws.on_fs_rename(&from_id, meta, &from, &to, cx))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// A watcher Add/Change: refresh the note's list metadata (never the editor
+    /// buffer) + reindex.
+    fn on_fs_upsert(&mut self, meta: futo_notes_model::NoteMetadata, rel: String, cx: &mut Context<Self>) {
+        self.notes.update(cx, |n, cx| n.upsert(meta, cx));
+        self.search.read(cx).service().notify_changed(rel);
+    }
+
+    /// A watcher Unlink: drop the note, null any tab pointing at it, reindex.
+    fn on_fs_unlink(&mut self, id: &str, rel: &str, cx: &mut Context<Self>) {
+        self.notes.update(cx, |n, cx| n.remove(id, cx));
+        self.prune_tabs(cx);
+        self.search.read(cx).service().notify_removed(rel.to_string());
+        // Keep loaded_note bookkeeping honest if the open note vanished.
+        self.load_active_into_editor(cx);
+        self.schedule_session_save(cx);
+    }
+
+    /// A watcher Rename: remap the store + tabs to the new id, reindex. The
+    /// editor buffer is preserved; only `loaded_note` follows the id.
+    fn on_fs_rename(
+        &mut self,
+        from_id: &str,
+        meta: futo_notes_model::NoteMetadata,
+        from_rel: &str,
+        to_rel: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let to_id = meta.id.clone();
+        self.notes.update(cx, |n, cx| n.rename(from_id, meta, cx));
+        self.tabs.update(cx, |t, cx| {
+            t.state.apply_rename(from_id, &to_id);
+            cx.notify();
+        });
+        if self.loaded_note.as_deref() == Some(from_id) {
+            self.loaded_note = Some(to_id);
+        }
+        self.search
+            .read(cx)
+            .service()
+            .notify_renamed(from_rel.to_string(), to_rel.to_string());
+        self.schedule_session_save(cx);
     }
 
     // ── Tab / note state ──
@@ -412,9 +587,9 @@ impl Workspace {
         self.mutate_tabs(cx, |t| t.activate_last());
     }
     fn on_new_note(&mut self, _: &NewNote, _: &mut Window, cx: &mut Context<Self>) {
-        // Note creation lands in M3.
-        self.toasts
-            .update(cx, |t, cx| t.show("New note coming soon", cx));
+        // Cmd/Ctrl+N: a new "Untitled" note in the vault root, opened in the
+        // current tab (M3 will refine focus/session semantics).
+        self.create_note_in(String::new(), cx);
     }
     fn on_open_search(&mut self, _: &OpenSearch, window: &mut Window, cx: &mut Context<Self>) {
         // Open the popup on first press; a second press while open is a no-op
@@ -800,6 +975,426 @@ impl Workspace {
             .detach();
     }
 
+    // ── Note + folder + image mutations (docs/spec/list.md) ──
+    //
+    // Each runs the disk op on the background executor after registering
+    // watcher suppression (inside `vault::*`), then applies the store change +
+    // search reindex + toast. Delete is optimistic-with-revert; create/move
+    // apply after success (the collision-resolved id needs the disk result).
+
+    fn prune_tabs(&mut self, cx: &mut Context<Self>) {
+        let valid: HashSet<String> = self
+            .notes
+            .read(cx)
+            .notes()
+            .iter()
+            .map(|n| n.id.clone())
+            .collect();
+        self.tabs.update(cx, |t, cx| {
+            t.state.prune_missing(|id| valid.contains(id));
+            cx.notify();
+        });
+    }
+
+    fn open_note_id(&mut self, id: String, mode: OpenMode, cx: &mut Context<Self>) {
+        self.mutate_tabs(cx, move |t| {
+            t.open_note(Some(id), mode);
+        });
+    }
+
+    /// Create a new "Untitled" note in `folder` and open it in the current tab.
+    fn create_note_in(&mut self, folder: String, cx: &mut Context<Self>) {
+        let suppressed = self.suppressions.clone();
+        let folder2 = folder;
+        cx.spawn(async move |this, cx| {
+            let result = {
+                let s = suppressed.clone();
+                let f = folder2.clone();
+                cx.background_spawn(async move { vault::create_note(&s, &f) }).await
+            };
+            this.update(cx, |ws, cx| match result {
+                Ok(meta) => {
+                    let id = meta.id.clone();
+                    let rel = format!("{id}.md");
+                    ws.notes.update(cx, |n, cx| n.upsert(meta, cx));
+                    ws.search.read(cx).service().notify_changed(rel);
+                    ws.open_note_id(id, OpenMode::Current, cx);
+                }
+                Err(err) => {
+                    ws.toasts
+                        .update(cx, |t, cx| t.show(format!("Could not create note: {err}"), cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Delete a note permanently (list.md: no trash in the UI flow) behind a
+    /// confirm; optimistic remove + revert-and-toast on failure.
+    fn delete_note(&mut self, id: String, cx: &mut Context<Self>) {
+        let rx = self.dialogs.update(cx, |d, cx| {
+            d.confirm(
+                "Delete this note?",
+                "This action cannot be undone.",
+                "Delete",
+                true,
+                cx,
+            )
+        });
+        let suppressed = self.suppressions.clone();
+        let id2 = id;
+        cx.spawn(async move |this, cx| {
+            if !rx.await.unwrap_or(false) {
+                return;
+            }
+            // Optimistic: snapshot the row, remove it, null any tab pointing at it.
+            let snapshot = this
+                .update(cx, |ws, cx| {
+                    let meta = ws.notes.read(cx).get(&id2).cloned();
+                    ws.notes.update(cx, |n, cx| n.remove(&id2, cx));
+                    ws.prune_tabs(cx);
+                    ws.load_active_into_editor(cx);
+                    meta
+                })
+                .ok()
+                .flatten();
+            let del = {
+                let s = suppressed.clone();
+                let i = id2.clone();
+                cx.background_spawn(async move { vault::delete_note_permanent(&s, &i) })
+                    .await
+            };
+            this.update(cx, |ws, cx| match del {
+                Ok(()) => {
+                    ws.search.read(cx).service().notify_removed(format!("{id2}.md"));
+                    ws.schedule_session_save(cx);
+                    ws.toasts.update(cx, |t, cx| t.show("Note deleted", cx));
+                }
+                Err(err) => {
+                    if let Some(meta) = snapshot {
+                        ws.notes.update(cx, |n, cx| n.upsert(meta, cx));
+                    }
+                    ws.toasts
+                        .update(cx, |t, cx| t.show(format!("Delete failed: {err}"), cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Move a note into `folder` (`""` = root): relinks backlinks + keeps its
+    /// tab open under the new id. Used by the Move-to-folder picker and DnD.
+    fn move_note_to(&mut self, id: String, folder: String, cx: &mut Context<Self>) {
+        self.move_picker = None;
+        let suppressed = self.suppressions.clone();
+        let id2 = id;
+        let folder2 = folder;
+        cx.spawn(async move |this, cx| {
+            let result = {
+                let s = suppressed.clone();
+                let i = id2.clone();
+                let f = folder2.clone();
+                cx.background_spawn(async move { vault::move_note(&s, &i, &f) }).await
+            };
+            this.update(cx, |ws, cx| match result {
+                Ok(meta) => {
+                    let final_id = meta.id.clone();
+                    ws.notes.update(cx, |n, cx| n.rename(&id2, meta, cx));
+                    ws.tabs.update(cx, |t, cx| {
+                        t.state.apply_rename(&id2, &final_id);
+                        cx.notify();
+                    });
+                    if ws.loaded_note.as_deref() == Some(id2.as_str()) {
+                        ws.loaded_note = Some(final_id.clone());
+                    }
+                    ws.search
+                        .read(cx)
+                        .service()
+                        .notify_renamed(format!("{id2}.md"), format!("{final_id}.md"));
+                    ws.schedule_session_save(cx);
+                    let label = if folder2.is_empty() {
+                        "Notes".to_string()
+                    } else {
+                        folder2.clone()
+                    };
+                    ws.toasts.update(cx, |t, cx| t.show(format!("Moved to {label}"), cx));
+                }
+                Err(err) => {
+                    ws.toasts.update(cx, |t, cx| t.show(format!("Move failed: {err}"), cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Copy a note's full filesystem path to the clipboard (list.md note menu).
+    fn copy_note_path(&mut self, id: &str, cx: &mut Context<Self>) {
+        let path = self.vault_root.join(format!("{id}.md"));
+        cx.write_to_clipboard(ClipboardItem::new_string(path.to_string_lossy().to_string()));
+        self.toasts.update(cx, |t, cx| t.show("Path copied", cx));
+    }
+
+    // ── Folder mutations ──
+
+    fn sibling_folder_names(
+        &self,
+        parent: &str,
+        exclude_path: Option<&str>,
+        cx: &Context<Self>,
+    ) -> Vec<String> {
+        self.notes
+            .read(cx)
+            .folders()
+            .iter()
+            .filter_map(|f| {
+                let (fparent, leaf) = match f.rsplit_once('/') {
+                    Some((p, l)) => (p, l),
+                    None => ("", f.as_str()),
+                };
+                if fparent == parent && Some(f.as_str()) != exclude_path {
+                    Some(leaf.to_string())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn open_new_folder_dialog(&mut self, parent: String, cx: &mut Context<Self>) {
+        let siblings = self.sibling_folder_names(&parent, None, cx);
+        self.folder_dialog
+            .update(cx, |d, cx| d.open_create(parent, siblings, cx));
+        cx.notify();
+    }
+
+    fn open_rename_folder_dialog(&mut self, path: String, cx: &mut Context<Self>) {
+        let parent = path
+            .rsplit_once('/')
+            .map(|(p, _)| p.to_string())
+            .unwrap_or_default();
+        let siblings = self.sibling_folder_names(&parent, Some(&path), cx);
+        self.folder_dialog
+            .update(cx, |d, cx| d.open_rename(path, siblings, cx));
+        cx.notify();
+    }
+
+    fn perform_folder_action(&mut self, action: FolderNameAction, cx: &mut Context<Self>) {
+        match action {
+            FolderNameAction::Create { parent, name } => {
+                let full = if parent.is_empty() {
+                    name
+                } else {
+                    format!("{parent}/{name}")
+                };
+                self.create_folder(full, cx);
+            }
+            FolderNameAction::Rename { path, parent, name } => {
+                let new_path = if parent.is_empty() {
+                    name
+                } else {
+                    format!("{parent}/{name}")
+                };
+                self.perform_folder_rename(path, new_path, None, cx);
+            }
+        }
+    }
+
+    fn create_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let result = {
+                let p = path.clone();
+                cx.background_spawn(async move { vault::create_folder(&p) }).await
+            };
+            this.update(cx, |ws, cx| match result {
+                Ok(created) => {
+                    ws.notes.update(cx, |n, cx| n.add_folder(&created, cx));
+                    ws.schedule_session_save(cx);
+                }
+                Err(err) => {
+                    ws.toasts.update(cx, |t, cx| t.show(err, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Rename/move a folder subtree; follows open tabs to the new ids, rescans,
+    /// and reindexes. `toast_label` (Some for a DnD move) toasts "Moved to …".
+    fn perform_folder_rename(
+        &mut self,
+        from: String,
+        new_path: String,
+        toast_label: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let suppressed = self.suppressions.clone();
+        cx.spawn(async move |this, cx| {
+            let result = {
+                let s = suppressed.clone();
+                let f = from.clone();
+                let n = new_path.clone();
+                cx.background_spawn(async move { vault::rename_folder(&s, &f, &n) }).await
+            };
+            match result {
+                Err(err) => {
+                    this.update(cx, |ws, cx| {
+                        let msg = if err.is_empty() {
+                            "Failed to rename folder".to_string()
+                        } else {
+                            err
+                        };
+                        ws.toasts.update(cx, |t, cx| t.show(msg, cx));
+                    })
+                    .ok();
+                }
+                Ok(pairs) => {
+                    let snap = cx.background_spawn(async move { vault::load_snapshot() }).await;
+                    this.update(cx, |ws, cx| {
+                        for (old, new) in &pairs {
+                            ws.tabs.update(cx, |t, cx| {
+                                t.state.apply_rename(old, new);
+                                cx.notify();
+                            });
+                            if ws.loaded_note.as_deref() == Some(old.as_str()) {
+                                ws.loaded_note = Some(new.clone());
+                            }
+                        }
+                        if let Ok(snap) = snap {
+                            ws.notes
+                                .update(cx, |s, cx| s.set_all(snap.notes, snap.folders, cx));
+                        }
+                        ws.prune_tabs(cx);
+                        ws.load_active_into_editor(cx);
+                        ws.search.read(cx).service().rescan();
+                        ws.schedule_session_save(cx);
+                        if let Some(label) = toast_label {
+                            ws.toasts
+                                .update(cx, |t, cx| t.show(format!("Moved to {label}"), cx));
+                        }
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// DnD: drop folder `from` onto folder `to` (`""` = root) → move it in.
+    fn drag_move_folder(&mut self, from: String, to: String, cx: &mut Context<Self>) {
+        let leaf = from.rsplit('/').next().unwrap_or(&from).to_string();
+        let new_path = if to.is_empty() {
+            leaf
+        } else {
+            format!("{to}/{leaf}")
+        };
+        if new_path == from {
+            return;
+        }
+        let label = if to.is_empty() {
+            "Notes".to_string()
+        } else {
+            to
+        };
+        self.perform_folder_rename(from, new_path, Some(label), cx);
+    }
+
+    /// Delete a folder (list.md move-up semantic) behind a confirm, then rescan.
+    fn delete_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        let rx = self.dialogs.update(cx, |d, cx| {
+            d.confirm(
+                "Delete folder",
+                "Delete this folder? Notes inside it will be moved to the parent folder.",
+                "Delete",
+                true,
+                cx,
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            if !rx.await.unwrap_or(false) {
+                return;
+            }
+            let del = {
+                let p = path.clone();
+                cx.background_spawn(async move { vault::delete_folder_move_up(&p) }).await
+            };
+            match del {
+                Err(err) => {
+                    this.update(cx, |ws, cx| {
+                        let msg = if err.is_empty() {
+                            "Failed to delete folder".to_string()
+                        } else {
+                            err
+                        };
+                        ws.toasts.update(cx, |t, cx| t.show(msg, cx));
+                    })
+                    .ok();
+                }
+                Ok(moved) => {
+                    let snap = cx.background_spawn(async move { vault::load_snapshot() }).await;
+                    this.update(cx, |ws, cx| {
+                        if let Ok(snap) = snap {
+                            ws.notes
+                                .update(cx, |s, cx| s.set_all(snap.notes, snap.folders, cx));
+                        }
+                        ws.prune_tabs(cx);
+                        ws.load_active_into_editor(cx);
+                        ws.search.read(cx).service().rescan();
+                        ws.schedule_session_save(cx);
+                        let msg = if moved > 0 {
+                            format!(
+                                "Folder deleted; moved {moved} note{}",
+                                if moved > 1 { "s" } else { "" }
+                            )
+                        } else {
+                            "Folder deleted".to_string()
+                        };
+                        ws.toasts.update(cx, |t, cx| t.show(msg, cx));
+                    })
+                    .ok();
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Delete an image blob (list.md images tab) behind a confirm; does NOT
+    /// rewrite notes referencing it. Reloads the sidebar's image list after.
+    fn delete_image(&mut self, name: String, cx: &mut Context<Self>) {
+        let rx = self.dialogs.update(cx, |d, cx| {
+            d.confirm(
+                "Delete image",
+                format!("Delete \u{201c}{name}\u{201d}? Notes that reference it will show a broken image."),
+                "Delete",
+                true,
+                cx,
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            if !rx.await.unwrap_or(false) {
+                return;
+            }
+            let del = {
+                let n = name.clone();
+                cx.background_spawn(async move { vault::delete_image(&n) }).await
+            };
+            this.update(cx, |ws, cx| match del {
+                Ok(()) => {
+                    ws.sidebar.update(cx, |s, cx| s.reload_images(cx));
+                    ws.toasts.update(cx, |t, cx| t.show("Image deleted", cx));
+                }
+                Err(err) => {
+                    ws.toasts.update(cx, |t, cx| t.show(format!("Delete failed: {err}"), cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     // ── Rendering ──
 
     fn render_main_pane(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -879,6 +1474,30 @@ impl Workspace {
         // + centered panel; a confirm dialog / toast below lands on top.
         if self.search_popup.read(cx).is_open() {
             overlays.push(self.search_popup.clone().into_any_element());
+        }
+
+        // New-folder / Rename-folder dialog.
+        if self.folder_dialog.read(cx).is_open() {
+            overlays.push(self.folder_dialog.clone().into_any_element());
+        }
+
+        // Move-to-folder picker.
+        if self.move_picker.is_some() {
+            let folders = self.notes.read(cx).folders().to_vec();
+            let note_id = self.move_picker.clone();
+            overlays.push(folder_picker::render_move_picker(
+                &folders,
+                move |ws, folder, _window, cx| {
+                    if let Some(id) = note_id.clone() {
+                        ws.move_note_to(id, folder, cx);
+                    }
+                },
+                |ws, _window, cx| {
+                    ws.move_picker = None;
+                    cx.notify();
+                },
+                cx,
+            ));
         }
 
         if let Some(dialog) = self.dialogs.read(cx).active_confirm() {

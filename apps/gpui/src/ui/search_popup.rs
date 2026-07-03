@@ -135,12 +135,11 @@ impl SearchPopup {
     }
 
     /// Open the keyboard-selected result (Enter → Current, Cmd/Ctrl+Enter →
-    /// Foreground). Both close the popup.
+    /// Foreground). Both close the popup. With no arrow selection yet, Enter
+    /// opens the FIRST result (SearchPopup.svelte behavior).
     fn accept_selected(&mut self, mode: OpenMode, cx: &mut Context<Self>) {
-        if self.selected < 0 {
-            return;
-        }
-        let Some(result) = self.result_at(self.selected as usize, cx) else {
+        let index = self.selected.max(0) as usize;
+        let Some(result) = self.result_at(index, cx) else {
             return;
         };
         cx.emit(SearchPopupEvent::OpenNote {

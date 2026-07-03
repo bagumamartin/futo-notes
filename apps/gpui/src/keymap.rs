@@ -3,6 +3,7 @@
 //! in M2.
 
 use crate::ui::search_popup;
+use crate::ui::sidebar;
 use crate::ui::text_input;
 use crate::ui::workspace as ws;
 use gpui::{App, KeyBinding};
@@ -11,7 +12,19 @@ pub fn init(cx: &mut App) {
     bind_text_input(cx);
     bind_workspace(cx);
     bind_search_popup(cx);
+    bind_sidebar(cx);
     futo_notes_editor::editor::init(cx);
+}
+
+/// Sidebar context-menu dismissal. Escape closes an open right-click menu (the
+/// menu grabs focus on open — see `Sidebar::render`). Bound under
+/// `"SidebarMenu"`, the context on the anchored menu element.
+fn bind_sidebar(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        sidebar::CloseContextMenu,
+        Some("SidebarMenu"),
+    )]);
 }
 
 /// Search-popup shortcuts (docs/spec/search.md §Search UI). Bound under

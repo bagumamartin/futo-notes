@@ -98,6 +98,46 @@ impl NotesStore {
         }
     }
 
+    /// Apply a note rename/move in one shot: drop the old id, insert the new
+    /// metadata, resort — a single `Changed`. Used by the watcher drain
+    /// (Rename events) and after a UI-driven rename/move.
+    pub fn rename(&mut self, from: &str, meta: NoteMetadata, cx: &mut Context<Self>) {
+        self.notes.retain(|n| n.id != from);
+        if let Some(existing) = self.notes.iter_mut().find(|n| n.id == meta.id) {
+            *existing = meta;
+        } else {
+            self.notes.push(meta);
+        }
+        self.notes.sort_by_key(sort_key);
+        cx.emit(NotesEvent::Changed);
+        cx.notify();
+    }
+
+    /// Insert a folder path (+ ancestors) into the derived folder list — the
+    /// optimistic update after a folder create (an empty folder has no note to
+    /// imply it, so `scan_folders` wouldn't surface it until a rescan).
+    pub fn add_folder(&mut self, path: &str, cx: &mut Context<Self>) {
+        let mut acc = String::new();
+        let mut changed = false;
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            if acc.is_empty() {
+                acc = part.to_string();
+            } else {
+                acc.push('/');
+                acc.push_str(part);
+            }
+            if !self.folders.iter().any(|f| f == &acc) {
+                self.folders.push(acc.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.folders.sort();
+            cx.emit(NotesEvent::Changed);
+            cx.notify();
+        }
+    }
+
     /// Case-insensitively deduped tag → live note count, lowercased
     /// (docs/spec/list.md sidebar tags tab).
     pub fn tag_counts(&self) -> BTreeMap<String, usize> {
