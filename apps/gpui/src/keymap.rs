@@ -57,6 +57,9 @@ fn bind_workspace(cx: &mut App) {
         KeyBinding::new("ctrl-n", ws::NewNote, CTX),
         KeyBinding::new("cmd-p", ws::OpenSearch, CTX),
         KeyBinding::new("ctrl-p", ws::OpenSearch, CTX),
+        // Settings (macOS-conventional cmd-,; ctrl-, elsewhere).
+        KeyBinding::new("cmd-,", ws::OpenSettings, CTX),
+        KeyBinding::new("ctrl-,", ws::OpenSettings, CTX),
     ]);
 }
 

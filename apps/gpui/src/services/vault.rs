@@ -28,3 +28,24 @@ pub fn read_note(id: &str) -> Result<String, String> {
     let root = paths::notes_root()?;
     Ok(futo_notes_model::read_note(&root, id))
 }
+
+/// Full reset (Settings → Danger zone): remove EVERYTHING under the vault root
+/// — notes, images, folders, and the dotfiles (`.app-state.json`,
+/// `.e2ee-state.json`, `.crashlogs`, …). Ports the Tauri `deleteAllContent`
+/// (which `deleteAllNotes` calls): it wipes every top-level entry rather than
+/// walking note ids, so orphaned blobs and app-data files go too. The caller
+/// reseeds by re-running [`load_snapshot`] (its `seed_if_empty`).
+pub fn delete_all_content() -> Result<(), String> {
+    let root = paths::notes_root()?;
+    for entry in std::fs::read_dir(&root).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let result = if path.is_dir() {
+            std::fs::remove_dir_all(&path)
+        } else {
+            std::fs::remove_file(&path)
+        };
+        result.map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}

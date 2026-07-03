@@ -15,15 +15,17 @@ use std::time::Duration;
 use crate::paths;
 use crate::persist;
 use crate::persist::session::SessionEntry;
-use crate::services::vault;
+use crate::services::{crash, vault};
 use crate::store::dialogs::DialogState;
 use crate::store::notes::{NotesEvent, NotesStore};
+use crate::store::settings::{validate_server_url, SettingsState};
 use crate::store::tabs::{Tabs, TabViewState, TabsState, NEW};
 use crate::store::toasts::ToastState;
-use crate::theme::Theme;
+use crate::theme::{apply_theme_mode, Theme, ThemeMode};
 use crate::ui::components::{button, ButtonKind};
 use crate::ui::for_you::for_you_feed;
 use crate::ui::sidebar::{Sidebar, SidebarEvent};
+use crate::ui::settings_sheet;
 use crate::ui::tab_strip::render_tab_strip;
 use futo_notes_editor::{EditorStyle, MarkdownEditor};
 use gpui::{
@@ -57,6 +59,7 @@ actions!(
         ActivateLastTab,
         NewNote,
         OpenSearch,
+        OpenSettings,
     ]
 );
 
@@ -67,6 +70,7 @@ pub struct Workspace {
     pub(crate) notes: Entity<NotesStore>,
     toasts: Entity<ToastState>,
     dialogs: Entity<DialogState>,
+    settings: Entity<SettingsState>,
     sidebar: Entity<Sidebar>,
     editor: Entity<MarkdownEditor>,
     pub tabs: Entity<Tabs>,
@@ -105,6 +109,7 @@ impl Workspace {
         notes: Entity<NotesStore>,
         toasts: Entity<ToastState>,
         dialogs: Entity<DialogState>,
+        settings: Entity<SettingsState>,
         tabs: Entity<Tabs>,
         vault_root: PathBuf,
         cx: &mut Context<Self>,
@@ -121,6 +126,7 @@ impl Workspace {
             } => this.open_from_click(id.clone(), *modifiers, *middle, cx),
             SidebarEvent::FoldersChanged => this.schedule_session_save(cx),
             SidebarEvent::ToggleCollapse => this.collapse_sidebar(cx),
+            SidebarEvent::OpenSettings => this.open_settings(cx),
         })
         .detach();
 
@@ -137,6 +143,7 @@ impl Workspace {
         cx.observe(&tabs, |_, _, cx| cx.notify()).detach();
         cx.observe(&toasts, |_, _, cx| cx.notify()).detach();
         cx.observe(&dialogs, |_, _, cx| cx.notify()).detach();
+        cx.observe(&settings, |_, _, cx| cx.notify()).detach();
 
         let vault_key = vault_root.to_string_lossy().to_string();
 
@@ -147,6 +154,7 @@ impl Workspace {
             notes,
             toasts,
             dialogs,
+            settings,
             sidebar,
             editor,
             tabs,
@@ -379,6 +387,9 @@ impl Workspace {
         self.toasts
             .update(cx, |t, cx| t.show("Search coming soon", cx));
     }
+    fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(cx);
+    }
 
     // ── Sidebar resize ──
 
@@ -482,6 +493,274 @@ impl Workspace {
         .detach();
     }
 
+    // ── Settings (M6) ──
+
+    /// The Settings entity, for the settings-sheet renderer.
+    pub(crate) fn settings_entity(&self) -> &Entity<SettingsState> {
+        &self.settings
+    }
+
+    pub fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings.update(cx, |s, cx| s.open_sheet(cx));
+    }
+
+    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings.update(cx, |s, cx| s.close_sheet(cx));
+    }
+
+    /// Persist the chosen theme mode AND apply it to the window immediately.
+    pub fn set_theme_mode(&mut self, mode: ThemeMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.update(cx, |s, cx| s.set_theme(mode, cx));
+        apply_theme_mode(mode, window, cx);
+    }
+
+    pub fn clear_reset(&mut self, cx: &mut Context<Self>) {
+        self.settings.update(cx, |s, cx| s.clear_reset(cx));
+    }
+
+    /// Connect (M6 scope): validate the URL scheme, persist it to app-state so
+    /// M7's connect picks it up, and toast that connection is not yet wired.
+    pub fn connect_sync(&mut self, cx: &mut Context<Self>) {
+        let url = self
+            .settings
+            .read(cx)
+            .server_url
+            .read(cx)
+            .content()
+            .trim()
+            .to_string();
+        if let Some(err) = validate_server_url(&url) {
+            self.toasts.update(cx, |t, cx| t.show(err, cx));
+            return;
+        }
+        self.settings.update(cx, |s, cx| s.set_server_url(url, cx));
+        self.toasts
+            .update(cx, |t, cx| t.show("Sync connection lands with M7", cx));
+    }
+
+    pub fn change_notes_dir(&mut self, cx: &mut Context<Self>) {
+        let notes = self.notes.clone();
+        let toasts = self.toasts.clone();
+        let settings = self.settings.clone();
+        cx.spawn(async move |this, cx| {
+            // The native picker must not block the UI thread; AsyncFileDialog is
+            // driven on the background executor.
+            let picked = cx
+                .background_spawn(async move {
+                    rfd::AsyncFileDialog::new()
+                        .set_title("Choose notes folder")
+                        .pick_folder()
+                        .await
+                        .map(|h| h.path().to_path_buf())
+                })
+                .await;
+            let Some(dir) = picked else {
+                return;
+            };
+            let dir_str = dir.to_string_lossy().to_string();
+            let save = {
+                let dir_str = dir_str.clone();
+                cx.background_spawn(async move { paths::save_notes_dir_override(Some(&dir_str)) })
+                    .await
+            };
+            if let Err(err) = save {
+                toasts
+                    .update(cx, |t, cx| t.show(format!("Could not set directory: {err}"), cx))
+                    .ok();
+                return;
+            }
+            Self::rescan_after_dir_change(&notes, &toasts, cx).await;
+            settings
+                .update(cx, |s, cx| s.set_notes_dir(dir.clone(), false, cx))
+                .ok();
+            this.update(cx, |ws, _| {
+                ws.vault_root = dir.clone();
+                ws.vault_key = dir_str.clone();
+            })
+            .ok();
+            toasts
+                .update(cx, |t, cx| t.show("Notes folder changed", cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    pub fn reset_notes_dir(&mut self, cx: &mut Context<Self>) {
+        let notes = self.notes.clone();
+        let toasts = self.toasts.clone();
+        let settings = self.settings.clone();
+        cx.spawn(async move |this, cx| {
+            let save = cx
+                .background_spawn(async move { paths::save_notes_dir_override(None) })
+                .await;
+            if let Err(err) = save {
+                toasts
+                    .update(cx, |t, cx| t.show(format!("Could not reset directory: {err}"), cx))
+                    .ok();
+                return;
+            }
+            let default_dir = paths::default_notes_root();
+            Self::rescan_after_dir_change(&notes, &toasts, cx).await;
+            let key = default_dir.to_string_lossy().to_string();
+            settings
+                .update(cx, |s, cx| s.set_notes_dir(default_dir.clone(), true, cx))
+                .ok();
+            this.update(cx, |ws, _| {
+                ws.vault_root = default_dir.clone();
+                ws.vault_key = key.clone();
+            })
+            .ok();
+            toasts
+                .update(cx, |t, cx| t.show("Notes folder reset to default", cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    async fn rescan_after_dir_change(
+        notes: &Entity<NotesStore>,
+        toasts: &Entity<ToastState>,
+        cx: &mut gpui::AsyncApp,
+    ) {
+        let snapshot = cx
+            .background_spawn(async move { vault::load_snapshot() })
+            .await;
+        match snapshot {
+            Ok(snap) => {
+                notes
+                    .update(cx, |s, cx| s.set_all(snap.notes, snap.folders, cx))
+                    .ok();
+            }
+            Err(err) => {
+                toasts
+                    .update(cx, |t, cx| t.show(format!("Vault error: {err}"), cx))
+                    .ok();
+            }
+        }
+    }
+
+    /// Full reset (danger zone): confirm → blocking overlay → delete everything
+    /// under the vault → reseed + rescan → reset tabs/state → toast.
+    pub fn begin_full_reset(&mut self, cx: &mut Context<Self>) {
+        let rx = self.dialogs.update(cx, |d, cx| {
+            d.confirm(
+                "Full reset",
+                "Permanently delete all notes and app data? This cannot be undone.",
+                "Delete",
+                true,
+                cx,
+            )
+        });
+        let notes = self.notes.clone();
+        let toasts = self.toasts.clone();
+        let settings = self.settings.clone();
+        cx.spawn(async move |this, cx| {
+            if !rx.await.unwrap_or(false) {
+                return;
+            }
+            settings.update(cx, |s, cx| s.begin_reset(cx)).ok();
+            let del = cx
+                .background_spawn(async move { vault::delete_all_content() })
+                .await;
+            if let Err(err) = del {
+                settings
+                    .update(cx, |s, cx| s.reset_error(format!("Reset failed: {err}"), cx))
+                    .ok();
+                return;
+            }
+            // Reseed + rescan the now-empty vault.
+            let snapshot = cx
+                .background_spawn(async move { vault::load_snapshot() })
+                .await;
+            let snap = match snapshot {
+                Ok(snap) => snap,
+                Err(err) => {
+                    settings
+                        .update(cx, |s, cx| s.reset_error(format!("Reset failed: {err}"), cx))
+                        .ok();
+                    return;
+                }
+            };
+            notes
+                .update(cx, |s, cx| s.set_all(snap.notes, snap.folders, cx))
+                .ok();
+            // Old tabs reference deleted notes → convert to Home; refresh editor.
+            this.update(cx, |ws, cx| {
+                let valid: HashSet<String> = ws
+                    .notes
+                    .read(cx)
+                    .notes()
+                    .iter()
+                    .map(|n| n.id.clone())
+                    .collect();
+                ws.tabs.update(cx, |t, cx| {
+                    t.state.prune_missing(|id| valid.contains(id));
+                    cx.notify();
+                });
+                ws.loaded_note = None;
+                ws.load_active_into_editor(cx);
+            })
+            .ok();
+            settings.update(cx, |s, cx| s.reset_to_defaults(cx)).ok();
+            toasts
+                .update(cx, |t, cx| t.show("All notes and app data deleted", cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    // ── Crash dialog ──
+
+    pub fn toggle_crash_report(&mut self, cx: &mut Context<Self>) {
+        self.settings.update(cx, |s, cx| s.toggle_crash_expanded(cx));
+    }
+
+    pub fn toggle_crash_always_send(&mut self, cx: &mut Context<Self>) {
+        self.settings
+            .update(cx, |s, cx| s.toggle_crash_prompt_always_send(cx));
+    }
+
+    pub fn send_crash(&mut self, cx: &mut Context<Self>) {
+        let settings = self.settings.clone();
+        let toasts = self.toasts.clone();
+        let (pending, desc) = {
+            let s = self.settings.read(cx);
+            match &s.crash_prompt {
+                Some(p) => (
+                    p.pending.clone(),
+                    p.description.read(cx).content().trim().to_string(),
+                ),
+                None => return,
+            }
+        };
+        self.settings
+            .update(cx, |s, cx| s.crash_prompt_sending(true, cx));
+        cx.spawn(async move |_, cx| {
+            let desc = if desc.is_empty() { None } else { Some(desc) };
+            let result = cx
+                .background_spawn(async move { crash::send_and_clear(pending, desc) })
+                .await;
+            settings.update(cx, |s, cx| s.dismiss_crash_prompt(cx)).ok();
+            let msg = match result {
+                Ok(_) => "Crash report sent. Thank you!".to_string(),
+                Err(err) => format!("Could not send crash report: {err}"),
+            };
+            toasts.update(cx, |t, cx| t.show(msg, cx)).ok();
+        })
+        .detach();
+    }
+
+    pub fn dismiss_crash(&mut self, cx: &mut Context<Self>) {
+        let pending = match &self.settings.read(cx).crash_prompt {
+            Some(p) => p.pending.clone(),
+            None => return,
+        };
+        self.settings
+            .update(cx, |s, cx| s.dismiss_crash_prompt(cx));
+        cx.background_spawn(async move { crash::discard(&pending) })
+            .detach();
+    }
+
     // ── Rendering ──
 
     fn render_main_pane(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
@@ -547,6 +826,16 @@ impl Workspace {
         let colors = theme.colors;
         let mut overlays = Vec::new();
 
+        // Settings sheet (bottom of the modal stack — the full-reset confirm
+        // dialog below renders after it, so it lands on top).
+        if self.settings.read(cx).open {
+            overlays.push(settings_sheet::render_settings_sheet(self, cx));
+        }
+        // Crash-report dialog (launch-time; independent of the sheet).
+        if self.settings.read(cx).crash_prompt.is_some() {
+            overlays.push(settings_sheet::render_crash_dialog(self, cx));
+        }
+
         if let Some(dialog) = self.dialogs.read(cx).active_confirm() {
             let title = dialog.title.clone();
             let body = dialog.body.clone();
@@ -559,6 +848,8 @@ impl Workspace {
                     .absolute()
                     .inset_0()
                     .bg(theme.overlay())
+                    // Modal: block interaction with the sheet/workspace behind.
+                    .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -679,6 +970,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::on_activate_last))
             .on_action(cx.listener(Self::on_new_note))
             .on_action(cx.listener(Self::on_open_search))
+            .on_action(cx.listener(Self::on_open_settings))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

@@ -25,6 +25,8 @@ pub enum SidebarEvent {
     FoldersChanged,
     /// The header collapse button was clicked.
     ToggleCollapse,
+    /// The header gear button was clicked (open Settings).
+    OpenSettings,
 }
 
 #[derive(Debug, Clone)]
@@ -288,22 +290,52 @@ impl Render for Sidebar {
                     )
                     .child(
                         div()
-                            .id("sidebar-collapse")
                             .flex_none()
-                            .size(px(20.))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .text_size(px(13.))
-                            .text_color(colors.muted)
-                            .hover(move |s| s.bg(colors.border).text_color(colors.text))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::ToggleCollapse)),
+                            .gap_1()
+                            // Gear → open Settings (equivalent to DrawerSidebar's
+                            // settings affordance on the Svelte shell).
+                            .child(
+                                div()
+                                    .id("sidebar-settings")
+                                    .size(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .text_size(px(14.))
+                                    .text_color(colors.muted)
+                                    .hover(move |s| s.bg(colors.border).text_color(colors.text))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| {
+                                            cx.emit(SidebarEvent::OpenSettings)
+                                        }),
+                                    )
+                                    .child("⚙"),
                             )
-                            .child("«"),
+                            .child(
+                                div()
+                                    .id("sidebar-collapse")
+                                    .size(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.))
+                                    .cursor_pointer()
+                                    .text_size(px(13.))
+                                    .text_color(colors.muted)
+                                    .hover(move |s| s.bg(colors.border).text_color(colors.text))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| {
+                                            cx.emit(SidebarEvent::ToggleCollapse)
+                                        }),
+                                    )
+                                    .child("«"),
+                            ),
                     ),
             )
             .child(if loaded && empty {

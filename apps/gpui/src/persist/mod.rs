@@ -5,6 +5,7 @@
 //! - [`migrate`] — one-shot read-only import of the legacy Tauri
 //!   `<vault>/.app-config.json` for upgrading users.
 
+pub mod app_state;
 pub mod migrate;
 pub mod session;
 
