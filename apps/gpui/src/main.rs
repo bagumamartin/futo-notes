@@ -6,12 +6,16 @@
 
 mod keymap;
 mod paths;
+mod services;
+mod store;
 mod theme;
 mod ui;
 
 use gpui::{
-    prelude::*, px, size, App, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions,
+    prelude::*, px, size, App, Application, AsyncApp, Bounds, Entity, TitlebarOptions,
+    WindowBounds, WindowOptions,
 };
+use store::{dialogs::DialogState, notes::NotesStore, toasts::ToastState};
 use theme::{Theme, ThemeMode};
 use ui::workspace::Workspace;
 
@@ -21,6 +25,37 @@ fn app_title() -> &'static str {
     } else {
         "FUTO Notes"
     }
+}
+
+/// Background boot: scan the vault (seeding the welcome note when empty)
+/// and hand the snapshot to the store. Runs strictly AFTER first render.
+fn boot_vault_scan(
+    notes: Entity<NotesStore>,
+    toasts: Entity<ToastState>,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let result = cx
+            .background_spawn(async move { services::vault::load_snapshot() })
+            .await;
+        match result {
+            Ok(snapshot) => {
+                notes
+                    .update(cx, |store, cx| {
+                        store.set_all(snapshot.notes, snapshot.folders, cx)
+                    })
+                    .ok();
+            }
+            Err(err) => {
+                toasts
+                    .update(cx, |toasts, cx| {
+                        toasts.show(format!("Vault error: {err}"), cx)
+                    })
+                    .ok();
+            }
+        }
+    })
+    .detach();
 }
 
 fn main() {
@@ -34,6 +69,12 @@ fn main() {
         ));
         keymap::init(cx);
 
+        // Entities start EMPTY — the first frame renders the shell with
+        // empty state and data streams in reactively.
+        let notes = cx.new(|_| NotesStore::new());
+        let toasts = cx.new(|_| ToastState::new());
+        let dialogs = cx.new(|_| DialogState::new());
+
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         cx.open_window(
             WindowOptions {
@@ -44,14 +85,19 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |window, cx| {
-                cx.set_global(Theme::resolve(ThemeMode::Auto, window.appearance()));
-                let workspace = cx.new(|cx| Workspace::new(cx));
-                workspace.update(cx, |ws, cx| ws.focus_scratch_editor(window, cx));
-                workspace
+            {
+                let notes = notes.clone();
+                let toasts = toasts.clone();
+                let dialogs = dialogs.clone();
+                move |window, cx| {
+                    cx.set_global(Theme::resolve(ThemeMode::Auto, window.appearance()));
+                    cx.new(|cx| Workspace::new(notes, toasts, dialogs, cx))
+                }
             },
         )
         .expect("failed to open window");
+
+        boot_vault_scan(notes, toasts, cx);
         cx.activate(true);
     });
 }
