@@ -197,7 +197,7 @@ pub fn max_complexity() -> Option<u32> {
 
 // ── Movement driver ──
 
-use futo_notes_editor::headless::{HeadlessEditor, Move};
+use futo_notes_editor::headless::{DecoSpan, HeadlessEditor, Move};
 
 fn to_move(mv: CursorMove) -> Move {
     match mv {
@@ -210,25 +210,53 @@ fn to_move(mv: CursorMove) -> Move {
     }
 }
 
-/// Until the decoration engine lands (M-E2+), only cases whose rendering is
-/// decoration-independent can run: no block constructs, no inline markers.
-fn is_plain_markdown(markdown: &str) -> bool {
-    let block_prefixes = ["#", "-", "*", "+", ">", "`", "~", "|", "!["];
-    for line in markdown.lines() {
-        let trimmed = line.trim_start();
-        if block_prefixes.iter().any(|p| trimmed.starts_with(p)) {
+/// One line consisting only of `#tag` tokens (the TS `TAG_LINE_RE`) — a
+/// header tag block opener, whose hiding is M-E3.
+fn is_tag_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.split_whitespace().all(|tok| {
+        let Some(name) = tok.strip_prefix('#') else {
+            return false;
+        };
+        let mut chars = name.chars();
+        matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+            && name.len() <= 50
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    })
+}
+
+/// Movement cases run when the markdown uses only constructs the M-E2
+/// engine renders: plain text, headings, emphasis/strong/strike, inline +
+/// fenced code, wikilinks. Lists, quotes, tables, links, images, HTML and
+/// header tag blocks keep their cases skipped until their milestone.
+/// (A bare `---`/`***` line renders as a paragraph rather than an HR
+/// widget; that only affects lines the enabled cases never move onto.)
+fn movement_supported(markdown: &str) -> bool {
+    for (ix, line) in markdown.lines().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with('>') || t.starts_with('|') || t.starts_with("![") {
             return false;
         }
-        // Ordered-list prefix: digits followed by '.' or ')'.
-        let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
-        if !digits.is_empty() {
-            let rest = &trimmed[digits.len()..];
-            if rest.starts_with('.') || rest.starts_with(')') {
-                return false;
+        if let Some(rest) = t.strip_prefix(['-', '*', '+']) {
+            if rest.starts_with(' ') {
+                return false; // bullet list / task
             }
         }
+        let digits: String = t.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            let rest = &t[digits.len()..];
+            if rest.starts_with('.') || rest.starts_with(')') {
+                return false; // ordered list
+            }
+        }
+        if ix == 0 && is_tag_line(line) {
+            return false; // header tag block
+        }
     }
-    !markdown.contains(['*', '_', '~', '[', ']', '`', '#', '<'])
+    !markdown.contains("](") && !markdown.contains('<')
 }
 
 fn run_movement_case(case: &SpecCase) -> Result<(), String> {
@@ -337,18 +365,168 @@ fn corpus_loads_completely() {
     }
 }
 
-/// M-E1 gate: movement cases over PLAIN text (no decorations involved) pass
-/// through the real motion engine. The full corpus unlocks per milestone as
-/// the decoration layers land.
+// ── Static-case driver (decorations / visible text) ──
+
+/// Categories whose static cases are gated green. Everything else stays
+/// skipped (counted) until its milestone: M-E3 = 04-06, 08, 09, 13, 14;
+/// M-E4 = all.
+const STATIC_CATEGORIES: &[&str] = &["01-headings", "02-emphasis", "03-code"];
+
+fn category(path: &Path) -> &str {
+    path.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+}
+
+fn run_static_case(case: &SpecCase) -> Result<(), String> {
+    let err = |msg: String| Err(format!("case {:?}: {msg}", case.name));
+
+    let mut ed = HeadlessEditor::new(&case.markdown);
+    match case.cursor {
+        Some(Some(pos)) => ed.set_cursor(pos.line, pos.ch),
+        // `cursor: null` blurs; the Playwright runner rejects an absent
+        // cursor on static cases, so treat absence as blurred too.
+        _ => ed.blur(),
+    }
+    let expect = case.expect.as_ref().expect("static case has expect");
+
+    if let Some(expectations) = &expect.decorations {
+        let all = ed.decorations();
+        for exp in expectations {
+            let want: Vec<&str> = exp.class.split_whitespace().collect();
+            let matches: Vec<&DecoSpan> = all
+                .iter()
+                .filter(|d| {
+                    let have: std::collections::HashSet<&str> =
+                        d.class.split_whitespace().collect();
+                    want.iter().all(|c| have.contains(c))
+                })
+                .collect();
+            if let Some(count) = exp.count {
+                if matches.len() != count {
+                    return err(format!(
+                        "{:?} count {} != expected {count}",
+                        exp.class,
+                        matches.len()
+                    ));
+                }
+                if count == 0 {
+                    continue;
+                }
+            }
+            if let Some(text) = &exp.text {
+                if !matches.iter().any(|d| d.text.trim() == text) {
+                    return err(format!(
+                        "{:?} has no element with text {text:?} (got {:?})",
+                        exp.class,
+                        matches.iter().map(|d| &d.text).collect::<Vec<_>>()
+                    ));
+                }
+            }
+            if let Some(attrs) = &exp.attrs {
+                let Some(first) = matches.first() else {
+                    return err(format!("{:?} matched no elements for attrs", exp.class));
+                };
+                for (key, value) in attrs {
+                    if first.attrs.get(key) != Some(value) {
+                        return err(format!(
+                            "{:?} first element attr {key:?} = {:?}, expected {value:?}",
+                            exp.class,
+                            first.attrs.get(key)
+                        ));
+                    }
+                }
+            }
+            // Bare class expectation: require presence. (Stricter than the
+            // Playwright runner, which asserts nothing without count/text/
+            // attrs — presence is the fixture's evident intent.)
+            if exp.count.is_none() && exp.text.is_none() && exp.attrs.is_none() {
+                if matches.is_empty() {
+                    return err(format!("{:?} matched no elements", exp.class));
+                }
+            }
+        }
+    }
+
+    let visible = ed.visible_text();
+    if let Some(expected) = &expect.visible_text {
+        let normalized = visible
+            .split('\n')
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n");
+        if normalized.trim() != expected.trim() {
+            return err(format!(
+                "visible text {:?} != expected {:?}",
+                normalized.trim(),
+                expected.trim()
+            ));
+        }
+    }
+    if let Some(sub) = &expect.visible_text_contains {
+        if !visible.contains(sub.as_str()) {
+            return err(format!("visible text missing {sub:?} (got {visible:?})"));
+        }
+    }
+    if let Some(sub) = &expect.visible_text_excludes {
+        if visible.contains(sub.as_str()) {
+            return err(format!("visible text contains {sub:?}"));
+        }
+    }
+    // widgets / tags / header_tag_block / chunk_count: later categories.
+    Ok(())
+}
+
+/// M-E2 gate: every static case in categories 01–03 passes; the rest are
+/// counted as skipped.
 #[test]
-fn movement_cases_plain_subset() {
+fn static_cases_enabled_categories() {
+    let cases = load_spec_cases();
+    let mut ran_by_cat: std::collections::BTreeMap<&str, usize> = Default::default();
+    let mut skipped = 0;
+    let mut failures = Vec::new();
+    for (path, case) in &cases {
+        if case.expect.is_none() || case.moves.is_some() {
+            continue;
+        }
+        let cat = category(path);
+        if !STATIC_CATEGORIES.contains(&cat) {
+            skipped += 1;
+            continue;
+        }
+        *ran_by_cat.entry(cat).or_default() += 1;
+        if let Err(msg) = run_static_case(case) {
+            failures.push(format!("[{cat}] {msg}"));
+        }
+    }
+    for (cat, n) in &ran_by_cat {
+        println!("static {cat}: {n} cases");
+    }
+    println!("static skipped (later milestones): {skipped}");
+    assert!(
+        failures.is_empty(),
+        "{} static cases failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// Movement cases over the constructs the M-E2 engine supports (plain
+/// text + headings/emphasis/code/wikilinks — includes the cat-10 reveal
+/// motion cases) run through the real motion engine over the DECORATED
+/// display. The rest unlock per milestone.
+#[test]
+fn movement_cases_supported_subset() {
     let cases = load_spec_cases();
     let mut ran = 0;
+    let mut skipped = 0;
     let mut failures = Vec::new();
-    for (_, case) in cases
-        .iter()
-        .filter(|(_, c)| c.moves.is_some() && is_plain_markdown(&c.markdown))
-    {
+    for (_, case) in cases.iter().filter(|(_, c)| c.moves.is_some()) {
+        if !movement_supported(&case.markdown) {
+            skipped += 1;
+            continue;
+        }
         ran += 1;
         if let Err(msg) = run_movement_case(case) {
             failures.push(msg);
@@ -356,11 +534,11 @@ fn movement_cases_plain_subset() {
     }
     assert!(
         failures.is_empty(),
-        "{} of {ran} plain movement cases failed:\n{}",
+        "{} of {ran} movement cases failed:\n{}",
         failures.len(),
         failures.join("\n")
     );
-    println!("plain movement subset: {ran} cases ran");
+    println!("movement subset: {ran} ran, {skipped} skipped (later milestones)");
 }
 
 #[test]

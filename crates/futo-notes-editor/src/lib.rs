@@ -5,11 +5,13 @@
 //! fixture harness drives the pure layers headlessly; gpui renders them.
 
 pub mod buffer;
+pub mod decor;
 pub mod display;
 pub mod editor;
 pub mod element;
 pub mod headless;
 pub mod history;
 pub mod motion;
+pub mod parse;
 
 pub use editor::{EditorEvent, EditorStyle, MarkdownEditor};

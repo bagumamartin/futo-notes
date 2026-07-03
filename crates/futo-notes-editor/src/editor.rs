@@ -11,16 +11,19 @@ use std::time::{Duration, Instant};
 use gpui::{
     actions, div, prelude::*, px, App, Bounds, ClipboardItem, Context, CursorStyle,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, Font, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent, SharedString, UTF16Selection,
-    Window, WrappedLine,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollWheelEvent, UTF16Selection, Window,
+    WrappedLine,
 };
 
 use crate::buffer::{Buffer, ChangeSet, EditSource};
+use crate::decor::reveal::{RevealState, SelectionRange};
+use crate::decor::LineStyle;
 use crate::display::map::DisplayMap;
-use crate::display::wrap::TextLayout;
+use crate::display::{DisplayLine, MapBias};
 use crate::element::EditorElement;
 use crate::history::History;
 use crate::motion::{self, CursorState, VerticalDir};
+use crate::parse::block::BlockMap;
 
 actions!(
     editor,
@@ -83,6 +86,70 @@ impl EditorStyle {
             caret_color: gpui::hsla(0.08, 0.9, 0.55, 1.0),
         }
     }
+
+    // Heading metrics from src/styles/markdown.css (.cm-md-h*-line rules);
+    // the CSS is ground truth where docs disagree. Methods rather than
+    // fields: the shell constructs EditorStyle with an exhaustive struct
+    // literal, so new fields would break it.
+
+    pub fn heading_font_size(level: u8) -> Pixels {
+        match level {
+            1 => px(28.),
+            2 => px(23.),
+            3 => px(20.),
+            4 => px(18.),
+            5 => px(16.),
+            _ => px(14.),
+        }
+    }
+
+    pub fn heading_line_height(level: u8) -> Pixels {
+        let ratio = match level {
+            1 => 1.1,
+            2 => 1.15,
+            3 => 1.2,
+            4 => 1.25,
+            5 => 1.3,
+            _ => 1.4,
+        };
+        Self::heading_font_size(level) * ratio
+    }
+
+    pub fn font_size_for(&self, line_style: Option<&LineStyle>) -> Pixels {
+        match line_style {
+            Some(LineStyle::Heading(level)) => Self::heading_font_size(*level),
+            _ => self.font_size,
+        }
+    }
+
+    pub fn line_height_for(&self, line_style: Option<&LineStyle>) -> Pixels {
+        match line_style {
+            Some(LineStyle::Heading(level)) => Self::heading_line_height(*level),
+            _ => self.line_height,
+        }
+    }
+
+    pub fn code_font(&self) -> Font {
+        let mut font = self.font.clone();
+        font.family = "Menlo".into();
+        font
+    }
+
+    /// Dimmed color for revealed syntax markers (`#`, `**`, backticks).
+    pub fn marker_color(&self) -> gpui::Hsla {
+        gpui::Hsla {
+            a: self.text_color.a * 0.45,
+            ..self.text_color
+        }
+    }
+
+    /// Subtle background behind inline code and code-block lines.
+    pub fn code_background(&self) -> gpui::Hsla {
+        gpui::Hsla {
+            a: 0.07,
+            ..self.text_color
+        }
+    }
 }
 
 /// Per-frame layout the element hands back for mouse/IME hit-testing.
@@ -100,7 +167,12 @@ pub(crate) struct FrameLine {
     pub doc_line: usize,
     /// y of this line's first row, in content coordinates (scroll-independent).
     pub y: Pixels,
+    /// Shaped DISPLAY text (post-conceal); indices into it are display
+    /// offsets — map through `display` to reach doc offsets.
     pub wrapped: WrappedLine,
+    pub display: DisplayLine,
+    /// Row height for this line (headings render taller than body text).
+    pub line_height: Pixels,
 }
 
 pub struct MarkdownEditor {
@@ -248,6 +320,18 @@ impl MarkdownEditor {
 
     // ── Keyboard actions ──
 
+    pub(crate) fn reveal_state(&self, focused: bool) -> RevealState {
+        let (start, end) = self.ordered_selection();
+        RevealState {
+            has_focus: focused,
+            ranges: vec![SelectionRange {
+                from: start,
+                to: end,
+            }],
+            ..Default::default()
+        }
+    }
+
     fn with_map<R>(
         &self,
         window: &Window,
@@ -258,7 +342,9 @@ impl MarkdownEditor {
             .wrap_width
             .map(f32::from)
             .unwrap_or(f32::INFINITY);
-        let map = DisplayMap::new(&self.buffer, &layout, wrap);
+        let blocks = BlockMap::build(&self.buffer);
+        let reveal = self.reveal_state(self.focus_handle.is_focused(window));
+        let map = DisplayMap::decorated(&self.buffer, &layout, wrap, &blocks, reveal);
         f(&map)
     }
 
@@ -452,15 +538,18 @@ impl MarkdownEditor {
         }
         for line in &frame.lines {
             let rows = line.wrapped.wrap_boundaries().len() + 1;
-            let height = frame.line_height * rows as f32;
+            let height = line.line_height * rows as f32;
             if y < line.y + height {
                 let local = gpui::point(x.max(px(0.)), y - line.y);
-                let ix = match line.wrapped.closest_index_for_position(local, frame.line_height)
+                let ix = match line.wrapped.closest_index_for_position(local, line.line_height)
                 {
                     Ok(ix) | Err(ix) => ix,
                 };
+                // `ix` is a display offset; clicks never land inside
+                // concealed ranges (atomic-range snap in the display map).
+                let doc_local = line.display.doc_for_display(ix);
                 return self.buffer.line_start_byte(line.doc_line)
-                    + ix.min(self.buffer.line_text(line.doc_line).len());
+                    + doc_local.min(self.buffer.line_text(line.doc_line).len());
             }
         }
         // Below the last visible line.
@@ -651,16 +740,17 @@ impl EntityInputHandler for MarkdownEditor {
         let line_ix = self.buffer.byte_to_line(range.start);
         let frame_line = frame.lines.iter().find(|l| l.doc_line == line_ix)?;
         let local = range.start - self.buffer.line_start_byte(line_ix);
+        let display = frame_line.display.display_for_doc(local, MapBias::Start);
         let pos = frame_line
             .wrapped
-            .position_for_index(local, frame.line_height)?;
+            .position_for_index(display, frame_line.line_height)?;
         let origin = gpui::point(
             element_bounds.left() + pos.x,
             element_bounds.top() + frame_line.y - frame.scroll_top + pos.y,
         );
         Some(Bounds::new(
             origin,
-            gpui::size(px(2.), frame.line_height),
+            gpui::size(px(2.), frame_line.line_height),
         ))
     }
 

@@ -1,13 +1,21 @@
 //! DisplayMap: the buffer seen through the display layer. Answers "where
 //! does doc offset X render" and "what doc offset is at (line, row, x)".
 //!
-//! M-E1 builds plain (undecorated) lines; the decoration engine replaces
-//! [`DisplayMap::build_line`]'s body in M-E2 without changing this API. No
-//! caching here — render-side caches key off `(buffer.revision, wrap_width)`.
+//! With a decoration source attached ([`DisplayMap::decorated`]) each line
+//! is built through the decoration layer: concealed markers collapse,
+//! widget substitutions replace their source, and styled spans come out in
+//! DISPLAY coordinates for the harness and the element to read. Without
+//! one, lines are plain (M-E1 behavior, still used by plain-text tests).
+//! No caching here — decorations are recomputed per query; render-side
+//! caches key off `(buffer.revision, wrap_width)`.
 
 use super::wrap::TextLayout;
-use super::{DisplayLine, MapBias};
+use super::{DisplayLine, MapBias, SegKind, Segment};
 use crate::buffer::Buffer;
+use crate::decor::reveal::RevealState;
+use crate::decor::{line_decorations, LineDecor, LineStyle, StyleKind, WidgetKind};
+use crate::parse::block::BlockMap;
+use std::ops::Range;
 
 /// A position in display space: doc line, visual row within it, x within
 /// the row (units per the [`TextLayout`] in use).
@@ -18,10 +26,112 @@ pub struct RowPoint {
     pub x: f32,
 }
 
+/// One styled interval of a display line, in display byte offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplaySpan {
+    pub range: Range<usize>,
+    pub styles: Vec<StyleKind>,
+    pub attrs: Vec<(String, String)>,
+}
+
+/// A widget substitution of a display line, in display byte offsets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayWidget {
+    pub range: Range<usize>,
+    pub kind: WidgetKind,
+}
+
+/// A display line plus its style outputs — what the fixture harness and
+/// the editor element consume.
+#[derive(Debug, Clone)]
+pub struct RenderedLine {
+    pub display: DisplayLine,
+    pub line_style: Option<LineStyle>,
+    pub spans: Vec<DisplaySpan>,
+    pub widgets: Vec<DisplayWidget>,
+}
+
+pub struct DecorSource<'a> {
+    pub blocks: &'a BlockMap,
+    pub reveal: RevealState,
+}
+
 pub struct DisplayMap<'a> {
     pub buffer: &'a Buffer,
     pub layout: &'a dyn TextLayout,
     pub wrap_width: f32,
+    decor: Option<DecorSource<'a>>,
+}
+
+/// Build `(display_text, segments)` for one line from its decorations.
+/// Shared by the headless path (rows from a [`TextLayout`]) and the gpui
+/// element (rows from real shaping).
+pub fn compose_display(text: &str, decor: &LineDecor) -> (String, Vec<Segment>) {
+    let mut replaced: Vec<(Range<usize>, Option<&str>)> = decor
+        .conceals
+        .iter()
+        .map(|r| (r.clone(), None))
+        .chain(
+            decor
+                .widgets
+                .iter()
+                .map(|(r, w)| (r.clone(), Some(w.display_text()))),
+        )
+        .collect();
+    if replaced.is_empty() {
+        let len = text.len();
+        return (
+            text.to_string(),
+            vec![Segment {
+                doc: 0..len,
+                display: 0..len,
+                kind: SegKind::Verbatim,
+            }],
+        );
+    }
+    replaced.sort_by_key(|(r, _)| r.start);
+
+    let mut segments = Vec::new();
+    let mut out = String::new();
+    let mut pos = 0usize;
+    for (r, label) in replaced {
+        let start = r.start.max(pos).min(text.len());
+        let end = r.end.max(start).min(text.len());
+        if start > pos {
+            segments.push(Segment {
+                doc: pos..start,
+                display: out.len()..out.len() + (start - pos),
+                kind: SegKind::Verbatim,
+            });
+            out.push_str(&text[pos..start]);
+        }
+        match label {
+            None => segments.push(Segment {
+                doc: start..end,
+                display: out.len()..out.len(),
+                kind: SegKind::Concealed,
+            }),
+            Some(l) => {
+                let s = out.len();
+                out.push_str(l);
+                segments.push(Segment {
+                    doc: start..end,
+                    display: s..out.len(),
+                    kind: SegKind::Substituted,
+                });
+            }
+        }
+        pos = end;
+    }
+    if pos < text.len() {
+        segments.push(Segment {
+            doc: pos..text.len(),
+            display: out.len()..out.len() + (text.len() - pos),
+            kind: SegKind::Verbatim,
+        });
+        out.push_str(&text[pos..]);
+    }
+    (out, segments)
 }
 
 impl<'a> DisplayMap<'a> {
@@ -30,14 +140,77 @@ impl<'a> DisplayMap<'a> {
             buffer,
             layout,
             wrap_width,
+            decor: None,
         }
     }
 
-    /// Build the display line for `line`. Plain in M-E1; decorated in M-E2+.
-    pub fn build_line(&self, line: usize) -> DisplayLine {
+    pub fn decorated(
+        buffer: &'a Buffer,
+        layout: &'a dyn TextLayout,
+        wrap_width: f32,
+        blocks: &'a BlockMap,
+        reveal: RevealState,
+    ) -> Self {
+        DisplayMap {
+            buffer,
+            layout,
+            wrap_width,
+            decor: Some(DecorSource { blocks, reveal }),
+        }
+    }
+
+    /// Build the display line for `line` with its style outputs.
+    pub fn render_line(&self, line: usize) -> RenderedLine {
         let text = self.buffer.line_text(line);
-        let rows = self.layout.wrap(&text, self.wrap_width);
-        DisplayLine::plain(line, text, rows)
+        let Some(decor) = &self.decor else {
+            let rows = self.layout.wrap(&text, self.wrap_width);
+            return RenderedLine {
+                display: DisplayLine::plain(line, text, rows),
+                line_style: None,
+                spans: Vec::new(),
+                widgets: Vec::new(),
+            };
+        };
+
+        let ld = line_decorations(self.buffer, decor.blocks, line, &decor.reveal);
+        let (display_text, segments) = compose_display(&text, &ld);
+        let rows = self.layout.wrap(&display_text, self.wrap_width);
+        let display = DisplayLine {
+            doc_line: line,
+            display_text,
+            segments,
+            rows,
+        };
+        let spans = ld
+            .spans
+            .iter()
+            .map(|s| DisplaySpan {
+                range: display.display_for_doc(s.range.start, MapBias::Start)
+                    ..display.display_for_doc(s.range.end, MapBias::End),
+                styles: s.styles.clone(),
+                attrs: s.attrs.clone(),
+            })
+            .collect();
+        let widgets = ld
+            .widgets
+            .iter()
+            .map(|(r, w)| DisplayWidget {
+                range: display.display_for_doc(r.start, MapBias::Start)
+                    ..display.display_for_doc(r.end, MapBias::End),
+                kind: w.clone(),
+            })
+            .collect();
+        RenderedLine {
+            display,
+            line_style: ld.line_style,
+            spans,
+            widgets,
+        }
+    }
+
+    /// Build the display line for `line` (offset mapping + rows only).
+    pub fn build_line(&self, line: usize) -> DisplayLine {
+        self.render_line(line).display
     }
 
     pub fn line_count(&self) -> usize {
@@ -110,5 +283,45 @@ mod tests {
         let buf = Buffer::new("ab");
         let map = DisplayMap::new(&buf, &MonoLayout, 80.0);
         assert_eq!(map.offset_for_point(9, 9, 99.0), 2);
+    }
+
+    #[test]
+    fn decorated_line_conceals_heading_marker() {
+        let buf = Buffer::new("# Hello");
+        let blocks = BlockMap::build(&buf);
+        let map = DisplayMap::decorated(
+            &buf,
+            &MonoLayout,
+            80.0,
+            &blocks,
+            RevealState::blurred(),
+        );
+        let rl = map.render_line(0);
+        assert_eq!(rl.display.display_text, "Hello");
+        assert_eq!(rl.line_style, Some(LineStyle::Heading(1)));
+        assert_eq!(rl.spans.len(), 1);
+        assert_eq!(rl.spans[0].range, 0..5); // display coords
+
+        // Caret inside the concealed marker maps to display 0.
+        assert_eq!(rl.display.display_for_doc(1, MapBias::Start), 0);
+        assert_eq!(rl.display.doc_for_display(0), 2);
+    }
+
+    #[test]
+    fn decorated_lang_fence_substitutes_label() {
+        let buf = Buffer::new("```ruby\nx\n```");
+        let blocks = BlockMap::build(&buf);
+        let map = DisplayMap::decorated(
+            &buf,
+            &MonoLayout,
+            80.0,
+            &blocks,
+            RevealState::blurred(),
+        );
+        let rl = map.render_line(0);
+        assert_eq!(rl.display.display_text, "Ruby");
+        assert_eq!(rl.widgets.len(), 1);
+        assert_eq!(rl.widgets[0].range, 0..4);
+        assert_eq!(map.render_line(2).display.display_text, "");
     }
 }

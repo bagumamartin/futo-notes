@@ -1,17 +1,30 @@
 //! The editor's custom `gpui::Element`: virtualized per-line layout and
 //! paint, plus [`GpuiLayout`] — the production [`TextLayout`] impl that lets
 //! the pure display/motion layers run over real font metrics.
+//!
+//! Prepaint renders through the decoration layer: concealed markers are
+//! omitted from the shaped display text, styled spans become `TextRun`s
+//! (bold/italic/strikethrough/mono + code background), heading lines get
+//! their CSS font sizes, code-block lines a background quad. Known M-E2
+//! approximation: [`GpuiLayout`] (motion metrics) shapes at the body font
+//! size, so goal-x on a WRAPPED heading line can drift from the painted
+//! rows until the height-map milestone threads per-line styles through it.
 
 use std::ops::Range;
 
 use gpui::{
     fill, point, prelude::*, px, relative, size, App, Bounds, Element, ElementId,
-    ElementInputHandler, Entity, GlobalElementId, LayoutId, PaintQuad, Pixels, SharedString,
-    Style, TextAlign, TextRun, Window, WrappedLine,
+    ElementInputHandler, Entity, FontStyle, FontWeight, GlobalElementId, LayoutId, PaintQuad,
+    Pixels, SharedString, StrikethroughStyle, Style, TextAlign, TextRun, Window, WrappedLine,
 };
 
+use crate::decor::reveal::RevealState;
+use crate::decor::{line_decorations, LineStyle, StyleKind};
+use crate::display::map::compose_display;
 use crate::display::wrap::TextLayout;
+use crate::display::{DisplayLine, MapBias};
 use crate::editor::{EditorStyle, FrameLayout, FrameLine, MarkdownEditor};
+use crate::parse::block::BlockMap;
 
 /// Production text layout: wraps gpui shaping. Units are pixels.
 pub(crate) struct GpuiLayout<'a> {
@@ -101,6 +114,71 @@ fn estimate_rows(char_count: usize, wrap_width: Pixels, font_size: Pixels) -> us
     char_count.div_ceil(cols).max(1)
 }
 
+/// TextRuns covering `display_len` bytes: the base run per line style,
+/// overridden by each styled display interval.
+fn style_runs(
+    style: &EditorStyle,
+    line_style: Option<&LineStyle>,
+    display_len: usize,
+    spans: &[(Range<usize>, Vec<StyleKind>)],
+) -> Vec<TextRun> {
+    let base_font = match line_style {
+        Some(LineStyle::CodeBlock(_)) => style.code_font(),
+        _ => style.font.clone(),
+    };
+    let base = |len: usize| TextRun {
+        len,
+        font: base_font.clone(),
+        color: style.text_color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+
+    let mut runs: Vec<TextRun> = Vec::new();
+    let mut pos = 0usize;
+    for (range, styles) in spans {
+        let (start, end) = (range.start.min(display_len), range.end.min(display_len));
+        if start >= end {
+            continue;
+        }
+        if start > pos {
+            runs.push(base(start - pos));
+        }
+        let mut run = base(end - start);
+        for kind in styles {
+            match kind {
+                StyleKind::HeadingText(_) | StyleKind::Strong => {
+                    run.font.weight = FontWeight::BOLD;
+                }
+                StyleKind::Emphasis => run.font.style = FontStyle::Italic,
+                StyleKind::Strikethrough => {
+                    run.strikethrough = Some(StrikethroughStyle {
+                        thickness: px(1.),
+                        color: Some(run.color),
+                    });
+                }
+                StyleKind::InlineCode => {
+                    run.font = style.code_font();
+                    run.background_color = Some(style.code_background());
+                }
+                StyleKind::Wikilink { .. } => run.color = style.caret_color,
+                kind if kind.is_marker() => run.color = style.marker_color(),
+                _ => {}
+            }
+        }
+        runs.push(run);
+        pos = end;
+    }
+    if pos < display_len {
+        runs.push(base(display_len - pos));
+    }
+    if runs.is_empty() {
+        runs.push(base(0));
+    }
+    runs
+}
+
 pub struct EditorElement {
     editor: Entity<MarkdownEditor>,
 }
@@ -168,7 +246,6 @@ impl Element for EditorElement {
 
         let editor = self.editor.read(cx);
         let style = editor.style.clone();
-        let line_height = style.line_height;
         let scroll_top = editor.scroll_top;
         let viewport = bounds.size.height;
         let line_count = editor.buffer.len_lines();
@@ -176,10 +253,12 @@ impl Element for EditorElement {
         let (sel_start, sel_end) = editor.ordered_selection();
         let focused = editor.focus_handle.is_focused(window);
 
-        let layout = GpuiLayout::new(window, &style);
+        let blocks = BlockMap::build(&editor.buffer);
+        let reveal: RevealState = editor.reveal_state(focused);
 
         // Walk lines with estimated heights until the viewport is filled;
-        // shape only the visible ones (real heights take over from there).
+        // decorate + shape only the visible ones (real heights take over
+        // from there).
         let mut lines: Vec<FrameLine> = Vec::new();
         let mut quads: Vec<PaintQuad> = Vec::new();
         let mut caret: Option<PaintQuad> = None;
@@ -188,26 +267,78 @@ impl Element for EditorElement {
 
         for doc_line in 0..line_count {
             let text = editor.buffer.line_text(doc_line);
-            let est_height =
-                line_height * estimate_rows(text.chars().count(), wrap_width, style.font_size) as f32;
+            let est_height = style.line_height
+                * estimate_rows(text.chars().count(), wrap_width, style.font_size) as f32;
 
             let visible = y + est_height > scroll_top && y < scroll_top + viewport;
             if visible {
-                let wrapped = layout.shape(&text, Some(wrap_width));
-                let rows = row_ranges(&wrapped, text.len());
-                let real_height = line_height * rows.len() as f32;
+                let decor = line_decorations(&editor.buffer, &blocks, doc_line, &reveal);
+                let (display_text, segments) = compose_display(&text, &decor);
+                let font_size = style.font_size_for(decor.line_style.as_ref());
+                let line_height = style.line_height_for(decor.line_style.as_ref());
 
-                // Selection quads for this line.
+                // Map styled spans to display coordinates for TextRuns.
+                let mapping = DisplayLine {
+                    doc_line,
+                    display_text: display_text.clone(),
+                    segments,
+                    rows: Vec::new(),
+                };
+                let display_spans: Vec<(Range<usize>, Vec<StyleKind>)> = decor
+                    .spans
+                    .iter()
+                    .map(|s| {
+                        (
+                            mapping.display_for_doc(s.range.start, MapBias::Start)
+                                ..mapping.display_for_doc(s.range.end, MapBias::End),
+                            s.styles.clone(),
+                        )
+                    })
+                    .collect();
+                let runs = style_runs(
+                    &style,
+                    decor.line_style.as_ref(),
+                    display_text.len(),
+                    &display_spans,
+                );
+
+                let shared: SharedString = display_text.clone().into();
+                let mut shaped = window
+                    .text_system()
+                    .shape_text(shared, font_size, &runs, Some(wrap_width), None)
+                    .expect("shape_text on a single line");
+                let wrapped = shaped.remove(0);
+                let rows = row_ranges(&wrapped, display_text.len());
+                let real_height = line_height * rows.len() as f32;
+                let display = DisplayLine {
+                    rows: rows.clone(),
+                    ..mapping
+                };
+
+                // Code-block lines carry a full-width background.
+                if matches!(decor.line_style, Some(LineStyle::CodeBlock(_))) {
+                    quads.push(fill(
+                        Bounds::new(
+                            point(bounds.left(), bounds.top() + y - scroll_top),
+                            size(bounds.size.width, real_height),
+                        ),
+                        style.code_background(),
+                    ));
+                }
+
+                // Selection quads for this line (doc → display offsets).
                 let line_start = editor.buffer.line_start_byte(doc_line);
                 let line_end = line_start + text.len();
                 if sel_start < sel_end && sel_start < line_end + 1 && sel_end > line_start {
                     let local_start = sel_start.saturating_sub(line_start).min(text.len());
                     let local_end = sel_end.saturating_sub(line_start).min(text.len());
+                    let disp_start = display.display_for_doc(local_start, MapBias::Start);
+                    let disp_end = display.display_for_doc(local_end, MapBias::End);
                     let selects_newline = sel_end > line_end;
                     let ux = |ix: usize| wrapped.unwrapped_layout.x_for_index(ix);
                     for (row_ix, row) in rows.iter().enumerate() {
-                        let s = local_start.max(row.start);
-                        let e = local_end.min(row.end);
+                        let s = disp_start.max(row.start);
+                        let e = disp_end.min(row.end);
                         if s > e || (s == e && !(selects_newline && row_ix == rows.len() - 1)) {
                             continue;
                         }
@@ -232,7 +363,8 @@ impl Element for EditorElement {
                 if focused && sel_anchor == sel_head && sel_head >= line_start && sel_head <= line_end
                 {
                     let local = sel_head - line_start;
-                    if let Some(pos) = wrapped.position_for_index(local, line_height) {
+                    let disp = display.display_for_doc(local, MapBias::Start);
+                    if let Some(pos) = wrapped.position_for_index(disp, line_height) {
                         caret = Some(fill(
                             Bounds::new(
                                 point(
@@ -250,6 +382,8 @@ impl Element for EditorElement {
                     doc_line,
                     y,
                     wrapped,
+                    display,
+                    line_height,
                 });
                 y += real_height;
                 content_height += real_height;
@@ -296,7 +430,7 @@ impl Element for EditorElement {
                 bounds.top() + line.y - prepaint.scroll_top,
             );
             line.wrapped
-                .paint(origin, line_height, TextAlign::Left, None, window, cx)
+                .paint(origin, line.line_height, TextAlign::Left, None, window, cx)
                 .ok();
         }
 

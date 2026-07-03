@@ -1,14 +1,25 @@
-//! Headless editor facade: the pure layers (buffer, display map, motion —
-//! decorations from M-E2) behind one driver the markdown-spec fixture
+//! Headless editor facade: the pure layers (buffer, block map, decorations,
+//! reveal, display map, motion) behind one driver the markdown-spec fixture
 //! harness and unit tests use. No gpui anywhere in this path.
 //!
 //! Wrap width matches the Playwright runner's spirit: the runner pins a
 //! 420px editor; we pin a column budget for the deterministic MonoLayout.
+//!
+//! `decorations()` mirrors what the DOM runner sees: one entry per rendered
+//! element (line elements for line classes, one span per atomic styled
+//! interval, widget elements), with `cm-md-*` class names produced by the
+//! translation table at the bottom of this file — the ONE place native
+//! decoration kinds map to the class names the fixtures assert.
+
+use std::collections::BTreeMap;
 
 use crate::buffer::Buffer;
+use crate::decor::reveal::RevealState;
+use crate::decor::{CodePos, LineStyle, StyleKind, WidgetKind};
 use crate::display::map::DisplayMap;
-use crate::display::wrap::{MonoLayout, TextLayout};
+use crate::display::wrap::MonoLayout;
 use crate::motion::{self, CursorState, VerticalDir};
+use crate::parse::block::BlockMap;
 
 /// Default column budget for fixtures. Chosen so the corpus's
 /// `require_wrapped_start_line` paragraphs wrap (their sentences are
@@ -23,6 +34,15 @@ pub enum Move {
     Right,
     Home,
     End,
+}
+
+/// One rendered element, as the fixture harness asserts it: the class
+/// string, the rendered text, and any attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecoSpan {
+    pub class: String,
+    pub text: String,
+    pub attrs: BTreeMap<String, String>,
 }
 
 pub struct HeadlessEditor {
@@ -48,8 +68,24 @@ impl HeadlessEditor {
         }
     }
 
-    fn map(&self) -> DisplayMap<'_> {
-        DisplayMap::new(&self.buffer, &self.layout, self.wrap_width)
+    fn reveal_state(&self) -> RevealState {
+        if self.focused {
+            RevealState::caret(self.cursor.offset)
+        } else {
+            RevealState::blurred()
+        }
+    }
+
+    fn with_map<R>(&self, f: impl FnOnce(&DisplayMap<'_>) -> R) -> R {
+        let blocks = BlockMap::build(&self.buffer);
+        let map = DisplayMap::decorated(
+            &self.buffer,
+            &self.layout,
+            self.wrap_width,
+            &blocks,
+            self.reveal_state(),
+        );
+        f(&map)
     }
 
     pub fn buffer(&self) -> &Buffer {
@@ -61,7 +97,8 @@ impl HeadlessEditor {
     }
 
     /// Place the cursor at fixture `{line, ch}` (ch clamps to line end —
-    /// the corpus uses ch 999 for "end of line").
+    /// the corpus uses ch 999 for "end of line"). Focuses the editor,
+    /// matching the Playwright runner's `setCursor`.
     pub fn set_cursor(&mut self, line: usize, ch: usize) {
         self.focused = true;
         self.cursor = CursorState::at(self.buffer.line_ch_to_byte(line, ch));
@@ -73,15 +110,14 @@ impl HeadlessEditor {
     }
 
     pub fn apply_move(&mut self, mv: Move) {
-        let map = self.map();
-        self.cursor = match mv {
-            Move::Up => motion::move_vertical(&map, self.cursor, VerticalDir::Up),
-            Move::Down => motion::move_vertical(&map, self.cursor, VerticalDir::Down),
-            Move::Left => motion::move_left(&map, self.cursor),
-            Move::Right => motion::move_right(&map, self.cursor),
-            Move::Home => motion::move_home(&map, self.cursor),
-            Move::End => motion::move_end(&map, self.cursor),
-        };
+        self.cursor = self.with_map(|map| match mv {
+            Move::Up => motion::move_vertical(map, self.cursor, VerticalDir::Up),
+            Move::Down => motion::move_vertical(map, self.cursor, VerticalDir::Down),
+            Move::Left => motion::move_left(map, self.cursor),
+            Move::Right => motion::move_right(map, self.cursor),
+            Move::Home => motion::move_home(map, self.cursor),
+            Move::End => motion::move_end(map, self.cursor),
+        });
     }
 
     pub fn cursor_line_ch(&self) -> (usize, usize) {
@@ -92,28 +128,122 @@ impl HeadlessEditor {
     /// The fixture `vertical: up/down/same` checkpoints compare this across
     /// moves — the headless stand-in for the DOM runner's pixel `top`.
     pub fn visual_row_index(&self) -> usize {
-        let map = self.map();
-        let pt = map.point_for_offset(self.cursor.offset);
-        let mut rows_above = 0;
-        for line in 0..pt.line {
-            rows_above += map.row_count(line);
-        }
-        rows_above + pt.row
+        self.with_map(|map| {
+            let pt = map.point_for_offset(self.cursor.offset);
+            let mut rows_above = 0;
+            for line in 0..pt.line {
+                rows_above += map.row_count(line);
+            }
+            rows_above + pt.row
+        })
     }
 
     pub fn row_count(&self, line: usize) -> usize {
-        self.map().row_count(line)
+        self.with_map(|map| map.row_count(line))
     }
 
     /// Rendered text: display lines joined with newlines, per-line
     /// trailing whitespace trimmed (mirrors the DOM runner's innerText
-    /// normalization). With no decorations yet this is the doc text.
+    /// normalization). Concealed markers are omitted; widget substitutions
+    /// (code language labels) appear as their display text.
     pub fn visible_text(&self) -> String {
-        let map = self.map();
-        (0..map.line_count())
-            .map(|l| map.build_line(l).display_text.trim_end().to_string())
-            .collect::<Vec<_>>()
-            .join("\n")
+        self.with_map(|map| {
+            (0..map.line_count())
+                .map(|l| map.build_line(l).display_text.trim_end().to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+    }
+
+    /// Rendered elements in document order: per line, the line element (when
+    /// it carries a line class), then widgets and styled spans by position —
+    /// the headless equivalent of `querySelectorAll` over the CM6 DOM.
+    pub fn decorations(&self) -> Vec<DecoSpan> {
+        self.with_map(|map| {
+            let mut out = Vec::new();
+            for line in 0..map.line_count() {
+                let rl = map.render_line(line);
+                if let Some(ls) = &rl.line_style {
+                    out.push(DecoSpan {
+                        class: line_style_classes(ls),
+                        text: rl.display.display_text.clone(),
+                        attrs: BTreeMap::new(),
+                    });
+                }
+                for w in &rl.widgets {
+                    out.push(DecoSpan {
+                        class: widget_classes(&w.kind).to_string(),
+                        text: w.kind.display_text().to_string(),
+                        attrs: BTreeMap::new(),
+                    });
+                }
+                for span in &rl.spans {
+                    out.push(DecoSpan {
+                        class: span
+                            .styles
+                            .iter()
+                            .map(style_classes)
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        text: rl.display.display_text[span.range.clone()].to_string(),
+                        attrs: span.attrs.iter().cloned().collect(),
+                    });
+                }
+            }
+            out
+        })
+    }
+}
+
+// ── Translation table: native decoration kinds → cm-md-* class names ──
+// The single source the harness asserts against; keep in lockstep with
+// src/styles/markdown.css and the fixture corpus.
+
+pub fn style_classes(kind: &StyleKind) -> String {
+    match kind {
+        StyleKind::HeadingText(n) => format!("cm-md-h{n}"),
+        StyleKind::HeadingMarker(n) => format!("cm-md-inline-marker cm-md-h{n}-marker"),
+        StyleKind::Emphasis => "cm-md-emphasis".into(),
+        StyleKind::EmphasisMarker => "cm-md-inline-marker cm-md-emphasis-marker".into(),
+        StyleKind::Strong => "cm-md-strong".into(),
+        StyleKind::StrongMarker => "cm-md-inline-marker cm-md-strong-marker".into(),
+        StyleKind::Strikethrough => "cm-md-strikethrough".into(),
+        StyleKind::StrikethroughMarker => {
+            "cm-md-inline-marker cm-md-strikethrough-marker".into()
+        }
+        StyleKind::InlineCode => "cm-md-code".into(),
+        StyleKind::CodeMarker => "cm-md-inline-marker cm-md-code-marker".into(),
+        StyleKind::Wikilink { broken: false } => "cm-md-link cm-md-wikilink".into(),
+        StyleKind::Wikilink { broken: true } => {
+            "cm-md-link cm-md-wikilink cm-md-wikilink-broken".into()
+        }
+    }
+}
+
+pub fn line_style_classes(style: &LineStyle) -> String {
+    match style {
+        LineStyle::Heading(n) => format!("cm-md-h{n}-line"),
+        LineStyle::CodeBlock(pos) => {
+            let suffix = match pos {
+                CodePos::Single => "cm-md-code-block-single",
+                CodePos::First => "cm-md-code-block-first",
+                CodePos::Middle => "cm-md-code-block-middle",
+                CodePos::Last => "cm-md-code-block-last",
+                CodePos::OpeningFence => {
+                    "cm-md-code-block-fence cm-md-code-block-opening-fence"
+                }
+                CodePos::ClosingFence => {
+                    "cm-md-code-block-fence cm-md-code-block-closing-fence"
+                }
+            };
+            format!("cm-md-code-block {suffix}")
+        }
+    }
+}
+
+pub fn widget_classes(kind: &WidgetKind) -> &'static str {
+    match kind {
+        WidgetKind::CodeLangLabel(_) => "cm-md-code-lang-label",
     }
 }
 
@@ -153,5 +283,49 @@ mod tests {
         let mut ed = HeadlessEditor::new("short");
         ed.set_cursor(0, 999);
         assert_eq!(ed.cursor_line_ch(), (0, 5));
+    }
+
+    #[test]
+    fn blurred_heading_hides_marker_in_visible_text() {
+        let mut ed = HeadlessEditor::new("# Hello World");
+        ed.blur();
+        assert_eq!(ed.visible_text(), "Hello World");
+        let decos = ed.decorations();
+        let h1: Vec<_> = decos.iter().filter(|d| d.class == "cm-md-h1").collect();
+        assert_eq!(h1.len(), 1);
+        assert_eq!(h1[0].text, "Hello World");
+        assert_eq!(h1[0].attrs.get("data-heading-level").unwrap(), "1");
+    }
+
+    #[test]
+    fn caret_reveals_only_its_own_construct() {
+        let mut ed = HeadlessEditor::new("# One\n# Two");
+        ed.set_cursor(0, 3);
+        let text = ed.visible_text();
+        assert!(text.contains("# One"));
+        assert!(!text.contains("# Two"));
+    }
+
+    #[test]
+    fn fence_lang_label_and_line_classes() {
+        let mut ed = HeadlessEditor::new("```ruby\nx = 1\n```");
+        ed.blur();
+        assert_eq!(ed.visible_text(), "Ruby\nx = 1\n");
+        let decos = ed.decorations();
+        let blocks = decos
+            .iter()
+            .filter(|d| d.class.split_whitespace().any(|c| c == "cm-md-code-block"))
+            .count();
+        assert_eq!(blocks, 3);
+        assert!(decos.iter().any(|d| d.class == "cm-md-code-lang-label" && d.text == "Ruby"));
+    }
+
+    #[test]
+    fn inline_reveal_is_range_scoped() {
+        let mut ed = HeadlessEditor::new("This is *italic text* here.");
+        ed.set_cursor(0, 12);
+        assert!(ed.visible_text().contains("*italic text*"));
+        ed.set_cursor(0, 0);
+        assert_eq!(ed.visible_text(), "This is italic text here.");
     }
 }
