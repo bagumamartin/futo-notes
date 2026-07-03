@@ -2,6 +2,7 @@
 //! are needed from M0/M-E1 on; the `Workspace` tab shortcuts (tabs.md) landed
 //! in M2.
 
+use crate::ui::search_popup;
 use crate::ui::text_input;
 use crate::ui::workspace as ws;
 use gpui::{App, KeyBinding};
@@ -9,7 +10,23 @@ use gpui::{App, KeyBinding};
 pub fn init(cx: &mut App) {
     bind_text_input(cx);
     bind_workspace(cx);
+    bind_search_popup(cx);
     futo_notes_editor::editor::init(cx);
+}
+
+/// Search-popup shortcuts (docs/spec/search.md §Search UI). Bound under
+/// `"SearchPopup"`, an ancestor of the focused query input's `"TextInput"`
+/// context — so Enter (open) and Escape (close) are handled by the input
+/// itself (via its `Submit`/`Cancel` events), while Up/Down (navigate) and
+/// Cmd/Ctrl+Enter (open in a new tab) fall through to these bindings.
+fn bind_search_popup(cx: &mut App) {
+    const CTX: Option<&str> = Some("SearchPopup");
+    cx.bind_keys([
+        KeyBinding::new("up", search_popup::MoveUp, CTX),
+        KeyBinding::new("down", search_popup::MoveDown, CTX),
+        KeyBinding::new("cmd-enter", search_popup::AcceptNewTab, CTX),
+        KeyBinding::new("ctrl-enter", search_popup::AcceptNewTab, CTX),
+    ]);
 }
 
 /// Workspace-context shortcuts (docs/spec/tabs.md "Keyboard shortcuts"). These

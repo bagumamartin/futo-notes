@@ -18,12 +18,14 @@ use crate::persist::session::SessionEntry;
 use crate::services::{crash, vault};
 use crate::store::dialogs::DialogState;
 use crate::store::notes::{NotesEvent, NotesStore};
+use crate::store::search::SearchController;
 use crate::store::settings::{validate_server_url, SettingsState};
-use crate::store::tabs::{Tabs, TabViewState, TabsState, NEW};
+use crate::store::tabs::{OpenMode, Tabs, TabViewState, TabsState, NEW};
 use crate::store::toasts::ToastState;
 use crate::theme::{apply_theme_mode, Theme, ThemeMode};
 use crate::ui::components::{button, ButtonKind};
 use crate::ui::for_you::for_you_feed;
+use crate::ui::search_popup::{SearchPopup, SearchPopupEvent};
 use crate::ui::sidebar::{Sidebar, SidebarEvent};
 use crate::ui::settings_sheet;
 use crate::ui::tab_strip::render_tab_strip;
@@ -74,6 +76,7 @@ pub struct Workspace {
     sidebar: Entity<Sidebar>,
     editor: Entity<MarkdownEditor>,
     pub tabs: Entity<Tabs>,
+    search_popup: Entity<SearchPopup>,
 
     /// The note id currently materialized in the editor (skip redundant reads).
     loaded_note: Option<String>,
@@ -81,6 +84,9 @@ pub struct Workspace {
     pub drop_target: Option<usize>,
     /// True while dragging the sidebar resize divider.
     resizing_sidebar: bool,
+    /// Set when a modal (the search popup) closes; the next render returns
+    /// focus to the workspace root so tab/editor shortcuts dispatch again.
+    needs_focus_return: bool,
 
     // ── session persistence ──
     vault_root: PathBuf,
@@ -111,12 +117,14 @@ impl Workspace {
         dialogs: Entity<DialogState>,
         settings: Entity<SettingsState>,
         tabs: Entity<Tabs>,
+        search: Entity<SearchController>,
         vault_root: PathBuf,
         cx: &mut Context<Self>,
     ) -> Self {
         let theme = cx.global::<Theme>().clone();
         let editor = cx.new(|cx| MarkdownEditor::new("", editor_style(&theme), cx));
         let sidebar = cx.new(|cx| Sidebar::new(notes.clone(), cx));
+        let search_popup = cx.new(|cx| SearchPopup::new(search.clone(), cx));
 
         cx.subscribe(&sidebar, |this: &mut Self, _, event: &SidebarEvent, cx| match event {
             SidebarEvent::OpenNote {
@@ -129,6 +137,23 @@ impl Workspace {
             SidebarEvent::OpenSettings => this.open_settings(cx),
         })
         .detach();
+
+        // Search popup → open a hit / return focus on close.
+        cx.subscribe(
+            &search_popup,
+            |this: &mut Self, _, event: &SearchPopupEvent, cx| match event {
+                SearchPopupEvent::OpenNote { id, mode } => {
+                    this.open_from_search(id.clone(), *mode, cx)
+                }
+                SearchPopupEvent::Closed => {
+                    this.needs_focus_return = true;
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+        // Re-render so the overlay appears/disappears as the popup toggles.
+        cx.observe(&search_popup, |_, _, cx| cx.notify()).detach();
 
         // Hydrate tabs/session after the first scan lands (needs valid ids).
         cx.subscribe(&notes, |this: &mut Self, _, event: &NotesEvent, cx| {
@@ -158,9 +183,11 @@ impl Workspace {
             sidebar,
             editor,
             tabs,
+            search_popup,
             loaded_note: None,
             drop_target: None,
             resizing_sidebar: false,
+            needs_focus_return: false,
             vault_root,
             vault_key,
             hydration_started: false,
@@ -352,6 +379,13 @@ impl Workspace {
         });
     }
 
+    /// Open a note picked in the search popup with an already-resolved mode.
+    fn open_from_search(&mut self, id: String, mode: OpenMode, cx: &mut Context<Self>) {
+        self.mutate_tabs(cx, move |t| {
+            t.open_note(Some(id), mode);
+        });
+    }
+
     // ── Keyboard action handlers ──
 
     fn on_new_tab(&mut self, _: &NewTab, _: &mut Window, cx: &mut Context<Self>) {
@@ -382,10 +416,15 @@ impl Workspace {
         self.toasts
             .update(cx, |t, cx| t.show("New note coming soon", cx));
     }
-    fn on_open_search(&mut self, _: &OpenSearch, _: &mut Window, cx: &mut Context<Self>) {
-        // Search popup lands in M5.
-        self.toasts
-            .update(cx, |t, cx| t.show("Search coming soon", cx));
+    fn on_open_search(&mut self, _: &OpenSearch, window: &mut Window, cx: &mut Context<Self>) {
+        // Open the popup on first press; a second press while open is a no-op
+        // beyond re-focusing the input (never re-toast / re-open).
+        if !self.search_popup.read(cx).is_open() {
+            self.search_popup.update(cx, |p, cx| p.open(cx));
+        }
+        let popup = self.search_popup.clone();
+        popup.read(cx).focus_input(window, cx);
+        cx.notify();
     }
     fn on_open_settings(&mut self, _: &OpenSettings, _: &mut Window, cx: &mut Context<Self>) {
         self.open_settings(cx);
@@ -836,6 +875,12 @@ impl Workspace {
             overlays.push(settings_sheet::render_crash_dialog(self, cx));
         }
 
+        // Search popup (Cmd/Ctrl+P). Its own render draws the full-screen scrim
+        // + centered panel; a confirm dialog / toast below lands on top.
+        if self.search_popup.read(cx).is_open() {
+            overlays.push(self.search_popup.clone().into_any_element());
+        }
+
         if let Some(dialog) = self.dialogs.read(cx).active_confirm() {
             let title = dialog.title.clone();
             let body = dialog.body.clone();
@@ -939,7 +984,13 @@ impl Focusable for Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A just-closed modal (search popup) left focus on a destroyed element;
+        // return it to the workspace root so tab/editor shortcuts dispatch.
+        if self.needs_focus_return {
+            self.needs_focus_return = false;
+            window.focus(&self.focus_handle);
+        }
         let colors = cx.global::<Theme>().colors;
         let strip = render_tab_strip(self, cx);
         let main = self.render_main_pane(cx);

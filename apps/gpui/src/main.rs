@@ -18,8 +18,8 @@ use gpui::{
 };
 use std::path::PathBuf;
 use store::{
-    dialogs::DialogState, notes::NotesStore, settings::SettingsState, tabs::Tabs,
-    toasts::ToastState,
+    dialogs::DialogState, notes::NotesStore, search::SearchController, settings::SettingsState,
+    tabs::Tabs, toasts::ToastState,
 };
 use theme::{Theme, ThemeMode};
 use ui::workspace::Workspace;
@@ -140,6 +140,9 @@ fn main() {
         let toasts = cx.new(|_| ToastState::new());
         let dialogs = cx.new(|_| DialogState::new());
         let tabs = cx.new(|_| Tabs::new());
+        // Search coordinator (BM25). The engine boots in the background AFTER
+        // first render (see below); the controller renders empty until then.
+        let search = cx.new(|_| SearchController::new(notes.clone()));
 
         // The vault key for session persistence. Resolved once here (creating
         // the dir) so the window callback and background hydration agree; a
@@ -171,11 +174,14 @@ fn main() {
                     let dialogs = dialogs.clone();
                     let settings = settings.clone();
                     let tabs = tabs.clone();
+                    let search = search.clone();
                     let vault_root = vault_root.clone();
                     move |window, cx| {
                         cx.set_global(Theme::resolve(ThemeMode::Auto, window.appearance()));
                         let workspace = cx.new(|cx| {
-                            Workspace::new(notes, toasts, dialogs, settings, tabs, vault_root, cx)
+                            Workspace::new(
+                                notes, toasts, dialogs, settings, tabs, search, vault_root, cx,
+                            )
                         });
                         // Focus the workspace root so its key context (tab
                         // shortcuts etc.) dispatches before any click lands.
@@ -188,7 +194,10 @@ fn main() {
             .expect("failed to open window");
 
         boot_vault_scan(notes, toasts, cx);
-        boot_app_state(settings, window, vault_root, cx);
+        boot_app_state(settings, window, vault_root.clone(), cx);
+        // Boot the BM25 engine (opens the Tantivy index on the background
+        // executor) and wire its readiness into the search controller.
+        services::search::start(search, vault_root, cx);
         cx.activate(true);
     });
 }
