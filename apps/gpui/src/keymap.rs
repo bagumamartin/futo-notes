@@ -6,6 +6,7 @@ use gpui::{App, KeyBinding};
 
 pub fn init(cx: &mut App) {
     bind_text_input(cx);
+    futo_notes_editor::editor::init(cx);
 }
 
 fn bind_text_input(cx: &mut App) {

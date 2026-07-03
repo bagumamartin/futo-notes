@@ -195,6 +195,121 @@ pub fn max_complexity() -> Option<u32> {
     std::env::var("SPEC_MAX_COMPLEXITY").ok()?.parse().ok()
 }
 
+// ── Movement driver ──
+
+use futo_notes_editor::headless::{HeadlessEditor, Move};
+
+fn to_move(mv: CursorMove) -> Move {
+    match mv {
+        CursorMove::ArrowUp => Move::Up,
+        CursorMove::ArrowDown => Move::Down,
+        CursorMove::ArrowLeft => Move::Left,
+        CursorMove::ArrowRight => Move::Right,
+        CursorMove::Home => Move::Home,
+        CursorMove::End => Move::End,
+    }
+}
+
+/// Until the decoration engine lands (M-E2+), only cases whose rendering is
+/// decoration-independent can run: no block constructs, no inline markers.
+fn is_plain_markdown(markdown: &str) -> bool {
+    let block_prefixes = ["#", "-", "*", "+", ">", "`", "~", "|", "!["];
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        if block_prefixes.iter().any(|p| trimmed.starts_with(p)) {
+            return false;
+        }
+        // Ordered-list prefix: digits followed by '.' or ')'.
+        let digits: String = trimmed.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            let rest = &trimmed[digits.len()..];
+            if rest.starts_with('.') || rest.starts_with(')') {
+                return false;
+            }
+        }
+    }
+    !markdown.contains(['*', '_', '~', '[', ']', '`', '#', '<'])
+}
+
+fn run_movement_case(case: &SpecCase) -> Result<(), String> {
+    let err = |msg: String| Err(format!("case {:?}: {msg}", case.name));
+
+    let mut ed = HeadlessEditor::new(&case.markdown);
+    let start = case
+        .start_cursor
+        .ok_or_else(|| format!("case {:?}: movement case without start_cursor", case.name))?;
+
+    if case.require_wrapped_start_line == Some(true) && ed.row_count(start.line) < 2 {
+        return err(format!(
+            "start line {} does not wrap at the fixture wrap width",
+            start.line
+        ));
+    }
+
+    ed.set_cursor(start.line, start.ch);
+    let mut prev_row = ed.visual_row_index();
+    let moves = case.moves.clone().unwrap_or_default();
+    let checkpoints = case.checkpoints.clone().unwrap_or_default();
+
+    for (ix, mv) in moves.iter().enumerate() {
+        ed.apply_move(to_move(*mv));
+        let row = ed.visual_row_index();
+        let (line, ch) = ed.cursor_line_ch();
+        for cp in checkpoints.iter().filter(|cp| cp.after == ix + 1) {
+            if line != cp.line {
+                return err(format!(
+                    "after move {}: line {line} != expected {}",
+                    ix + 1,
+                    cp.line
+                ));
+            }
+            if let Some(want_ch) = cp.ch {
+                if ch != want_ch {
+                    return err(format!("after move {}: ch {ch} != expected {want_ch}", ix + 1));
+                }
+            }
+            let ok = match cp.vertical {
+                Some(CursorVerticalDirection::Up) => row < prev_row,
+                Some(CursorVerticalDirection::Down) => row > prev_row,
+                Some(CursorVerticalDirection::Same) => row == prev_row,
+                None => true,
+            };
+            if !ok {
+                return err(format!(
+                    "after move {}: vertical {:?} violated (row {prev_row} → {row})",
+                    ix + 1,
+                    cp.vertical
+                ));
+            }
+            let visible = ed.visible_text();
+            if let Some(sub) = &cp.visible_text_contains {
+                if !visible.contains(sub.as_str()) {
+                    return err(format!("after move {}: visible text missing {sub:?}", ix + 1));
+                }
+            }
+            if let Some(sub) = &cp.visible_text_excludes {
+                if visible.contains(sub.as_str()) {
+                    return err(format!("after move {}: visible text contains {sub:?}", ix + 1));
+                }
+            }
+        }
+        prev_row = row;
+    }
+
+    if let Some(fin) = &case.expect_final {
+        let (line, ch) = ed.cursor_line_ch();
+        if line != fin.line {
+            return err(format!("final line {line} != expected {}", fin.line));
+        }
+        if let Some(want_ch) = fin.ch {
+            if ch != want_ch {
+                return err(format!("final ch {ch} != expected {want_ch}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 // ── Tests ──
 
 /// The corpus is the contract: every case file deserializes into the schema
@@ -220,6 +335,32 @@ fn corpus_loads_completely() {
             case.name
         );
     }
+}
+
+/// M-E1 gate: movement cases over PLAIN text (no decorations involved) pass
+/// through the real motion engine. The full corpus unlocks per milestone as
+/// the decoration layers land.
+#[test]
+fn movement_cases_plain_subset() {
+    let cases = load_spec_cases();
+    let mut ran = 0;
+    let mut failures = Vec::new();
+    for (_, case) in cases
+        .iter()
+        .filter(|(_, c)| c.moves.is_some() && is_plain_markdown(&c.markdown))
+    {
+        ran += 1;
+        if let Err(msg) = run_movement_case(case) {
+            failures.push(msg);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {ran} plain movement cases failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+    println!("plain movement subset: {ran} cases ran");
 }
 
 #[test]

@@ -46,7 +46,9 @@ fn main() {
             },
             |window, cx| {
                 cx.set_global(Theme::resolve(ThemeMode::Auto, window.appearance()));
-                cx.new(|cx| Workspace::new(cx))
+                let workspace = cx.new(|cx| Workspace::new(cx));
+                workspace.update(cx, |ws, cx| ws.focus_scratch_editor(window, cx));
+                workspace
             },
         )
         .expect("failed to open window");
