@@ -2,6 +2,7 @@ pub mod components;
 pub mod editor_host;
 pub mod folder_picker;
 pub mod for_you;
+pub mod rich_preview;
 pub mod search_popup;
 pub mod settings_sheet;
 pub mod sidebar;

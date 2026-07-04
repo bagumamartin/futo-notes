@@ -509,16 +509,12 @@ impl Sidebar {
                             .text_color(colors.text)
                             .overflow_hidden()
                             .text_ellipsis()
-                            .child(title),
+                            .child(title.clone()),
                     );
                 if !preview.is_empty() {
-                    el = el.child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(colors.muted)
-                            .overflow_hidden()
-                            .child(preview),
-                    );
+                    el = el.child(crate::ui::rich_preview::rich_preview(
+                        &preview, &title, &colors,
+                    ));
                 }
                 el.into_any_element()
             }
