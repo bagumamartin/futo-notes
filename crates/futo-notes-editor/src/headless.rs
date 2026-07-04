@@ -165,8 +165,10 @@ impl HeadlessEditor {
     }
 
     /// Rendered elements in document order: per line, the line element (when
-    /// it carries a line class), then widgets and styled spans by position —
-    /// the headless equivalent of `querySelectorAll` over the CM6 DOM.
+    /// it carries a line class), then widgets and mark elements by position —
+    /// the headless equivalent of `querySelectorAll` over the CM6 DOM. Counts
+    /// the CM6-DOM-shaped `elements` (marks split only around replacements,
+    /// nesting preserved), never the flattened `spans`.
     pub fn decorations(&self) -> Vec<DecoSpan> {
         self.with_map(|map| {
             let mut out = Vec::new();
@@ -181,12 +183,12 @@ impl HeadlessEditor {
                 }
                 for w in &rl.widgets {
                     out.push(DecoSpan {
-                        class: widget_classes(&w.kind).to_string(),
-                        text: w.kind.display_text().to_string(),
-                        attrs: BTreeMap::new(),
+                        class: widget_classes(&w.kind),
+                        text: w.kind.display_text(),
+                        attrs: widget_attrs(&w.kind),
                     });
                 }
-                for span in &rl.spans {
+                for span in &rl.elements {
                     out.push(DecoSpan {
                         class: span
                             .styles
@@ -201,6 +203,23 @@ impl HeadlessEditor {
             }
             out
         })
+    }
+
+    /// Drive a checkbox click the way the DOM runner's widget click does:
+    /// toggle the FIRST `[ ]`/`[x]` on `line` via a single-char edit,
+    /// WITHOUT moving the cursor and WITHOUT requiring focus (a blurred
+    /// editor stays blurred — `TaskCheckboxWidget.toggleCheckbox` parity).
+    /// Returns whether a checkbox was found and toggled.
+    pub fn click_checkbox(&mut self, line: usize) -> bool {
+        let text = self.buffer.line_text(line);
+        let Some((local, replacement)) = crate::decor::checkbox_toggle_edit(&text) else {
+            return false;
+        };
+        let at = self.buffer.line_start_byte(line) + local;
+        let old = self.buffer.slice(at..at + 1);
+        let cs = crate::buffer::ChangeSet::single(at..at + 1, old, replacement.to_string());
+        self.buffer.apply(&cs);
+        true
     }
 }
 
@@ -263,13 +282,33 @@ pub fn line_style_classes(style: &LineStyle) -> String {
     }
 }
 
-pub fn widget_classes(kind: &WidgetKind) -> &'static str {
+pub fn widget_classes(kind: &WidgetKind) -> String {
     match kind {
-        WidgetKind::CodeLangLabel(_) => "cm-md-code-lang-label",
-        WidgetKind::Bullet { .. } => "cm-md-bullet",
-        WidgetKind::Number { .. } => "cm-md-number",
-        WidgetKind::Checkbox { .. } => "cm-md-task-checkbox",
-        WidgetKind::Image => "cm-md-image-widget",
+        WidgetKind::CodeLangLabel(_) => "cm-md-code-lang-label".into(),
+        WidgetKind::Bullet { .. } => "cm-md-bullet".into(),
+        WidgetKind::Number { .. } => "cm-md-number".into(),
+        WidgetKind::Checkbox { .. } => "cm-md-task-checkbox".into(),
+        WidgetKind::Image { .. } => "cm-md-image-widget".into(),
+        WidgetKind::Hr => "cm-md-hr-widget".into(),
+        WidgetKind::Table(_) => "sf-table".into(),
+        WidgetKind::WikilinkDisplay { broken, .. } => {
+            if *broken {
+                "cm-md-link cm-md-wikilink cm-md-wikilink-broken".into()
+            } else {
+                "cm-md-link cm-md-wikilink".into()
+            }
+        }
+    }
+}
+
+/// Attributes the widget's DOM element carries (the TS widgets set these in
+/// `toDOM`); the harness surfaces them like span attrs.
+pub fn widget_attrs(kind: &WidgetKind) -> BTreeMap<String, String> {
+    match kind {
+        WidgetKind::WikilinkDisplay { target, .. } => {
+            BTreeMap::from([("data-wikilink".to_string(), target.clone())])
+        }
+        _ => BTreeMap::new(),
     }
 }
 
@@ -353,5 +392,163 @@ mod tests {
         assert!(ed.visible_text().contains("*italic text*"));
         ed.set_cursor(0, 0);
         assert_eq!(ed.visible_text(), "This is italic text here.");
+    }
+
+    // ── M-E4: block widgets, widget-skip motion, checkbox, wikilink display ──
+
+    #[test]
+    fn hr_renders_as_widget_and_reveals_on_caret() {
+        let mut ed = HeadlessEditor::new("above\n---\nbelow");
+        ed.blur();
+        let decos = ed.decorations();
+        assert_eq!(decos.iter().filter(|d| d.class == "cm-md-hr-widget").count(), 1);
+        assert!(!ed.visible_text().contains("---"));
+        // Caret on the HR line dissolves it to raw markdown.
+        ed.set_cursor(1, 1);
+        assert!(ed.visible_text().contains("---"));
+        assert_eq!(ed.decorations().iter().filter(|d| d.class == "cm-md-hr-widget").count(), 0);
+    }
+
+    #[test]
+    fn vertical_motion_skips_hr_widget() {
+        let mut ed = HeadlessEditor::new("above\n---\nbelow");
+        ed.set_cursor(0, 2);
+        ed.apply_move(Move::Down);
+        assert_eq!(ed.cursor_line_ch().0, 2, "Down skips the HR line");
+        ed.apply_move(Move::Up);
+        assert_eq!(ed.cursor_line_ch().0, 0, "Up skips the HR line");
+    }
+
+    #[test]
+    fn vertical_motion_skips_whole_table_region() {
+        let mut ed = HeadlessEditor::new("above\n| A | B |\n|---|---|\n| 1 | 2 |\nbelow");
+        ed.set_cursor(0, 1);
+        ed.apply_move(Move::Down);
+        assert_eq!(ed.cursor_line_ch().0, 4, "Down lands below the table");
+        ed.apply_move(Move::Up);
+        assert_eq!(ed.cursor_line_ch().0, 0, "Up lands above the table");
+    }
+
+    #[test]
+    fn vertical_motion_skips_block_image() {
+        let mut ed = HeadlessEditor::new("above\n![alt](x.png)\nbelow");
+        ed.set_cursor(0, 0);
+        ed.apply_move(Move::Down);
+        assert_eq!(ed.cursor_line_ch().0, 2);
+        ed.apply_move(Move::Up);
+        assert_eq!(ed.cursor_line_ch().0, 0);
+    }
+
+    #[test]
+    fn arrow_right_crosses_into_widget_line_and_reveals_it() {
+        // Horizontal (char) motion is NOT widget-skipping: stepping into the
+        // HR's source range reveals it, matching the hr-cursor-reveal fixture
+        // semantics (a caret ON the line shows raw `---`).
+        let mut ed = HeadlessEditor::new("ab\n---");
+        ed.set_cursor(0, 2);
+        ed.apply_move(Move::Right);
+        assert_eq!(ed.cursor_line_ch(), (1, 0));
+        assert!(ed.visible_text().contains("---"));
+    }
+
+    #[test]
+    fn table_renders_one_widget_and_reveals_as_region() {
+        let mut ed = HeadlessEditor::new("| A | B |\n|---|---|\n| 1 | 2 |");
+        ed.blur();
+        let decos = ed.decorations();
+        let tables: Vec<_> = decos.iter().filter(|d| d.class == "sf-table").collect();
+        assert_eq!(tables.len(), 1);
+        assert!(tables[0].text.contains('A'), "cell text is the widget text");
+        assert!(!ed.visible_text().contains('|'));
+        // Caret anywhere in the region dissolves the whole table to raw rows.
+        ed.set_cursor(2, 1);
+        assert_eq!(ed.decorations().iter().filter(|d| d.class == "sf-table").count(), 0);
+        assert!(ed.visible_text().contains("| A | B |"));
+        assert!(ed.visible_text().contains("|---|---|"));
+    }
+
+    #[test]
+    fn click_checkbox_toggles_without_moving_cursor_or_focus() {
+        let mut ed = HeadlessEditor::new("- [ ] Buy milk\n- [x] Done");
+        ed.set_cursor(1, 3);
+        let before = ed.cursor_line_ch();
+        assert!(ed.click_checkbox(0));
+        assert_eq!(ed.buffer().line_text(0), "- [x] Buy milk");
+        assert_eq!(ed.cursor_line_ch(), before, "cursor did not move");
+        assert!(ed.click_checkbox(1));
+        assert_eq!(ed.buffer().line_text(1), "- [ ] Done");
+        // Toggling works without focus and does not focus the editor.
+        ed.blur();
+        assert!(ed.click_checkbox(0));
+        assert_eq!(ed.buffer().line_text(0), "- [ ] Buy milk");
+        assert!(!ed.is_focused());
+        // No checkbox on the line → no edit.
+        let mut plain = HeadlessEditor::new("plain text");
+        assert!(!plain.click_checkbox(0));
+    }
+
+    #[test]
+    fn wikilink_displays_shortest_unique_suffix_via_substitution() {
+        let ids = vec!["Projects/Roadmap".to_string(), "Notes/Other".to_string()];
+        let mut ed = HeadlessEditor::new("see [[Projects/Roadmap]] now");
+        ed.set_note_ids(ids);
+        ed.blur();
+        // Unique leaf → display just "Roadmap" via the substitution widget.
+        assert_eq!(ed.visible_text(), "see Roadmap now");
+        let decos = ed.decorations();
+        let link = decos
+            .iter()
+            .find(|d| d.class.split_whitespace().any(|c| c == "cm-md-wikilink"))
+            .expect("wikilink element");
+        assert_eq!(link.text, "Roadmap");
+        assert!(!link.class.contains("broken"));
+        assert_eq!(link.attrs.get("data-wikilink").unwrap(), "Projects/Roadmap");
+        // Revealing shows the raw on-disk text again.
+        ed.set_cursor(0, 8);
+        assert!(ed.visible_text().contains("[[Projects/Roadmap]]"));
+    }
+
+    #[test]
+    fn wikilink_suffix_grows_until_unique() {
+        let ids = vec!["A/Roadmap".to_string(), "B/Roadmap".to_string()];
+        let mut ed = HeadlessEditor::new("[[A/Roadmap]]");
+        ed.set_note_ids(ids);
+        ed.blur();
+        // Leaf collides → the full "A/Roadmap" is the shortest unique suffix,
+        // which equals the title → plain mark, no substitution.
+        assert_eq!(ed.visible_text(), "A/Roadmap");
+    }
+
+    #[test]
+    fn wikilink_alias_pipe_is_part_of_the_target() {
+        // TS/spec parity: `[[target|alias]]` resolves on the WHOLE inner
+        // text — no alias splitting; unresolved → broken, raw title shown.
+        let mut ed = HeadlessEditor::new("[[Projects/Roadmap|the plan]]");
+        ed.set_note_ids(vec!["Projects/Roadmap".to_string()]);
+        ed.blur();
+        assert_eq!(ed.visible_text(), "Projects/Roadmap|the plan");
+        let decos = ed.decorations();
+        let link = decos
+            .iter()
+            .find(|d| d.class.split_whitespace().any(|c| c == "cm-md-wikilink"))
+            .expect("wikilink element");
+        assert!(link.class.contains("cm-md-wikilink-broken"));
+        assert_eq!(
+            link.attrs.get("data-wikilink").unwrap(),
+            "Projects/Roadmap|the plan"
+        );
+    }
+
+    #[test]
+    fn nested_marks_stay_single_elements() {
+        // A `#tag` inside a task item leaves ONE `.cm-md-task` element —
+        // the CM6 DOM shape the fixture counts rely on.
+        let mut ed = HeadlessEditor::new("- [x] Write spec #done");
+        ed.blur();
+        let decos = ed.decorations();
+        let tasks: Vec<_> = decos.iter().filter(|d| d.class == "cm-md-task").collect();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].text, "Write spec #done");
+        assert_eq!(decos.iter().filter(|d| d.class == "cm-md-tag").count(), 1);
     }
 }

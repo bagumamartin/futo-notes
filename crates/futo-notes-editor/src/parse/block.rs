@@ -7,10 +7,17 @@
 //! ([`BlockMap::update`]).
 //!
 //! Setext headings do not exist by construction (spec decision — `===`/`---`
-//! underlines never form headings). Blockquote/list/table/HR kinds arrive in
-//! later milestones; those lines classify as [`BlockKind::Paragraph`] for now.
+//! underlines never form headings; a bare `---` is a thematic break instead).
+//!
+//! Tables need one line of lookahead (a header row is only a header because
+//! the NEXT line is a valid separator), which doesn't fit the carry model —
+//! so table grouping is a REGION OVERLAY: per-line pipe/separator flags are
+//! computed during classification (pure per line), and [`BlockMap::build`] /
+//! [`BlockMap::update`] rebuild the region list from those flags (an O(lines)
+//! pass over two booleans, no text access).
 
 use crate::buffer::Buffer;
+use crate::parse::table;
 use std::ops::Range;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +49,10 @@ pub enum BlockKind {
     /// (`- [ ] `/`N. [ ] `). `indent` is the leading-whitespace byte count;
     /// the render derives the nesting level from it (`floor(indent / 2)`).
     ListItem { marker: ListMarker, indent: u16 },
+    /// A thematic break (`---`, `***`, `___`, `- - -`, …) — renders as the
+    /// HR block widget. Checked before lists so `- - -` is a break, not a
+    /// bullet (CommonMark precedence).
+    Hr,
 }
 
 /// The marker flavor of a [`BlockKind::ListItem`].
@@ -77,11 +88,31 @@ struct FenceState {
     len: usize,
 }
 
+/// Per-line table participation flags, computed purely from the line's own
+/// text during classification (only for `Paragraph` lines — every other kind
+/// carries the default). The region overlay pass reads only these.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct TableFlags {
+    /// Contains an unescaped `|` (candidate header / body row).
+    pipe: bool,
+    /// A valid separator row (`|---|:---:|…`).
+    separator: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LineInfo {
     pub kind: BlockKind,
     pub fence_role: Option<FenceRole>,
     carry_in: Carry,
+    table: TableFlags,
+}
+
+/// One recognized table: `header_line..=last_line` doc lines rendered as a
+/// single `sf-table` widget (raw-reveal editing — in-place cells are M-E6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableRegion {
+    pub header_line: usize,
+    pub last_line: usize,
 }
 
 /// A fenced code block located around one of its lines.
@@ -102,6 +133,36 @@ pub struct BlockMap {
     /// via `futo_notes_model::extract_header_tag_block`; concealment is
     /// deferred to M-E3.
     pub header_tag_end: usize,
+    /// Recognized table regions, sorted by `header_line` (non-overlapping).
+    tables: Vec<TableRegion>,
+}
+
+/// CommonMark thematic break: ≤3 leading spaces, then 3+ of one of `-*_`,
+/// optionally interleaved with spaces/tabs, nothing else on the line.
+pub fn thematic_break(text: &str) -> bool {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    if i > 3 {
+        return false;
+    }
+    let Some(&ch) = b.get(i) else {
+        return false;
+    };
+    if !matches!(ch, b'-' | b'*' | b'_') {
+        return false;
+    }
+    let mut count = 0;
+    for &c in &b[i..] {
+        if c == ch {
+            count += 1;
+        } else if c != b' ' && c != b'\t' {
+            return false;
+        }
+    }
+    count >= 3
 }
 
 /// `# ` marker of an ATX heading: `(level, marker byte range)` where the
@@ -391,6 +452,10 @@ fn classify(text: &str, carry: &Carry) -> (BlockKind, Option<FenceRole>, Carry) 
     if let Some((level, _)) = atx_heading(text) {
         return (BlockKind::AtxHeading { level }, None, Carry::default());
     }
+    // Thematic break beats list ("- - -") and paragraph (CommonMark).
+    if thematic_break(text) {
+        return (BlockKind::Hr, None, Carry::default());
+    }
     if let Some(q) = parse_quote_line(text) {
         return (BlockKind::Blockquote { depth: q.depth }, None, Carry::default());
     }
@@ -407,6 +472,41 @@ fn classify(text: &str, carry: &Carry) -> (BlockKind, Option<FenceRole>, Carry) 
     (BlockKind::Paragraph, None, Carry::default())
 }
 
+/// Table flags for a freshly classified line (only paragraphs participate).
+fn table_flags(kind: &BlockKind, text: &str) -> TableFlags {
+    if *kind != BlockKind::Paragraph {
+        return TableFlags::default();
+    }
+    TableFlags {
+        pipe: table::has_unescaped_pipe(text),
+        separator: table::is_separator_row(text),
+    }
+}
+
+/// Region overlay: a pipe-bearing paragraph line followed by a separator row
+/// starts a table; contiguous pipe-bearing paragraph lines below are body
+/// rows. Pure over the per-line flags.
+fn compute_tables(lines: &[LineInfo]) -> Vec<TableRegion> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < lines.len() {
+        if lines[i].table.pipe && lines[i + 1].table.separator {
+            let mut last = i + 1;
+            while last + 1 < lines.len() && lines[last + 1].table.pipe {
+                last += 1;
+            }
+            out.push(TableRegion {
+                header_line: i,
+                last_line: last,
+            });
+            i = last + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
 impl BlockMap {
     pub fn build(buffer: &Buffer) -> BlockMap {
         let mut lines = Vec::with_capacity(buffer.len_lines());
@@ -414,19 +514,34 @@ impl BlockMap {
         for l in 0..buffer.len_lines() {
             let text = buffer.line_text(l);
             let (kind, fence_role, carry_out) = classify(&text, &carry);
+            let table = table_flags(&kind, &text);
             lines.push(LineInfo {
                 kind,
                 fence_role,
                 carry_in: carry,
+                table,
             });
             carry = carry_out;
         }
         let header_tag_end =
             futo_notes_model::extract_header_tag_block(&buffer.text()).end_offset;
+        let tables = compute_tables(&lines);
         BlockMap {
             lines,
             header_tag_end,
+            tables,
         }
+    }
+
+    /// The table region containing `line`, if any.
+    pub fn table_region_at(&self, line: usize) -> Option<TableRegion> {
+        let ix = self
+            .tables
+            .partition_point(|r| r.last_line < line);
+        self.tables
+            .get(ix)
+            .filter(|r| r.header_line <= line && line <= r.last_line)
+            .copied()
     }
 
     pub fn len(&self) -> usize {
@@ -467,10 +582,12 @@ impl BlockMap {
         for l in new_lines.clone() {
             let text = buffer.line_text(l);
             let (kind, fence_role, out) = classify(&text, &carry);
+            let table = table_flags(&kind, &text);
             lines.push(LineInfo {
                 kind,
                 fence_role,
                 carry_in: carry,
+                table,
             });
             carry = out;
         }
@@ -483,16 +600,21 @@ impl BlockMap {
             }
             let text = buffer.line_text(new_ix);
             let (kind, fence_role, out) = classify(&text, &carry);
+            let table = table_flags(&kind, &text);
             lines.push(LineInfo {
                 kind,
                 fence_role,
                 carry_in: carry,
+                table,
             });
             carry = out;
             old_ix += 1;
             new_ix += 1;
         }
         self.lines = lines;
+        // Table grouping needs lookahead, so the region overlay is rebuilt
+        // from the (updated) per-line flags — O(lines) over two booleans.
+        self.tables = compute_tables(&self.lines);
 
         // The header tag block is a prefix construct: an edit strictly below
         // the line after it cannot change it.
@@ -564,8 +686,24 @@ mod tests {
     fn setext_underlines_never_form_headings() {
         let k = kinds("Title\n===\nBody\n---");
         assert_eq!(k[0], BlockKind::Paragraph);
-        assert_eq!(k[1], BlockKind::Paragraph);
-        assert_eq!(k[3], BlockKind::Paragraph);
+        assert_eq!(k[1], BlockKind::Paragraph); // `===` never underlines a heading
+        assert_eq!(k[3], BlockKind::Hr); // `---` is a thematic break, not setext
+    }
+
+    #[test]
+    fn thematic_breaks() {
+        assert_eq!(kinds("---")[0], BlockKind::Hr);
+        assert_eq!(kinds("***")[0], BlockKind::Hr);
+        assert_eq!(kinds("___")[0], BlockKind::Hr);
+        assert_eq!(kinds("- - -")[0], BlockKind::Hr); // beats the bullet
+        assert_eq!(kinds("   ---")[0], BlockKind::Hr); // ≤3 indent
+        assert_eq!(kinds("-----")[0], BlockKind::Hr);
+        assert_eq!(kinds("--")[0], BlockKind::Paragraph); // too short
+        assert_eq!(kinds("    ---")[0], BlockKind::Paragraph); // 4-space indent
+        assert_eq!(kinds("--- x")[0], BlockKind::Paragraph); // trailing text
+        assert_eq!(kinds("-*-")[0], BlockKind::Paragraph); // mixed chars
+        // Inside a fence it's code.
+        assert!(matches!(kinds("```\n---")[1], BlockKind::FencedCode { .. }));
     }
 
     #[test]
@@ -668,9 +806,58 @@ mod tests {
             BlockKind::ListItem { marker: ListMarker::OrderedTask { num: 2, checked: true }, indent: 0 }
         );
         // Not lists.
-        assert_eq!(kinds("---")[0], BlockKind::Paragraph); // HR, not a bullet
+        assert_eq!(kinds("---")[0], BlockKind::Hr); // HR, not a bullet
         assert_eq!(kinds("-notaspace")[0], BlockKind::Paragraph);
         assert_eq!(kinds("1.notaspace")[0], BlockKind::Paragraph);
+    }
+
+    #[test]
+    fn table_regions_recognized() {
+        let buf = Buffer::new("| A | B |\n|---|---|\n| 1 | 2 |\n\nafter");
+        let map = BlockMap::build(&buf);
+        let region = map.table_region_at(0).unwrap();
+        assert_eq!((region.header_line, region.last_line), (0, 2));
+        assert_eq!(map.table_region_at(1), Some(region));
+        assert_eq!(map.table_region_at(2), Some(region));
+        assert_eq!(map.table_region_at(3), None);
+        assert_eq!(map.table_region_at(4), None);
+    }
+
+    #[test]
+    fn table_without_separator_is_not_a_region() {
+        let buf = Buffer::new("| A | B |\n| 1 | 2 |");
+        let map = BlockMap::build(&buf);
+        assert_eq!(map.table_region_at(0), None);
+        assert_eq!(map.table_region_at(1), None);
+    }
+
+    #[test]
+    fn table_body_stops_at_non_pipe_line() {
+        let buf = Buffer::new("| A |\n|---|\n| 1 |\nplain text\n| x |");
+        let map = BlockMap::build(&buf);
+        let region = map.table_region_at(0).unwrap();
+        assert_eq!(region.last_line, 2);
+        assert_eq!(map.table_region_at(3), None);
+        assert_eq!(map.table_region_at(4), None); // no separator below it
+    }
+
+    #[test]
+    fn table_not_recognized_inside_fence_or_lists() {
+        let buf = Buffer::new("```\n| A |\n|---|\n```");
+        let map = BlockMap::build(&buf);
+        assert_eq!(map.table_region_at(1), None);
+        // A list line with a pipe is not a table header.
+        let buf = Buffer::new("- a | b\n|---|");
+        let map = BlockMap::build(&buf);
+        assert_eq!(map.table_region_at(0), None);
+    }
+
+    #[test]
+    fn escaped_pipe_only_line_is_not_a_table_row() {
+        // Header candidacy requires an UNESCAPED pipe.
+        let buf = Buffer::new("a \\| b\n|---|");
+        let map = BlockMap::build(&buf);
+        assert_eq!(map.table_region_at(0), None);
     }
 
     #[test]
@@ -706,6 +893,23 @@ mod tests {
         let full = BlockMap::build(buffer);
         assert_eq!(map.lines, full.lines);
         assert_eq!(map.header_tag_end, full.header_tag_end);
+        assert_eq!(map.tables, full.tables);
+    }
+
+    #[test]
+    fn update_tracks_table_regions() {
+        // Deleting the separator dissolves the table; restoring re-forms it.
+        let mut buf = Buffer::new("| A |\n|---|\n| 1 |");
+        let mut map = BlockMap::build(&buf);
+        assert!(map.table_region_at(0).is_some());
+        let start = buf.line_start_byte(1);
+        let end = buf.line_end_byte(1);
+        let old = buf.slice(start..end);
+        let cs = crate::buffer::ChangeSet::single(start..end, old, "x");
+        buf.apply(&cs);
+        map.update(&buf, 1..2, 1..2);
+        assert_matches_full_build(&map, &buf);
+        assert!(map.table_region_at(0).is_none());
     }
 
     #[test]

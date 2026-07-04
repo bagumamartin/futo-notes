@@ -13,18 +13,30 @@
 use std::ops::Range;
 
 use gpui::{
-    fill, point, prelude::*, px, relative, size, App, Bounds, Element, ElementId,
-    ElementInputHandler, Entity, FontStyle, FontWeight, GlobalElementId, LayoutId, PaintQuad,
-    Pixels, SharedString, StrikethroughStyle, Style, TextAlign, TextRun, Window, WrappedLine,
+    fill, point, prelude::*, px, relative, size, App, Bounds, CursorStyle, Element, ElementId,
+    ElementInputHandler, Entity, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
+    LayoutId, PaintQuad, Pixels, ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign,
+    TextRun, Window, WrappedLine,
 };
 
 use crate::decor::reveal::RevealState;
-use crate::decor::{line_decorations, LineStyle, StyleKind};
+use crate::decor::{line_decorations, BlockRole, LineDecor, LineStyle, StyleKind, WidgetKind};
 use crate::display::map::compose_display;
 use crate::display::wrap::TextLayout;
 use crate::display::{DisplayLine, MapBias};
-use crate::editor::{EditorStyle, FrameLayout, FrameLine, MarkdownEditor};
+use crate::editor::{EditorStyle, FrameLayout, FrameLine, LinkHit, MarkdownEditor};
 use crate::parse::block::BlockMap;
+use crate::parse::inline::{parse_inline, InlineKind};
+use crate::parse::table::{Align, ParsedTable};
+
+/// Block-widget metrics. `HR_WIDGET_HEIGHT` matches the TS constant (the
+/// widget's total vertical footprint); image heights mirror `ImageWidget`
+/// (estimated 200, measured capped at the CSS max-height 300).
+const HR_WIDGET_HEIGHT: f32 = 50.;
+const IMAGE_ESTIMATED_HEIGHT: f32 = 200.;
+const MAX_IMAGE_HEIGHT: f32 = 300.;
+const TABLE_CELL_PAD_X: f32 = 8.;
+const TABLE_ROW_PAD_Y: f32 = 4.;
 
 /// Production text layout: wraps gpui shaping. Units are pixels.
 pub(crate) struct GpuiLayout<'a> {
@@ -181,6 +193,91 @@ fn style_runs(
     runs
 }
 
+/// Display text + runs for ONE table cell: inline markdown (emphasis /
+/// strong / strike / code) through the existing inline parser, with the
+/// marker characters concealed — the per-cell rendering the spec's read-only
+/// table widget needs (in-place editing is M-E6).
+fn cell_display_runs(
+    style: &EditorStyle,
+    text: &str,
+    bold: bool,
+) -> (SharedString, Vec<TextRun>) {
+    let spans = parse_inline(text);
+    let mut conceals: Vec<Range<usize>> = Vec::new();
+    let mut marks: Vec<(Range<usize>, InlineKind)> = Vec::new();
+    for span in &spans {
+        conceals.push(span.open_marker.clone());
+        conceals.push(span.close_marker.clone());
+        marks.push((span.content(), span.kind));
+    }
+    conceals.sort_by_key(|r| r.start);
+
+    let base = |len: usize| {
+        let mut font = style.font.clone();
+        if bold {
+            font.weight = FontWeight::BOLD;
+        }
+        TextRun {
+            len,
+            font,
+            color: style.text_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        }
+    };
+
+    let mut display = String::new();
+    let mut runs: Vec<TextRun> = Vec::new();
+    let mut pos = 0usize;
+    let mut conceal_ix = 0usize;
+    while pos < text.len() {
+        if conceal_ix < conceals.len() && conceals[conceal_ix].start == pos {
+            pos = conceals[conceal_ix].end;
+            conceal_ix += 1;
+            continue;
+        }
+        let next = conceals
+            .get(conceal_ix)
+            .map(|r| r.start)
+            .unwrap_or(text.len());
+        let piece = &text[pos..next];
+        let mut run = base(piece.len());
+        for (range, kind) in &marks {
+            if range.start <= pos && next <= range.end {
+                match kind {
+                    InlineKind::Emphasis => run.font.style = FontStyle::Italic,
+                    InlineKind::Strong => run.font.weight = FontWeight::BOLD,
+                    InlineKind::Strikethrough => {
+                        run.strikethrough = Some(StrikethroughStyle {
+                            thickness: px(1.),
+                            color: Some(run.color),
+                        });
+                    }
+                    InlineKind::Code => {
+                        run.font = style.code_font();
+                        run.background_color = Some(style.code_background());
+                    }
+                }
+            }
+        }
+        display.push_str(piece);
+        runs.push(run);
+        pos = next;
+    }
+    if runs.is_empty() {
+        runs.push(base(0));
+    }
+    (display.into(), runs)
+}
+
+/// One extra shaped one-line text to paint (table cells, image alt text).
+struct ExtraText {
+    shaped: ShapedLine,
+    origin: gpui::Point<Pixels>,
+    line_height: Pixels,
+}
+
 pub struct EditorElement {
     editor: Entity<MarkdownEditor>,
 }
@@ -188,6 +285,255 @@ pub struct EditorElement {
 impl EditorElement {
     pub fn new(editor: Entity<MarkdownEditor>) -> Self {
         EditorElement { editor }
+    }
+
+    /// Lay out + queue paint for a block-widget line (HR rule, read-only
+    /// table grid, block image placeholder). Returns the line's height.
+    /// Table continuation lines are zero-height (the region renders as ONE
+    /// widget on its first line).
+    #[allow(clippy::too_many_arguments)]
+    fn prepaint_block_widget(
+        role: BlockRole,
+        decor: &LineDecor,
+        doc_line: usize,
+        text: &str,
+        y: Pixels,
+        bounds: Bounds<Pixels>,
+        scroll_top: Pixels,
+        wrap_width: Pixels,
+        style: &EditorStyle,
+        images: &dyn crate::editor::ImageStore,
+        window: &mut Window,
+        lines: &mut Vec<FrameLine>,
+        quads: &mut Vec<PaintQuad>,
+        texts: &mut Vec<ExtraText>,
+    ) -> Pixels {
+        if role == BlockRole::TableCont {
+            return px(0.);
+        }
+
+        let top = bounds.top() + y - scroll_top;
+        let real_height = match role {
+            BlockRole::Hr => {
+                // A 2px rule vertically centered in the widget's 50px
+                // footprint (TS `HorizontalRuleWidget`).
+                let h = px(HR_WIDGET_HEIGHT);
+                let rule_y = top + (h - px(2.)) / 2.;
+                quads.push(fill(
+                    Bounds::new(
+                        point(bounds.left() + px(4.), rule_y),
+                        size(bounds.size.width - px(8.), px(2.)),
+                    ),
+                    style.marker_color(),
+                ));
+                h
+            }
+            BlockRole::TableFirst => {
+                let table = decor.widgets.iter().find_map(|(_, w)| match w {
+                    WidgetKind::Table(t) => Some(t),
+                    _ => None,
+                });
+                match table {
+                    Some(table) => Self::prepaint_table(
+                        table, top, bounds, wrap_width, style, window, quads, texts,
+                    ),
+                    None => style.line_height,
+                }
+            }
+            BlockRole::Image => {
+                let (alt, src) = decor
+                    .widgets
+                    .iter()
+                    .find_map(|(_, w)| match w {
+                        WidgetKind::Image { alt, src } => Some((alt.as_str(), src.as_str())),
+                        _ => None,
+                    })
+                    .unwrap_or(("", ""));
+                // Measured size (capped at the CSS max-height) when the
+                // store knows it; the 200px estimate otherwise — the same
+                // estimated→measured transition the TS dimension cache does.
+                let (box_w, box_h) = match images.measured_size(src) {
+                    Some((w, h)) => {
+                        let mut w = w as f32;
+                        let mut h = h as f32;
+                        if h > MAX_IMAGE_HEIGHT {
+                            w = (w * (MAX_IMAGE_HEIGHT / h)).round();
+                            h = MAX_IMAGE_HEIGHT;
+                        }
+                        (px(w).min(wrap_width), px(h))
+                    }
+                    None => (wrap_width.min(px(480.)), px(IMAGE_ESTIMATED_HEIGHT)),
+                };
+                // Bordered placeholder carrying the alt text (real decode is
+                // the shell's ImageStore concern; the seam is in place).
+                let box_bounds = Bounds::new(point(bounds.left(), top), size(box_w, box_h));
+                quads.push(fill(box_bounds, style.code_background()));
+                let border = style.marker_color();
+                let bw = px(1.);
+                quads.push(fill(
+                    Bounds::new(box_bounds.origin, size(box_w, bw)),
+                    border,
+                ));
+                quads.push(fill(
+                    Bounds::new(point(box_bounds.left(), box_bounds.bottom() - bw), size(box_w, bw)),
+                    border,
+                ));
+                quads.push(fill(
+                    Bounds::new(box_bounds.origin, size(bw, box_h)),
+                    border,
+                ));
+                quads.push(fill(
+                    Bounds::new(point(box_bounds.right() - bw, box_bounds.top()), size(bw, box_h)),
+                    border,
+                ));
+                let label = if alt.is_empty() { src } else { alt };
+                let (cell_text, runs) = cell_display_runs(style, label, false);
+                let shaped = window
+                    .text_system()
+                    .shape_line(cell_text, style.font_size, &runs, None);
+                texts.push(ExtraText {
+                    shaped,
+                    origin: point(box_bounds.left() + px(10.), top + px(8.)),
+                    line_height: style.line_height,
+                });
+                box_h
+            }
+            BlockRole::TableCont => unreachable!("handled above"),
+        };
+
+        // The frame line: empty/substituted display text shaped UNWRAPPED
+        // (one visual row), with the widget height as the row height so the
+        // mouse path maps clicks onto this line correctly.
+        let (display_text, segments) = compose_display(text, decor);
+        let shared: SharedString = display_text.clone().into();
+        let run_len = shared.len();
+        let base_run = TextRun {
+            len: run_len,
+            font: style.font.clone(),
+            color: style.text_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let mut shaped = window
+            .text_system()
+            .shape_text(shared, style.font_size, &[base_run], None, None)
+            .expect("shape_text on a single line");
+        let wrapped = shaped.remove(0);
+        let display = DisplayLine {
+            doc_line,
+            display_text: display_text.clone(),
+            segments,
+            rows: Vec::from([0..display_text.len()]),
+        };
+        lines.push(FrameLine {
+            doc_line,
+            y,
+            wrapped,
+            display,
+            line_height: real_height,
+            checkboxes: Vec::new(),
+            links: Vec::new(),
+            block: Some(role),
+        });
+        real_height
+    }
+
+    /// Read-only table grid: header row + body rows, per-cell inline
+    /// markdown runs, alignment-aware, with header background and rules.
+    #[allow(clippy::too_many_arguments)]
+    fn prepaint_table(
+        table: &ParsedTable,
+        top: Pixels,
+        bounds: Bounds<Pixels>,
+        wrap_width: Pixels,
+        style: &EditorStyle,
+        window: &mut Window,
+        quads: &mut Vec<PaintQuad>,
+        texts: &mut Vec<ExtraText>,
+    ) -> Pixels {
+        let ncols = table.headers.len();
+        let row_h = style.line_height + px(TABLE_ROW_PAD_Y * 2.);
+        let nrows = table.rows.len() + 1; // header included
+
+        // Shape every cell, tracking per-column content widths.
+        let mut shaped_rows: Vec<Vec<ShapedLine>> = Vec::with_capacity(nrows);
+        let mut col_widths: Vec<Pixels> = vec![px(0.); ncols];
+        let all_rows =
+            std::iter::once(&table.headers).chain(table.rows.iter());
+        for (row_ix, row) in all_rows.enumerate() {
+            let mut shaped_row = Vec::with_capacity(ncols);
+            for (col_ix, cell) in row.iter().enumerate() {
+                let (cell_text, runs) = cell_display_runs(style, &cell.content, row_ix == 0);
+                let shaped = window
+                    .text_system()
+                    .shape_line(cell_text, style.font_size, &runs, None);
+                if col_ix < ncols {
+                    col_widths[col_ix] = col_widths[col_ix].max(shaped.width);
+                }
+                shaped_row.push(shaped);
+            }
+            shaped_rows.push(shaped_row);
+        }
+        let pad = px(TABLE_CELL_PAD_X);
+        let table_w: Pixels = col_widths
+            .iter()
+            .fold(px(0.), |acc, w| acc + *w + pad * 2.)
+            .min(wrap_width.max(px(0.)));
+        let table_h = row_h * nrows as f32;
+
+        // Header background + horizontal rules + outer border.
+        let border = style.marker_color();
+        quads.push(fill(
+            Bounds::new(point(bounds.left(), top), size(table_w, row_h)),
+            style.code_background(),
+        ));
+        for row_ix in 0..=nrows {
+            quads.push(fill(
+                Bounds::new(
+                    point(bounds.left(), top + row_h * row_ix as f32),
+                    size(table_w, px(1.)),
+                ),
+                border,
+            ));
+        }
+        quads.push(fill(
+            Bounds::new(point(bounds.left(), top), size(px(1.), table_h)),
+            border,
+        ));
+        quads.push(fill(
+            Bounds::new(point(bounds.left() + table_w - px(1.), top), size(px(1.), table_h)),
+            border,
+        ));
+
+        // Cell texts (alignment-aware within their columns).
+        for (row_ix, shaped_row) in shaped_rows.iter().enumerate() {
+            let mut col_x = bounds.left();
+            for (col_ix, shaped) in shaped_row.iter().enumerate() {
+                let col_w = col_widths.get(col_ix).copied().unwrap_or(px(0.));
+                let align = table
+                    .alignments
+                    .get(col_ix)
+                    .copied()
+                    .unwrap_or(Align::Left);
+                let free = (col_w - shaped.width).max(px(0.));
+                let x_off = match align {
+                    Align::Left => px(0.),
+                    Align::Center => free / 2.,
+                    Align::Right => free,
+                };
+                texts.push(ExtraText {
+                    shaped: shaped.clone(),
+                    origin: point(
+                        col_x + pad + x_off,
+                        top + row_h * row_ix as f32 + px(TABLE_ROW_PAD_Y),
+                    ),
+                    line_height: style.line_height,
+                });
+                col_x += col_w + pad * 2.;
+            }
+        }
+        table_h
     }
 }
 
@@ -197,6 +543,10 @@ pub struct EditorPrepaint {
     caret: Option<PaintQuad>,
     content_height: Pixels,
     scroll_top: Pixels,
+    /// Extra one-line texts (table cells, image alt) painted after quads.
+    texts: Vec<ExtraText>,
+    /// Hitboxes that show a pointing-hand cursor (links, checkboxes).
+    pointer_hitboxes: Vec<Hitbox>,
 }
 
 impl IntoElement for EditorElement {
@@ -264,6 +614,8 @@ impl Element for EditorElement {
         // from there).
         let mut lines: Vec<FrameLine> = Vec::new();
         let mut quads: Vec<PaintQuad> = Vec::new();
+        let mut texts: Vec<ExtraText> = Vec::new();
+        let mut pointer_hitboxes: Vec<Hitbox> = Vec::new();
         let mut caret: Option<PaintQuad> = None;
         let mut y = px(0.);
         let mut content_height = px(0.);
@@ -276,6 +628,30 @@ impl Element for EditorElement {
             let visible = y + est_height > scroll_top && y < scroll_top + viewport;
             if visible {
                 let decor = line_decorations(&editor.buffer, &blocks, doc_line, &reveal, &note_ids);
+
+                // ── Block widget lines (HR / table / block image) ──
+                if let Some(role) = decor.block {
+                    let real_height = Self::prepaint_block_widget(
+                        role,
+                        &decor,
+                        doc_line,
+                        &text,
+                        y,
+                        bounds,
+                        scroll_top,
+                        wrap_width,
+                        &style,
+                        editor.images.as_ref(),
+                        window,
+                        &mut lines,
+                        &mut quads,
+                        &mut texts,
+                    );
+                    y += real_height;
+                    content_height += real_height;
+                    continue;
+                }
+
                 let (display_text, segments) = compose_display(&text, &decor);
                 let font_size = style.font_size_for(decor.line_style.as_ref());
                 let line_height = style.line_height_for(decor.line_style.as_ref());
@@ -344,9 +720,11 @@ impl Element for EditorElement {
                 }
 
                 // Task checkboxes render as a small square glyph (a zero-width
-                // widget in the display text). Click-toggle lands in M-E4.
+                // widget in the display text); each records an inflated hit
+                // target so a click toggles it (without moving the caret).
+                let mut checkboxes: Vec<Bounds<Pixels>> = Vec::new();
                 for (range, w) in &decor.widgets {
-                    if let crate::decor::WidgetKind::Checkbox { checked } = w {
+                    if let WidgetKind::Checkbox { checked } = w {
                         let disp = display.display_for_doc(range.start, MapBias::Start);
                         if let Some(pos) = wrapped.position_for_index(disp, line_height) {
                             let sq = px(13.);
@@ -355,15 +733,87 @@ impl Element for EditorElement {
                                 bounds.top() + y + pos.y - scroll_top
                                     + (line_height - sq) / 2.,
                             );
+                            let box_bounds = Bounds::new(origin, size(sq, sq));
                             quads.push(fill(
-                                Bounds::new(origin, size(sq, sq)),
+                                box_bounds,
                                 if *checked {
                                     style.caret_color
                                 } else {
                                     style.code_background()
                                 },
                             ));
+                            // TS wrapper gives a ~28px tap target.
+                            let hit = Bounds::centered_at(
+                                box_bounds.center(),
+                                size(px(24.), px(24.)),
+                            );
+                            pointer_hitboxes
+                                .push(window.insert_hitbox(hit, HitboxBehavior::Normal));
+                            checkboxes.push(hit);
                         }
+                    }
+                }
+
+                // Clickable spans: wikilinks (incl. display-substituted ones)
+                // and [text](url) links. Stored as display ranges for the
+                // mouse path; each visible row segment gets a pointer hitbox.
+                let mut links: Vec<(Range<usize>, LinkHit)> = Vec::new();
+                for span in &decor.spans {
+                    let is_wikilink = span
+                        .styles
+                        .iter()
+                        .any(|s| matches!(s, StyleKind::Wikilink { .. }));
+                    let hit = if is_wikilink {
+                        let target = span
+                            .attrs
+                            .iter()
+                            .find(|(k, _)| k == "data-wikilink")
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default();
+                        let resolved = futo_notes_model::resolve_wikilink(&target, &note_ids);
+                        LinkHit::Wikilink { target, resolved }
+                    } else if let Some((_, url)) =
+                        span.attrs.iter().find(|(k, _)| k == "data-url")
+                    {
+                        LinkHit::Url(url.clone())
+                    } else {
+                        continue;
+                    };
+                    let disp_range = display.display_for_doc(span.range.start, MapBias::Start)
+                        ..display.display_for_doc(span.range.end, MapBias::End);
+                    links.push((disp_range, hit));
+                }
+                for (range, w) in &decor.widgets {
+                    if let WidgetKind::WikilinkDisplay { target, .. } = w {
+                        let resolved = futo_notes_model::resolve_wikilink(target, &note_ids);
+                        let disp_range = display.display_for_doc(range.start, MapBias::Start)
+                            ..display.display_for_doc(range.end, MapBias::End);
+                        links.push((
+                            disp_range,
+                            LinkHit::Wikilink {
+                                target: target.clone(),
+                                resolved,
+                            },
+                        ));
+                    }
+                }
+                for (disp_range, _) in &links {
+                    let ux = |ix: usize| wrapped.unwrapped_layout.x_for_index(ix);
+                    for (row_ix, row) in rows.iter().enumerate() {
+                        let s = disp_range.start.max(row.start);
+                        let e = disp_range.end.min(row.end);
+                        if s >= e {
+                            continue;
+                        }
+                        let row_origin_x = ux(row.start);
+                        let hit = Bounds::new(
+                            point(
+                                bounds.left() + ux(s) - row_origin_x,
+                                bounds.top() + y + line_height * row_ix as f32 - scroll_top,
+                            ),
+                            size(ux(e) - ux(s), line_height),
+                        );
+                        pointer_hitboxes.push(window.insert_hitbox(hit, HitboxBehavior::Normal));
                     }
                 }
 
@@ -425,6 +875,9 @@ impl Element for EditorElement {
                     wrapped,
                     display,
                     line_height,
+                    checkboxes,
+                    links,
+                    block: None,
                 });
                 y += real_height;
                 content_height += real_height;
@@ -440,6 +893,8 @@ impl Element for EditorElement {
             caret,
             content_height,
             scroll_top,
+            texts,
+            pointer_hitboxes,
         }
     }
 
@@ -466,6 +921,11 @@ impl Element for EditorElement {
         }
 
         for line in &prepaint.lines {
+            // Block widget lines paint their own content (rule/grid/box) via
+            // quads + extra texts; their (empty) display text needs no pass.
+            if line.block.is_some() {
+                continue;
+            }
             let origin = point(
                 bounds.left(),
                 bounds.top() + line.y - prepaint.scroll_top,
@@ -473,6 +933,19 @@ impl Element for EditorElement {
             line.wrapped
                 .paint(origin, line.line_height, TextAlign::Left, None, window, cx)
                 .ok();
+        }
+
+        // Table cells / image alt labels.
+        for extra in prepaint.texts.drain(..) {
+            extra
+                .shaped
+                .paint(extra.origin, extra.line_height, window, cx)
+                .ok();
+        }
+
+        // Pointer cursor over links and checkboxes.
+        for hitbox in &prepaint.pointer_hitboxes {
+            window.set_cursor_style(CursorStyle::PointingHand, hitbox);
         }
 
         if let Some(caret) = prepaint.caret.take() {

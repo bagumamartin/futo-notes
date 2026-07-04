@@ -210,44 +210,6 @@ fn to_move(mv: CursorMove) -> Move {
     }
 }
 
-/// One line consisting only of `#tag` tokens (the TS `TAG_LINE_RE`) — a
-/// header tag block opener, whose hiding is M-E3.
-fn is_tag_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    trimmed.split_whitespace().all(|tok| {
-        let Some(name) = tok.strip_prefix('#') else {
-            return false;
-        };
-        let mut chars = name.chars();
-        matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
-            && name.len() <= 50
-            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-    })
-}
-
-/// Movement cases run when the markdown uses only constructs the engine
-/// renders with in-place motion: plain text, headings, emphasis/code,
-/// wikilinks, blockquotes, and lists (M-E3 enables the list-marker reveal
-/// motion cases). Tables and images still need widget-skip motion (M-E4), so
-/// their cases stay skipped; a header-tag-block opener also stays out (its
-/// lines hide as a unit). A bare `---`/`***` renders as a paragraph, which the
-/// enabled cases only ever sit *below*.
-fn movement_supported(markdown: &str) -> bool {
-    for (ix, line) in markdown.lines().enumerate() {
-        let t = line.trim_start();
-        if t.starts_with('|') || t.starts_with("![") {
-            return false; // table / image → widget-skip motion (M-E4)
-        }
-        if ix == 0 && is_tag_line(line) {
-            return false; // header tag block hides as a unit
-        }
-    }
-    !markdown.contains("](") && !markdown.contains('<')
-}
-
 fn run_movement_case(case: &SpecCase) -> Result<(), String> {
     let err = |msg: String| Err(format!("case {:?}: {msg}", case.name));
 
@@ -356,11 +318,9 @@ fn corpus_loads_completely() {
 
 // ── Static-case driver (decorations / visible text) ──
 
-/// Categories whose static cases are gated green. Everything else stays
-/// skipped (counted) until its milestone. M-E3 adds links/quotes/lists/
-/// wikilinks/tags/cursor-reveal/server + commonmark-extras + adversarial.
-/// Still out (M-E4): 07-tables, 11-interactions (HR/table/image *interaction*
-/// widgets), and the named table cases in `CAT13_TABLE_SKIPS` below.
+/// Every category is gated green as of M-E4 (the final fixture milestone).
+/// The ONLY counted skips left in the whole suite are the 6 `chunk_count`
+/// assertions in 12-server (server-side chunking, not an editor concern).
 const STATIC_CATEGORIES: &[&str] = &[
     "01-headings",
     "02-emphasis",
@@ -368,18 +328,15 @@ const STATIC_CATEGORIES: &[&str] = &[
     "04-links",
     "05-blockquotes",
     "06-lists",
+    "07-tables",
     "08-wikilinks",
     "09-tags",
     "10-cursor-reveal",
+    "11-interactions",
     "12-server",
     "13-adversarial",
     "14-commonmark-extras",
 ];
-
-/// Cat-13 cases that assert a `sf-table` widget — tables land in M-E4, so these
-/// are skipped by name (each counted). `table-no-separator` is NOT here: it
-/// asserts `sf-table count: 0`, which a table-less engine already satisfies.
-const CAT13_TABLE_SKIPS: &[&str] = &["table-single-column", "table-empty-cells"];
 
 /// Cases whose bare (count-less/text-less) class expectation legitimately
 /// matches no rendered element, exactly as in the Playwright runner (a bare
@@ -553,35 +510,29 @@ fn run_static_case(case: &SpecCase) -> Result<(), String> {
     Ok(())
 }
 
-/// M-E3 gate: every static case in [`STATIC_CATEGORIES`] passes, minus the
-/// named table skip-list in cat-13 (M-E4). Cases carrying `chunk_count` still
-/// run their other assertions but the chunk count itself is a counted skip
-/// (chunking is a server concern, not the editor's).
+/// M-E4 gate (final): EVERY static case in the corpus passes. Cases carrying
+/// `chunk_count` still run their other assertions but the chunk count itself
+/// is a counted skip (chunking is a server concern, not the editor's) —
+/// those 6 are the only skips left in the whole suite.
 #[test]
-fn static_cases_enabled_categories() {
+fn static_cases_all_categories() {
     let cases = load_spec_cases();
     let mut ran_by_cat: std::collections::BTreeMap<&str, usize> = Default::default();
-    let mut skipped = 0;
-    let mut table_skips = 0;
-    let mut chunk_skips = 0;
+    let mut chunk_skips: Vec<&str> = Vec::new();
     let mut failures = Vec::new();
     for (path, case) in &cases {
         if case.expect.is_none() || case.moves.is_some() {
             continue;
         }
         let cat = category(path);
-        if !STATIC_CATEGORIES.contains(&cat) {
-            skipped += 1;
-            continue;
-        }
-        if cat == "13-adversarial" && CAT13_TABLE_SKIPS.contains(&case.name.as_str()) {
-            table_skips += 1;
-            continue;
-        }
+        assert!(
+            STATIC_CATEGORIES.contains(&cat),
+            "unknown fixture category {cat:?} — extend the harness"
+        );
         if case.expect.as_ref().and_then(|e| e.chunk_count).is_some() {
             // The chunk_count assertion is skipped (counted), but any tags /
             // header-block / decoration assertions on the same case still run.
-            chunk_skips += 1;
+            chunk_skips.push(case.name.as_str());
         }
         *ran_by_cat.entry(cat).or_default() += 1;
         if let Err(msg) = run_static_case(case) {
@@ -591,9 +542,10 @@ fn static_cases_enabled_categories() {
     for (cat, n) in &ran_by_cat {
         println!("static {cat}: {n} cases");
     }
-    println!("static skipped (later milestones): {skipped}");
-    println!("cat-13 table cases skipped (M-E4): {table_skips} {CAT13_TABLE_SKIPS:?}");
-    println!("chunk_count assertions skipped (server concern): {chunk_skips}");
+    println!(
+        "chunk_count assertions skipped (server concern): {} {chunk_skips:?}",
+        chunk_skips.len()
+    );
     assert!(
         failures.is_empty(),
         "{} static cases failed:\n{}",
@@ -602,21 +554,14 @@ fn static_cases_enabled_categories() {
     );
 }
 
-/// Movement cases over the constructs the M-E2 engine supports (plain
-/// text + headings/emphasis/code/wikilinks — includes the cat-10 reveal
-/// motion cases) run through the real motion engine over the DECORATED
-/// display. The rest unlock per milestone.
+/// M-E4 gate (final): EVERY movement case runs through the real motion
+/// engine over the DECORATED display — including the HR widget-skip cases.
 #[test]
-fn movement_cases_supported_subset() {
+fn movement_cases_all() {
     let cases = load_spec_cases();
     let mut ran = 0;
-    let mut skipped = 0;
     let mut failures = Vec::new();
     for (_, case) in cases.iter().filter(|(_, c)| c.moves.is_some()) {
-        if !movement_supported(&case.markdown) {
-            skipped += 1;
-            continue;
-        }
         ran += 1;
         if let Err(msg) = run_movement_case(case) {
             failures.push(msg);
@@ -628,7 +573,7 @@ fn movement_cases_supported_subset() {
         failures.len(),
         failures.join("\n")
     );
-    println!("movement subset: {ran} ran, {skipped} skipped (later milestones)");
+    println!("movement: {ran} ran, 0 skipped");
 }
 
 #[test]

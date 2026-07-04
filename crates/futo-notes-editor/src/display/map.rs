@@ -13,7 +13,7 @@ use super::wrap::TextLayout;
 use super::{DisplayLine, MapBias, SegKind, Segment};
 use crate::buffer::Buffer;
 use crate::decor::reveal::RevealState;
-use crate::decor::{line_decorations, LineDecor, LineStyle, StyleKind, WidgetKind};
+use crate::decor::{line_decorations, BlockRole, LineDecor, LineStyle, StyleKind, WidgetKind};
 use crate::parse::block::BlockMap;
 use std::ops::Range;
 
@@ -47,8 +47,14 @@ pub struct DisplayWidget {
 pub struct RenderedLine {
     pub display: DisplayLine,
     pub line_style: Option<LineStyle>,
+    /// Flattened atomic styled intervals (display offsets) — `TextRun` source.
     pub spans: Vec<DisplaySpan>,
+    /// CM6-DOM-shaped elements (display offsets) — what the harness counts.
+    pub elements: Vec<DisplaySpan>,
     pub widgets: Vec<DisplayWidget>,
+    /// Set when the line renders as an atomic block widget (HR/table/image);
+    /// vertical motion skips such lines and the element sizes them itself.
+    pub block: Option<BlockRole>,
 }
 
 pub struct DecorSource<'a> {
@@ -175,7 +181,9 @@ impl<'a> DisplayMap<'a> {
                 display: DisplayLine::plain(line, text, rows),
                 line_style: None,
                 spans: Vec::new(),
+                elements: Vec::new(),
                 widgets: Vec::new(),
+                block: None,
             };
         };
 
@@ -188,16 +196,14 @@ impl<'a> DisplayMap<'a> {
             segments,
             rows,
         };
-        let spans = ld
-            .spans
-            .iter()
-            .map(|s| DisplaySpan {
-                range: display.display_for_doc(s.range.start, MapBias::Start)
-                    ..display.display_for_doc(s.range.end, MapBias::End),
-                styles: s.styles.clone(),
-                attrs: s.attrs.clone(),
-            })
-            .collect();
+        let to_display = |s: &crate::decor::StyleSpan| DisplaySpan {
+            range: display.display_for_doc(s.range.start, MapBias::Start)
+                ..display.display_for_doc(s.range.end, MapBias::End),
+            styles: s.styles.clone(),
+            attrs: s.attrs.clone(),
+        };
+        let spans = ld.spans.iter().map(to_display).collect();
+        let elements = ld.elements.iter().map(to_display).collect();
         let widgets = ld
             .widgets
             .iter()
@@ -211,7 +217,9 @@ impl<'a> DisplayMap<'a> {
             display,
             line_style: ld.line_style,
             spans,
+            elements,
             widgets,
+            block: ld.block,
         }
     }
 
@@ -224,10 +232,17 @@ impl<'a> DisplayMap<'a> {
         self.buffer.len_lines()
     }
 
-    /// Whether `line` renders as an atomic block widget (HR, image, table).
-    /// Vertical motion skips these. Always false until M-E4.
-    pub fn is_widget_line(&self, _line: usize) -> bool {
-        false
+    /// Whether `line` renders as an atomic block widget (HR, any line of a
+    /// table region, or a block image) under the CURRENT reveal state.
+    /// Vertical motion skips these; a revealed widget line (raw markdown)
+    /// is an ordinary text line again.
+    pub fn is_widget_line(&self, line: usize) -> bool {
+        let Some(decor) = &self.decor else {
+            return false;
+        };
+        line_decorations(self.buffer, decor.blocks, line, &decor.reveal, decor.note_ids)
+            .block
+            .is_some()
     }
 
     pub fn is_empty_line(&self, line: usize) -> bool {

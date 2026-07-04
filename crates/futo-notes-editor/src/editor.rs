@@ -66,13 +66,41 @@ pub trait NotesProvider: Send + Sync {
 pub struct NoNotes;
 impl NotesProvider for NoNotes {}
 
+/// Resolves image sources to measured pixel sizes for exact block-image
+/// widget heights. The shell injects a real store (vault files, decode
+/// cache); the default knows nothing, so every image renders as a bordered
+/// placeholder at the ESTIMATED height (200px, the TS `ImageWidget`
+/// default) until a store reports a measured size — the estimated→measured
+/// transition just changes the next frame's height.
+pub trait ImageStore: Send + Sync {
+    /// Intrinsic `(width, height)` of `src` in pixels, when known.
+    fn measured_size(&self, _src: &str) -> Option<(u32, u32)> {
+        None
+    }
+}
+
+/// The default store: nothing measured (placeholder boxes everywhere).
+pub struct NoImages;
+impl ImageStore for NoImages {}
+
 /// Events the shell subscribes to. `ContentChanged` fires once per USER
 /// transaction — programmatic `set_content`/external adoption never emit it
 /// (echo-free by construction).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorEvent {
     ContentChanged,
     FocusChanged(bool),
+    /// A wikilink was clicked. `target` is the raw inner text of
+    /// `[[target]]`; `resolved` is the note id it resolves to (`None` =
+    /// broken — desktop still navigates and creates the note on open);
+    /// `new_tab` is set when Cmd/Ctrl was held.
+    OpenNote {
+        target: String,
+        resolved: Option<String>,
+        new_tab: bool,
+    },
+    /// A regular `[text](url)` link was clicked.
+    OpenUrl { url: String },
 }
 
 /// Typing runs coalesce into one undo group within this window.
@@ -185,8 +213,27 @@ pub(crate) struct FrameLine {
     /// offsets — map through `display` to reach doc offsets.
     pub wrapped: WrappedLine,
     pub display: DisplayLine,
-    /// Row height for this line (headings render taller than body text).
+    /// Row height for this line (headings render taller than body text;
+    /// block widget lines report the WIDGET height with a single row).
     pub line_height: Pixels,
+    /// Checkbox hit targets (window coords at paint time), inflated past
+    /// the painted glyph for a comfortable click target.
+    pub checkboxes: Vec<Bounds<Pixels>>,
+    /// Clickable link spans, as display byte ranges.
+    pub links: Vec<(Range<usize>, LinkHit)>,
+    /// Set when the line rendered as an atomic block widget.
+    pub block: Option<crate::decor::BlockRole>,
+}
+
+/// What a click on a link span should do — resolved at prepaint time so the
+/// mouse path never re-parses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LinkHit {
+    Wikilink {
+        target: String,
+        resolved: Option<String>,
+    },
+    Url(String),
 }
 
 pub struct MarkdownEditor {
@@ -203,8 +250,12 @@ pub struct MarkdownEditor {
     pub(crate) wrap_width: Option<Pixels>,
     pub(crate) last_frame: Option<FrameLayout>,
     pub(crate) notes: std::sync::Arc<dyn NotesProvider>,
+    pub(crate) images: std::sync::Arc<dyn ImageStore>,
     last_user_edit: Option<(Instant, usize)>,
     is_selecting: bool,
+    /// A link under the pointer at mouse-down; navigation fires on mouse-up
+    /// unless the pointer dragged away first (drag-select wins over click).
+    pending_link: Option<(LinkHit, Point<Pixels>)>,
 }
 
 impl EventEmitter<EditorEvent> for MarkdownEditor {}
@@ -224,8 +275,10 @@ impl MarkdownEditor {
             wrap_width: None,
             last_frame: None,
             notes: std::sync::Arc::new(NoNotes),
+            images: std::sync::Arc::new(NoImages),
             last_user_edit: None,
             is_selecting: false,
+            pending_link: None,
         }
     }
 
@@ -233,6 +286,12 @@ impl MarkdownEditor {
     /// [`NoNotes`] (every wikilink broken) until the shell sets a real one.
     pub fn set_notes_provider(&mut self, notes: std::sync::Arc<dyn NotesProvider>) {
         self.notes = notes;
+    }
+
+    /// Inject the vault's image store for block-image widget sizing. Defaults
+    /// to [`NoImages`] (placeholder boxes at the estimated height).
+    pub fn set_image_store(&mut self, images: std::sync::Arc<dyn ImageStore>) {
+        self.images = images;
     }
 
     pub fn text(&self) -> String {
@@ -563,6 +622,11 @@ impl MarkdownEditor {
             let rows = line.wrapped.wrap_boundaries().len() + 1;
             let height = line.line_height * rows as f32;
             if y < line.y + height {
+                // Clicking a block image places the caret at the END of its
+                // line (TS `ImageWidget` mousedown parity).
+                if line.block == Some(crate::decor::BlockRole::Image) {
+                    return self.buffer.line_end_byte(line.doc_line);
+                }
                 let local = gpui::point(x.max(px(0.)), y - line.y);
                 let ix = match line.wrapped.closest_index_for_position(local, line.line_height)
                 {
@@ -583,7 +647,83 @@ impl MarkdownEditor {
             .unwrap_or_else(|| self.buffer.len_bytes())
     }
 
+    /// The checkbox hit at a window position, as the doc line it toggles.
+    fn checkbox_hit(&self, position: Point<Pixels>) -> Option<usize> {
+        let frame = self.last_frame.as_ref()?;
+        for line in &frame.lines {
+            if line.checkboxes.iter().any(|b| b.contains(&position)) {
+                return Some(line.doc_line);
+            }
+        }
+        None
+    }
+
+    /// The link span under a window position, if any.
+    fn link_hit(&self, position: Point<Pixels>) -> Option<LinkHit> {
+        let frame = self.last_frame.as_ref()?;
+        let y = position.y - frame.bounds.top() + frame.scroll_top;
+        let x = position.x - frame.bounds.left();
+        for line in &frame.lines {
+            if line.links.is_empty() {
+                continue;
+            }
+            let rows = line.wrapped.wrap_boundaries().len() + 1;
+            let height = line.line_height * rows as f32;
+            if y < line.y || y >= line.y + height {
+                continue;
+            }
+            let local = gpui::point(x.max(px(0.)), y - line.y);
+            let ix = match line.wrapped.index_for_position(local, line.line_height) {
+                Ok(ix) => ix,
+                // Between/past glyphs — not ON a link's text.
+                Err(_) => return None,
+            };
+            return line
+                .links
+                .iter()
+                .find(|(range, _)| range.contains(&ix))
+                .map(|(_, hit)| hit.clone());
+        }
+        None
+    }
+
+    /// Toggle the FIRST `[ ]`/`[x]` on `line` (TS `toggleCheckbox` parity):
+    /// a single-char `Command` transaction that keeps the selection where it
+    /// was, never focuses the editor, and emits `ContentChanged` (autosave).
+    pub fn toggle_checkbox_at_line(&mut self, line: usize, cx: &mut Context<Self>) -> bool {
+        if line >= self.buffer.len_lines() {
+            return false;
+        }
+        let text = self.buffer.line_text(line);
+        let Some((local, replacement)) = crate::decor::checkbox_toggle_edit(&text) else {
+            return false;
+        };
+        let at = self.buffer.line_start_byte(line) + local;
+        let old = self.buffer.slice(at..at + 1);
+        let sel = (self.anchor, self.head); // same-length edit: offsets stable
+        self.apply_edit(
+            ChangeSet::single(at..at + 1, old, replacement.to_string()),
+            sel,
+            EditSource::Command,
+            cx,
+        );
+        true
+    }
+
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A checkbox click toggles WITHOUT moving the caret and WITHOUT
+        // taking focus (checked before focus, mirroring the TS widget's
+        // prevented mousedown).
+        if let Some(line) = self.checkbox_hit(event.position) {
+            self.toggle_checkbox_at_line(line, cx);
+            return;
+        }
+        // A link press arms navigation; it fires on mouse-up unless the
+        // pointer drags away (drag-select through a link stays a selection).
+        self.pending_link = self
+            .link_hit(event.position)
+            .map(|hit| (hit, event.position));
+
         window.focus(&self.focus_handle);
         self.is_selecting = true;
         let offset = self.offset_for_position(event.position);
@@ -596,14 +736,34 @@ impl MarkdownEditor {
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, down_at)) = &self.pending_link {
+            let delta = event.position - *down_at;
+            if delta.x.abs() > px(3.) || delta.y.abs() > px(3.) {
+                self.pending_link = None;
+            }
+        }
         if self.is_selecting {
             self.head = self.offset_for_position(event.position);
             cx.notify();
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.is_selecting = false;
+        if let Some((hit, _)) = self.pending_link.take() {
+            match hit {
+                LinkHit::Wikilink { target, resolved } => {
+                    // Broken links still emit — desktop navigates and creates
+                    // the note on open (spec editor.md).
+                    cx.emit(EditorEvent::OpenNote {
+                        target,
+                        resolved,
+                        new_tab: event.modifiers.secondary(),
+                    });
+                }
+                LinkHit::Url(url) => cx.emit(EditorEvent::OpenUrl { url }),
+            }
+        }
     }
 
     fn on_scroll_wheel(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {

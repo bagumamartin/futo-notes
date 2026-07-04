@@ -4,16 +4,22 @@
 //! emission in `src/lib/liveMarkdownTransform.ts`.
 //!
 //! Port fidelity notes (fixtures count DOM elements, so shapes matter):
-//! - `clip_marks` ports `clipMark`: a style span splits around inner
-//!   concealed marker ranges, then spans are cut into atomic intervals at
-//!   every boundary — one interval == one rendered DOM span in CM6.
+//! - Two span outputs per line, for two consumers:
+//!   [`LineDecor::spans`] are FLATTENED atomic intervals (`clip_marks`) — the
+//!   element layer turns them into non-overlapping `TextRun`s.
+//!   [`LineDecor::elements`] mirror the CM6 DOM: one entry per mark, split
+//!   only around replaced ranges (conceals + widgets) — marks NEST in CM6
+//!   (a `#tag` inside a task keeps ONE `.cm-md-task` element), so the
+//!   fixture harness counts `elements`, never `spans`.
 //! - A revealed fenced-code block emits NO decorations at all (the TS
-//!   early-returns before `processCode` for reveal-touched blocks).
-//! - Wikilinks resolve against an empty note set for now (always broken,
-//!   display == title, no substitution widget); the notes provider arrives
-//!   with M-E3.
-//! - The header tag block is recognized by `BlockMap` but not yet concealed
-//!   (M-E3); inline tags are also M-E3.
+//!   early-returns before `processCode` for reveal-touched blocks); a
+//!   revealed HR likewise renders raw with no styling.
+//! - Tables render as ONE `sf-table` block widget on the region's first
+//!   line (continuation lines conceal fully); cursor/selection touching the
+//!   region dissolves it to raw markdown lines — the spec's raw-reveal
+//!   interim (in-place cell editing is M-E6).
+//! - Wikilinks display the shortest unique path suffix (or the `|alias`)
+//!   via a substitution widget when it differs from the on-disk title.
 
 pub mod reveal;
 
@@ -24,6 +30,7 @@ use crate::parse::block::{
     parse_list_line, parse_quote_line, BlockKind, BlockMap, FenceRole, ListMarker,
 };
 use crate::parse::inline::{parse_inline, InlineKind};
+use crate::parse::table::{parse_markdown_table, ParsedTable};
 use reveal::{selection_touches_range, selection_within_marker_range, RevealState};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,14 +90,32 @@ pub enum WidgetKind {
     /// Task checkbox; renders as a square glyph in the element, contributes no
     /// display text so the task content class carries the visible text.
     Checkbox { checked: bool },
-    /// Inline/block image (`cm-md-image-widget`). Zero-width in display text
-    /// for now — actual image rendering lands in M-E4.
-    Image,
+    /// Image (`cm-md-image-widget`). Zero-width in display text (an `<img>`
+    /// contributes no innerText); the element paints it (placeholder box at
+    /// the estimated/measured height via the shell's `ImageStore`).
+    Image { alt: String, src: String },
+    /// Horizontal rule (`cm-md-hr-widget`) replacing a thematic-break line.
+    Hr,
+    /// A whole table region rendered as one widget (`sf-table`) on the
+    /// region's FIRST line. Display text is the cell text (the DOM widget's
+    /// innerText), so `visible_text_contains` fixtures still see cell words.
+    Table(ParsedTable),
+    /// Wikilink title replaced by its display text — the shortest unique
+    /// path suffix, or the `[[target|alias]]` alias. Carries the same
+    /// classes/attr as the plain wikilink mark.
+    WikilinkDisplay {
+        display: String,
+        target: String,
+        broken: bool,
+    },
 }
 
 impl WidgetKind {
-    /// The text the widget occupies in the display string. Bullet/number glyphs
-    /// are visible; checkbox/image contribute nothing (painted separately).
+    /// The text the widget occupies in the display string — what the DOM
+    /// widget contributes to `.cm-content` innerText. Bullet/number glyphs
+    /// and substituted wikilink titles are visible; checkbox/image/HR
+    /// contribute nothing (painted separately); tables contribute their
+    /// cell text.
     pub fn display_text(&self) -> String {
         match self {
             WidgetKind::CodeLangLabel(label) => label.clone(),
@@ -98,7 +123,27 @@ impl WidgetKind {
                 ["•", "◦", "▪"][depth % 3].to_string()
             }
             WidgetKind::Number { n } => format!("{n}."),
-            WidgetKind::Checkbox { .. } | WidgetKind::Image => String::new(),
+            WidgetKind::Checkbox { .. } | WidgetKind::Image { .. } | WidgetKind::Hr => {
+                String::new()
+            }
+            WidgetKind::Table(table) => {
+                // Space-joined (never `\n` — a display LINE must stay
+                // single-line); `visible_text_contains` still sees cell words.
+                let mut rows: Vec<String> = Vec::with_capacity(table.rows.len() + 1);
+                let join = |cells: &[crate::parse::table::TableCell]| {
+                    cells
+                        .iter()
+                        .map(|c| c.content.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                rows.push(join(&table.headers));
+                for row in &table.rows {
+                    rows.push(join(row));
+                }
+                rows.join(" ")
+            }
+            WidgetKind::WikilinkDisplay { display, .. } => display.clone(),
         }
     }
 }
@@ -125,13 +170,29 @@ pub enum LineStyle {
     List { indent_level: usize },
 }
 
-/// One atomic styled interval (post clip + split): renders as exactly one
-/// span in the DOM model the fixtures count. Ranges are line-local bytes.
+/// One styled interval. In [`LineDecor::spans`] these are atomic flattened
+/// intervals (possibly several styles each); in [`LineDecor::elements`] each
+/// carries exactly one mark's styles — one entry per rendered DOM element.
+/// Ranges are line-local bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StyleSpan {
     pub range: Range<usize>,
     pub styles: Vec<StyleKind>,
     pub attrs: Vec<(String, String)>,
+}
+
+/// The atomic block-widget role of a line: vertical motion skips these and
+/// the element gives them widget heights. `None` for ordinary text lines
+/// and for block-widget SOURCES currently revealed to raw markdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockRole {
+    Hr,
+    /// First line of a table region (carries the `sf-table` widget).
+    TableFirst,
+    /// Subsequent line of a table region (fully concealed, zero height).
+    TableCont,
+    /// A paragraph consisting solely of one `![alt](src)` image.
+    Image,
 }
 
 /// All decorations for one document line, in line-local byte offsets.
@@ -142,7 +203,13 @@ pub struct LineDecor {
     pub conceals: Vec<Range<usize>>,
     /// Ranges replaced by widget display text.
     pub widgets: Vec<(Range<usize>, WidgetKind)>,
+    /// Flattened atomic intervals — the element layer's `TextRun` source.
     pub spans: Vec<StyleSpan>,
+    /// CM6-DOM-shaped elements (marks split only around replaced ranges,
+    /// nesting preserved) — what the fixture harness counts.
+    pub elements: Vec<StyleSpan>,
+    /// Set when the whole line renders as an atomic block widget.
+    pub block: Option<BlockRole>,
 }
 
 /// A style mark before clipping/splitting (may overlap other marks).
@@ -224,15 +291,56 @@ pub fn line_decorations(
             vec![0..text.len()]
         };
         return LineDecor {
-            line_style: None,
             conceals,
-            widgets: vec![],
-            spans: vec![],
+            ..Default::default()
         };
     }
 
     if info.fence_role.is_some() {
         return fence_line_decorations(buffer, blocks, line, &text, reveal);
+    }
+
+    // Horizontal rule: an atomic block widget; a caret/selection touching the
+    // line dissolves it to the raw `---` with NO styling (the TS skips all
+    // processing for reveal-touched block-sensitive nodes).
+    if info.kind == BlockKind::Hr {
+        if selection_touches_range(reveal, line_start, line_end) {
+            return LineDecor::default();
+        }
+        return LineDecor {
+            widgets: vec![(0..text.len(), WidgetKind::Hr)],
+            block: Some(BlockRole::Hr),
+            ..Default::default()
+        };
+    }
+
+    // Table region: rendered as ONE widget on the first line; the rest of
+    // the region conceals. Reveal is REGION-scoped (like fences): touching
+    // any part shows every line as raw markdown (which then styles below as
+    // ordinary paragraphs — pipes stay literal, inline constructs render).
+    if let Some(region) = blocks.table_region_at(line) {
+        let from = buffer.line_start_byte(region.header_line);
+        let to = buffer.line_end_byte(region.last_line);
+        if !selection_touches_range(reveal, from, to) {
+            if line == region.header_line {
+                let parsed = parse_markdown_table(&buffer.slice(from..to)).unwrap_or_default();
+                return LineDecor {
+                    widgets: vec![(0..text.len(), WidgetKind::Table(parsed))],
+                    block: Some(BlockRole::TableFirst),
+                    ..Default::default()
+                };
+            }
+            let conceals = if text.is_empty() {
+                vec![]
+            } else {
+                vec![0..text.len()]
+            };
+            return LineDecor {
+                conceals,
+                block: Some(BlockRole::TableCont),
+                ..Default::default()
+            };
+        }
     }
 
     let mut conceals: Vec<Range<usize>> = Vec::new();
@@ -376,14 +484,65 @@ pub fn line_decorations(
         &mut widgets,
     );
 
+    // A paragraph that is solely one (unrevealed) image renders as a block
+    // image widget — atomic for vertical motion, own height in the element.
+    let block = if info.kind == BlockKind::Paragraph {
+        sole_image_range(&text)
+            .filter(|r| {
+                !selection_touches_range(reveal, line_start + r.start, line_start + r.end)
+            })
+            .map(|_| BlockRole::Image)
+    } else {
+        None
+    };
+
     conceals.sort_by_key(|r| r.start);
-    let spans = clip_marks(marks, &conceals);
+    let spans = clip_marks(&marks, &conceals);
+    let elements = mark_elements(&marks, &conceals, &widgets);
     LineDecor {
         line_style,
         conceals,
         widgets,
         spans,
+        elements,
+        block,
     }
+}
+
+/// The byte range of the single `![alt](src)` image when the line contains
+/// nothing else (modulo whitespace) — the block-image widget case.
+pub(crate) fn sole_image_range(text: &str) -> Option<Range<usize>> {
+    if !text.trim_start().starts_with("![") {
+        return None;
+    }
+    match find_images(text).as_slice() {
+        [only]
+            if text[..only.range.start].trim().is_empty()
+                && text[only.range.end..].trim().is_empty() =>
+        {
+            Some(only.range.clone())
+        }
+        _ => None,
+    }
+}
+
+/// The single-char edit that toggles the FIRST `[ ]`/`[x]`/`[X]` on the
+/// line — a verbatim port of `TaskCheckboxWidget.toggleCheckbox` (the TS
+/// matches `/\[([ xX])\]/` against the whole line text). Returns the
+/// line-local byte offset of the state char and its replacement, or `None`
+/// when the line has no checkbox.
+pub fn checkbox_toggle_edit(line_text: &str) -> Option<(usize, char)> {
+    let b = line_text.as_bytes();
+    for i in 0..b.len().saturating_sub(2) {
+        if b[i] == b'[' && b[i + 2] == b']' {
+            match b[i + 1] {
+                b' ' => return Some((i + 1, 'x')),
+                b'x' | b'X' => return Some((i + 1, ' ')),
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 fn fence_line_decorations(
@@ -452,7 +611,7 @@ fn fence_line_decorations(
         line_style: Some(LineStyle::CodeBlock(pos)),
         conceals,
         widgets,
-        spans: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -669,12 +828,19 @@ fn process_inline_content(
     let inside_wikilink =
         |r: &Range<usize>| wikilinks.iter().any(|w| w.start <= r.start && r.end <= w.end);
 
-    let images: Vec<Range<usize>> = find_images(content)
+    let images: Vec<BracketLink> = find_images(content)
         .into_iter()
-        .map(|im| shift(&im.range))
-        .filter(|r| !in_code(r.start) && !inside_wikilink(r))
+        .map(|im| BracketLink {
+            range: shift(&im.range),
+            text: shift(&im.text),
+        })
+        .filter(|im| !in_code(im.range.start) && !inside_wikilink(&im.range))
         .collect();
-    let inside_image = |r: &Range<usize>| images.iter().any(|im| im.start <= r.start && r.end <= im.end);
+    let inside_image = |r: &Range<usize>| {
+        images
+            .iter()
+            .any(|im| im.range.start <= r.start && r.end <= im.range.end)
+    };
 
     let links: Vec<BracketLink> = find_links(content)
         .into_iter()
@@ -738,38 +904,78 @@ fn process_inline_content(
             conceals.push(lk.range.start..lk.text.start); // `[`
             conceals.push(lk.text.end..lk.range.end); // `](url)`
         }
+        // The URL rides along as an attr so the element layer can emit
+        // `OpenUrl` on click without re-parsing (harness attr checks only
+        // look at asserted keys, so the extra attr is inert there).
+        let url = text[lk.text.end + 2..lk.range.end - 1]
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_string();
         marks.push(Mark {
             range: lk.text.clone(),
             style: StyleKind::Link,
-            attrs: vec![],
+            attrs: vec![("data-url".into(), url)],
         });
     }
 
     // ── Images `![alt](url)` ──
     for im in &images {
-        let revealed = selection_touches_range(reveal, line_start + im.start, line_start + im.end);
+        let revealed = selection_touches_range(
+            reveal,
+            line_start + im.range.start,
+            line_start + im.range.end,
+        );
         if !revealed {
-            widgets.push((im.clone(), WidgetKind::Image));
+            let alt = text[im.text.clone()].to_string();
+            let src = text[im.text.end + 2..im.range.end - 1]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            widgets.push((im.range.clone(), WidgetKind::Image { alt, src }));
         }
         // When revealed the raw source shows through (no widget, no conceal).
     }
 
-    // ── Wikilinks `[[target]]` / `[[target|alias]]` ──
+    // ── Wikilinks `[[target]]` ──
     for w in &wikilinks {
         let revealed = selection_touches_range(reveal, line_start + w.start, line_start + w.end);
+        // TS parity (liveMarkdownTransform + spec editor.md): the WHOLE inner
+        // text is the target — `[[target|alias]]` resolves on "target|alias"
+        // verbatim (there is no alias splitting; the spec pins this via the
+        // relink rules). Display is the shortest unique path suffix of the
+        // resolved id; a broken link displays its raw title.
+        let title = w.target.as_str();
+        let resolved = futo_notes_model::resolve_wikilink(title, note_ids);
+        let broken = resolved.is_none();
+        let display = match &resolved {
+            Some(id) => futo_notes_model::shortest_unique_suffix(id, note_ids),
+            None => title.to_string(),
+        };
         if !revealed {
             conceals.push(w.start..w.start + 2);
             conceals.push(w.end - 2..w.end);
+            // When the display text differs from the on-disk title, swap the
+            // title for a substitution widget (the TS WikilinkDisplayWidget);
+            // revealing the link shows the raw text so editing stays
+            // predictable.
+            if display != title {
+                widgets.push((
+                    w.start + 2..w.end - 2,
+                    WidgetKind::WikilinkDisplay {
+                        display,
+                        target: title.to_string(),
+                        broken,
+                    },
+                ));
+                continue;
+            }
         }
-        // Target = text before the first `|` (the display alias is kept
-        // verbatim; the shortest-unique-suffix substitution widget is deferred
-        // — no fixture exercises it and it needs a widget carrying attrs).
-        let link_target = w.target.split('|').next().unwrap_or("").trim();
-        let broken = futo_notes_model::resolve_wikilink(link_target, note_ids).is_none();
         marks.push(Mark {
             range: w.start + 2..w.end - 2,
             style: StyleKind::Wikilink { broken },
-            attrs: vec![("data-wikilink".into(), link_target.to_string())],
+            attrs: vec![("data-wikilink".into(), title.to_string())],
         });
     }
 
@@ -787,44 +993,82 @@ fn process_inline_content(
     }
 }
 
+/// Split `range` around every intersecting range in `replaced`. Returns the
+/// surviving sub-ranges, in order.
+fn split_around(range: &Range<usize>, replaced: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut parts = vec![range.clone()];
+    for r in replaced {
+        if r.end <= range.start || r.start >= range.end {
+            continue;
+        }
+        let mut next = Vec::with_capacity(parts.len() + 1);
+        for p in parts {
+            if r.end <= p.start || r.start >= p.end {
+                next.push(p);
+                continue;
+            }
+            if r.start > p.start {
+                next.push(p.start..r.start);
+            }
+            if r.end < p.end {
+                next.push(r.end..p.end);
+            }
+        }
+        parts = next;
+    }
+    parts.retain(|p| p.start < p.end);
+    parts
+}
+
+/// The CM6 DOM shape: ONE element per mark piece, where a mark splits only
+/// around REPLACED ranges (conceals + widget substitutions — a replacement
+/// breaks the surrounding span into siblings in the DOM). Overlapping marks
+/// NEST rather than split each other (a `#tag` inside a task item leaves one
+/// `.cm-md-task` element with a `.cm-md-tag` child), so this is what the
+/// fixture harness counts — never the flattened [`LineDecor::spans`].
+fn mark_elements(
+    marks: &[Mark],
+    conceals: &[Range<usize>],
+    widgets: &[(Range<usize>, WidgetKind)],
+) -> Vec<StyleSpan> {
+    let mut replaced: Vec<Range<usize>> = conceals.to_vec();
+    replaced.extend(widgets.iter().map(|(r, _)| r.clone()));
+    replaced.sort_by_key(|r| r.start);
+
+    let mut out = Vec::new();
+    for mark in marks {
+        if mark.range.start >= mark.range.end {
+            continue;
+        }
+        for piece in split_around(&mark.range, &replaced) {
+            out.push(StyleSpan {
+                range: piece,
+                styles: vec![mark.style.clone()],
+                attrs: mark.attrs.clone(),
+            });
+        }
+    }
+    // Document order (emission order preserved at equal starts).
+    out.sort_by_key(|s| s.range.start);
+    out
+}
+
 /// Port of `clipMark` + CM6 span building: split every mark around the
 /// concealed ranges, then cut the results into atomic intervals at every
 /// boundary. Each interval carries the styles (in emission order) and the
 /// merged attrs of the marks covering it.
-fn clip_marks(marks: Vec<Mark>, conceals: &[Range<usize>]) -> Vec<StyleSpan> {
+fn clip_marks(marks: &[Mark], conceals: &[Range<usize>]) -> Vec<StyleSpan> {
     let mut pieces: Vec<Mark> = Vec::new();
     for mark in marks {
         if mark.range.start >= mark.range.end {
             continue;
         }
-        let mut parts = vec![mark.range.clone()];
-        for r in conceals {
-            if r.end <= mark.range.start || r.start >= mark.range.end {
-                continue;
-            }
-            let mut next = Vec::with_capacity(parts.len() + 1);
-            for p in parts {
-                if r.end <= p.start || r.start >= p.end {
-                    next.push(p);
-                    continue;
-                }
-                if r.start > p.start {
-                    next.push(p.start..r.start);
-                }
-                if r.end < p.end {
-                    next.push(r.end..p.end);
-                }
-            }
-            parts = next;
-        }
-        for p in parts {
-            if p.start < p.end {
-                pieces.push(Mark {
-                    range: p,
-                    style: mark.style.clone(),
-                    attrs: mark.attrs.clone(),
-                });
-            }
+        for p in split_around(&mark.range, conceals) {
+            pieces.push(Mark {
+                range: p,
+                style: mark.style.clone(),
+                attrs: mark.attrs.clone(),
+            });
         }
     }
 
@@ -916,9 +1160,19 @@ mod tests {
     #[test]
     fn image_hidden_as_widget_when_blurred() {
         let d = decor("![alt](https://example.com/x.png)", RevealState::blurred(), 0);
-        assert_eq!(widget_count(&d, &WidgetKind::Image), 1);
+        let image = WidgetKind::Image {
+            alt: String::new(),
+            src: String::new(),
+        };
+        assert_eq!(widget_count(&d, &image), 1);
         // Not mistaken for a link.
         assert_eq!(has_style(&d, &StyleKind::Link), 0);
+        // A line that is ONLY the image renders as a block image widget.
+        assert_eq!(d.block, Some(BlockRole::Image));
+        // Inline (text around it): still a widget, but not a block line.
+        let d = decor("before ![alt](x.png) after", RevealState::blurred(), 0);
+        assert_eq!(widget_count(&d, &image), 1);
+        assert_eq!(d.block, None);
     }
 
     #[test]
@@ -1123,5 +1377,92 @@ mod tests {
         assert_eq!(format_code_lang("ruby"), "Ruby");
         assert_eq!(format_code_lang("javascript"), "JavaScript");
         assert_eq!(format_code_lang("zig"), "Zig");
+    }
+
+    // ── M-E4: elements shape, block widgets, checkbox toggle ──
+
+    fn element_count(d: &LineDecor, style: &StyleKind) -> usize {
+        d.elements
+            .iter()
+            .filter(|s| s.styles.contains(style))
+            .count()
+    }
+
+    #[test]
+    fn elements_keep_nested_marks_whole_but_split_around_conceals() {
+        // Tag inside a task: ONE task element (nesting), one tag element.
+        let d = decor("- [x] Write spec #done", RevealState::blurred(), 0);
+        assert_eq!(element_count(&d, &StyleKind::TaskContent), 1);
+        assert_eq!(element_count(&d, &StyleKind::Tag), 1);
+        // But the flattened spans split at the tag boundary (TextRun source).
+        assert_eq!(has_style(&d, &StyleKind::TaskContent), 2);
+
+        // Inner concealed markers DO split the outer mark into sibling
+        // elements (a replacement breaks the span in the DOM).
+        let d = decor("*italic **bold-italic** italic*", RevealState::blurred(), 0);
+        assert_eq!(element_count(&d, &StyleKind::Emphasis), 3);
+        assert_eq!(element_count(&d, &StyleKind::Strong), 1);
+    }
+
+    #[test]
+    fn hr_is_block_widget_unless_revealed() {
+        let d = decor("---", RevealState::blurred(), 0);
+        assert_eq!(d.block, Some(BlockRole::Hr));
+        assert_eq!(d.widgets, vec![(0..3, WidgetKind::Hr)]);
+        // Caret on the line: raw, unstyled.
+        let d = decor("---", RevealState::caret(1), 0);
+        assert_eq!(d.block, None);
+        assert!(d.widgets.is_empty());
+        assert!(d.spans.is_empty());
+    }
+
+    #[test]
+    fn table_region_first_line_carries_widget_rest_conceals() {
+        let text = "| A | B |\n|---|---|\n| 1 | 2 |";
+        let d = decor(text, RevealState::blurred(), 0);
+        assert_eq!(d.block, Some(BlockRole::TableFirst));
+        assert_eq!(d.widgets.len(), 1);
+        match &d.widgets[0].1 {
+            WidgetKind::Table(t) => {
+                assert_eq!(t.headers.len(), 2);
+                assert_eq!(t.rows.len(), 1);
+            }
+            other => panic!("expected table widget, got {other:?}"),
+        }
+        for line in 1..=2 {
+            let d = decor(text, RevealState::blurred(), line);
+            assert_eq!(d.block, Some(BlockRole::TableCont), "line {line}");
+            assert!(!d.conceals.is_empty());
+            assert!(d.widgets.is_empty());
+        }
+        // Reveal is region-scoped: caret on the BODY row dissolves the header
+        // line's widget too.
+        let caret_in_body = RevealState::caret(text.len() - 2);
+        let d = decor(text, caret_in_body, 0);
+        assert_eq!(d.block, None);
+        assert!(d.widgets.is_empty());
+    }
+
+    #[test]
+    fn checkbox_toggle_edit_matches_first_checkbox() {
+        assert_eq!(checkbox_toggle_edit("- [ ] Buy milk"), Some((3, 'x')));
+        assert_eq!(checkbox_toggle_edit("- [x] Done"), Some((3, ' ')));
+        assert_eq!(checkbox_toggle_edit("- [X] Done"), Some((3, ' ')));
+        assert_eq!(checkbox_toggle_edit("1. [ ] Task"), Some((4, 'x')));
+        assert_eq!(checkbox_toggle_edit("no checkbox here"), None);
+        // TS parity: the regex matches the FIRST [ ]/[x] anywhere on the line.
+        assert_eq!(checkbox_toggle_edit("text [ ] later"), Some((6, 'x')));
+    }
+
+    #[test]
+    fn sole_image_line_is_block_inline_image_is_not() {
+        let d = decor("![alt](x.png)", RevealState::blurred(), 0);
+        assert_eq!(d.block, Some(BlockRole::Image));
+        let d = decor("before ![alt](x.png)", RevealState::blurred(), 0);
+        assert_eq!(d.block, None);
+        // Caret inside the image range reveals the raw source (no widget).
+        let d = decor("![alt](x.png)", RevealState::caret(3), 0);
+        assert_eq!(d.block, None);
+        assert!(d.widgets.is_empty());
     }
 }
