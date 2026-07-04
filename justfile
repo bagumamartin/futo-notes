@@ -383,7 +383,7 @@ clean:
   rm -rf apps/ios/.build apps/ios/.build-device apps/ios/.build-device-release
   rm -rf apps/android/app/build apps/android/build
 
-check: spec-gaps-check toolbar-spec-check test-rust
+check: spec-gaps-check toolbar-spec-check test-rust test-gpui
   pnpm run lint
   pnpm run test:minimal
   pnpm exec tsc --noEmit | head -30
