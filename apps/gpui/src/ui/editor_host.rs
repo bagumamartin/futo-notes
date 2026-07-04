@@ -50,8 +50,16 @@ pub fn render_editor_host(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyEle
                     .child(message),
             )
         })
-        // ── Tag bar seam (M-E5): the note tag chips render here, between the
-        // title and the body. ──
+        // Tag bar (M4b): the note's header-tag chips + inline "+ Tag" input,
+        // between the title and the body. Edits go through editor commands.
+        .child(
+            div()
+                .flex_none()
+                .w_full()
+                .px_6()
+                .pb_1()
+                .child(ws.tag_bar().clone()),
+        )
         .child(
             div()
                 .flex_1()

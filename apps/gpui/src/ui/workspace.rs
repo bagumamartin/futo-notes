@@ -16,6 +16,7 @@ use std::time::Duration;
 use crate::paths;
 use crate::persist;
 use crate::persist::session::SessionEntry;
+use crate::services::editor_bridge::{NotesSnapshot, ShellImageStore, ShellNotesProvider};
 use crate::services::sync_bridge::{SyncBridge, SyncCreds};
 use crate::services::watcher::{self, FsEvent, SuppressionMap};
 use crate::services::{crash, vault};
@@ -37,7 +38,7 @@ use crate::ui::sidebar::{Sidebar, SidebarEvent};
 use crate::ui::settings_sheet;
 use crate::ui::tab_strip::render_tab_strip;
 use crate::ui::text_input::TextInput;
-use futo_notes_editor::{EditorStyle, MarkdownEditor};
+use futo_notes_editor::{EditorEvent, EditorStyle, MarkdownEditor, TagBar};
 use futures::StreamExt;
 use gpui::{
     actions, div, prelude::*, px, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
@@ -85,6 +86,15 @@ pub struct Workspace {
     settings: Entity<SettingsState>,
     sidebar: Entity<Sidebar>,
     editor: Entity<MarkdownEditor>,
+    /// The note tag bar (M4b), mounted above the editor body. Renders the
+    /// header tag block's chips + inline "+ Tag" input, editing via editor
+    /// commands; reads tag suggestions from the editor's `NotesProvider`.
+    tag_bar: Entity<TagBar>,
+    /// The wikilink/tag data the editor's injected [`ShellNotesProvider`] reads
+    /// on its render path. Refreshed from `NotesStore` on every `NotesEvent`
+    /// (the provider is `Send + Sync` and can't hold gpui entities — see
+    /// `services::editor_bridge`).
+    notes_snapshot: Arc<Mutex<NotesSnapshot>>,
     /// The note load/save/rename state machine (M3). Owns the title field and
     /// the debounced-save pipeline; drives the shared `editor` above.
     session: Entity<EditorSession>,
@@ -167,6 +177,40 @@ impl Workspace {
         // Shared self-write suppression map (watcher ↔ vault mutations). Created
         // up front so the editor session (whose saves register here) can share it.
         let suppressions: SuppressionMap = Arc::new(Mutex::new(HashMap::new()));
+
+        // ── Editor ↔ shell seams (M4b) ──
+        // Inject the vault-backed NotesProvider (drives `[[` autocomplete +
+        // wikilink resolution/broken-styling) and ImageStore (clipboard/picker
+        // image save). The provider reads a snapshot the workspace refreshes on
+        // NotesEvent, because the trait is Send+Sync and can't hold gpui
+        // entities (see services::editor_bridge). The tag bar mounts above the
+        // body and edits the header tag block through editor commands.
+        let notes_snapshot: Arc<Mutex<NotesSnapshot>> =
+            Arc::new(Mutex::new(NotesSnapshot::default()));
+        let provider = Arc::new(ShellNotesProvider::new(
+            notes_snapshot.clone(),
+            search.read(cx).service(),
+        ));
+        let image_store = Arc::new(ShellImageStore::new(suppressions.clone()));
+        editor.update(cx, |ed, _| {
+            ed.set_notes_provider(provider);
+            ed.set_image_store(image_store);
+        });
+        let tag_bar = cx.new(|cx| TagBar::new(editor.clone(), cx));
+
+        // Editor navigation / image events (the session owns ContentChanged +
+        // FocusChanged; here we handle the shell-orchestrated concerns).
+        cx.subscribe(&editor, |this: &mut Self, _, event: &EditorEvent, cx| match event {
+            EditorEvent::OpenNote {
+                target,
+                resolved,
+                new_tab,
+            } => this.on_editor_open_note(target.clone(), resolved.clone(), *new_tab, cx),
+            EditorEvent::OpenUrl { url } => this.open_external_url(url.clone(), cx),
+            EditorEvent::PickImageRequested => this.pick_and_insert_image(cx),
+            _ => {}
+        })
+        .detach();
 
         // The note session (M3): owns the title field + the debounced save/rename
         // pipeline, driving the shared `editor`.
@@ -294,8 +338,11 @@ impl Workspace {
         // Re-render so the overlay appears/disappears as the popup toggles.
         cx.observe(&search_popup, |_, _, cx| cx.notify()).detach();
 
-        // Hydrate tabs/session after the first scan lands (needs valid ids).
+        // Keep the editor's wikilink/tag provider snapshot in step with the
+        // store (autocomplete + broken-link styling see new/renamed/deleted
+        // notes + tags), and hydrate tabs/session after the first scan lands.
         cx.subscribe(&notes, |this: &mut Self, _, event: &NotesEvent, cx| {
+            this.refresh_notes_snapshot(cx);
             if matches!(event, NotesEvent::Loaded) {
                 this.begin_hydration(cx);
             }
@@ -333,6 +380,8 @@ impl Workspace {
             settings,
             sidebar,
             editor,
+            tag_bar,
+            notes_snapshot,
             session,
             tabs,
             search,
@@ -1232,6 +1281,153 @@ impl Workspace {
 
     pub(crate) fn editor(&self) -> &Entity<MarkdownEditor> {
         &self.editor
+    }
+
+    pub(crate) fn tag_bar(&self) -> &Entity<TagBar> {
+        &self.tag_bar
+    }
+
+    // ── Editor ↔ shell seams (M4b) ──
+
+    /// Refresh the editor `NotesProvider`'s snapshot from the store (note ids in
+    /// recency order for autocomplete + resolution; tag names for the tag bar's
+    /// suggestions). Cheap; runs on every `NotesEvent`.
+    fn refresh_notes_snapshot(&self, cx: &Context<Self>) {
+        let store = self.notes.read(cx);
+        let note_ids: Vec<String> = store.notes().iter().map(|n| n.id.clone()).collect();
+        let tag_names: Vec<String> = store.tag_counts().into_keys().collect();
+        if let Ok(mut snap) = self.notes_snapshot.lock() {
+            snap.note_ids = note_ids;
+            snap.tag_names = tag_names;
+        }
+    }
+
+    /// A wikilink was clicked. A resolved link navigates (Cmd/Ctrl+click → a new
+    /// background tab; the editor event collapses the modifier to a single
+    /// `new_tab` bool, so Cmd+Shift+click's Foreground can't be distinguished
+    /// and we default the new-tab case to Background — the common case). A
+    /// broken link navigates too, creating the note on the fly (editor.md
+    /// desktop create-on-missing).
+    fn on_editor_open_note(
+        &mut self,
+        target: String,
+        resolved: Option<String>,
+        new_tab: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = if new_tab {
+            OpenMode::Background
+        } else {
+            OpenMode::Current
+        };
+        match resolved {
+            Some(id) => self.open_note_id(id, mode, cx),
+            None => self.create_and_open_missing(target, mode, cx),
+        }
+    }
+
+    /// Create the note a broken wikilink points at, then open it (create-on-
+    /// missing). The raw `[[target]]` inner text is split into (folder, title)
+    /// via `split_id`; `vault::create_note_titled` `make_id`s + collision-
+    /// resolves it, and we open the FINAL id, keeping body focus (list.md).
+    fn create_and_open_missing(&mut self, target: String, mode: OpenMode, cx: &mut Context<Self>) {
+        let (folder, title) = futo_notes_model::split_id(target.trim());
+        if title.trim().is_empty() {
+            return; // e.g. `[[ ]]` or `[[Folder/]]` — nothing to create.
+        }
+        let suppressions = self.suppressions.clone();
+        cx.spawn(async move |this, cx| {
+            let created = cx
+                .background_spawn(async move {
+                    vault::create_note_titled(&suppressions, &folder, &title)
+                })
+                .await;
+            this.update(cx, |ws, cx| match created {
+                Ok(meta) => {
+                    let id = meta.id.clone();
+                    let rel = format!("{id}.md");
+                    ws.notes.update(cx, |n, cx| n.upsert(meta, cx));
+                    ws.search.read(cx).service().notify_changed(rel);
+                    ws.open_note_id(id, mode, cx);
+                    ws.needs_editor_focus = true;
+                    cx.notify();
+                }
+                Err(err) => {
+                    ws.toasts
+                        .update(cx, |t, cx| t.show(format!("Could not create note: {err}"), cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A regular `[text](url)` link was clicked → hand it to the OS opener. Runs
+    /// on the background executor (`open::that` spawns a helper process).
+    fn open_external_url(&mut self, url: String, cx: &mut Context<Self>) {
+        cx.background_spawn(async move {
+            if let Err(err) = open::that(&url) {
+                eprintln!("[gpui] failed to open url {url}: {err}");
+            }
+        })
+        .detach();
+    }
+
+    /// The slash-menu "Image" command fired → pick an image off the UI thread,
+    /// save it into the vault, then insert `![](filename)` at the caret.
+    fn pick_and_insert_image(&mut self, cx: &mut Context<Self>) {
+        let editor = self.editor.clone();
+        let toasts = self.toasts.clone();
+        let suppressions = self.suppressions.clone();
+        cx.spawn(async move |_, cx| {
+            // The native picker must not block the UI thread; AsyncFileDialog is
+            // driven on the background executor (mirrors change_notes_dir).
+            let picked = cx
+                .background_spawn(async move {
+                    rfd::AsyncFileDialog::new()
+                        .add_filter(
+                            "Images",
+                            &[
+                                "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico", "avif",
+                                "heic",
+                            ],
+                        )
+                        .set_title("Insert image")
+                        .pick_file()
+                        .await
+                        .map(|h| h.path().to_path_buf())
+                })
+                .await;
+            let Some(path) = picked else {
+                return;
+            };
+            // Read the bytes + extension and save into the vault on the
+            // background executor (blocking I/O).
+            let saved = cx
+                .background_spawn(async move {
+                    let ext = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                    vault::save_image(&suppressions, &bytes, &ext)
+                })
+                .await;
+            match saved {
+                Ok(filename) => {
+                    editor
+                        .update(cx, |ed, cx| ed.insert_image_markdown(&filename, cx))
+                        .ok();
+                }
+                Err(err) => {
+                    toasts
+                        .update(cx, |t, cx| t.show(format!("Could not add image: {err}"), cx))
+                        .ok();
+                }
+            }
+        })
+        .detach();
     }
 
     /// A `create_and_open` finished: open the created note in the current tab and

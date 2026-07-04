@@ -39,6 +39,10 @@ notify = "8.2.0"
 # workspace lock via tauri-plugin-dialog; AsyncFileDialog keeps the panel off
 # the UI thread.
 rfd = "0.16"
+# OS opener for external `[text](url)` links clicked in the editor (M4b). Runs
+# `open`/`xdg-open`/`start` in a helper process off the UI thread. Already in
+# the workspace lock (transitive); this adds the direct manifest edge.
+open = "5"
 # Crash-report POST to the collector. `blocking` client spins its own internal
 # runtime, so it runs on GPUI's background executor without a tokio reactor in
 # scope (the async client would panic — no reactor). Reused from the workspace

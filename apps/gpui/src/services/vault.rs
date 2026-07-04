@@ -190,6 +190,20 @@ pub fn create_note(suppressed: &SuppressionMap, folder: &str) -> Result<NoteMeta
     build_metadata(&root, &id)
 }
 
+/// Create a note titled `title` in `folder` (`""` = vault root). Backs the
+/// broken-wikilink create-on-missing path (editor.md): the id is `make_id`'d
+/// from folder+title (sanitizing both) and collision-resolved. Returns the
+/// created note's metadata. Suppresses its watcher echo.
+pub fn create_note_titled(
+    suppressed: &SuppressionMap,
+    folder: &str,
+    title: &str,
+) -> Result<NoteMetadata, String> {
+    let root = paths::notes_root()?;
+    let id = create_note_impl(&root, suppressed, folder, title)?;
+    build_metadata(&root, &id)
+}
+
 fn delete_note_permanent_impl(
     base: &Path,
     suppressed: &SuppressionMap,
@@ -458,11 +472,18 @@ fn save_image_impl(base: &Path, data: &[u8], ext: &str) -> Result<String, String
     Ok(filename)
 }
 
-/// Save image `data` to the vault root as `{ms}-{rand}.{ext}`; returns the
-/// filename. (Editor image paste is M3/M7; this is the shared vault primitive.)
-pub fn save_image(data: &[u8], ext: &str) -> Result<String, String> {
+/// Save image `data` to the vault root as `{ms}-{rand}.{ext}` (collision-free,
+/// space-free); returns the filename to reference in `![](filename)`. Backs the
+/// editor `ImageStore` (clipboard paste + slash-menu picker). Registers watcher
+/// suppression for the written filename — mirroring `create_note_impl`'s
+/// suppress-after-write ordering — so a watcher that ever surfaces image writes
+/// swallows our own (today the watcher gates on `.md`/`.txt`, so this is
+/// belt-and-suspenders).
+pub fn save_image(suppressed: &SuppressionMap, data: &[u8], ext: &str) -> Result<String, String> {
     let root = paths::notes_root()?;
-    save_image_impl(&root, data, ext)
+    let filename = save_image_impl(&root, data, ext)?;
+    suppress_filename(suppressed, &filename);
+    Ok(filename)
 }
 
 #[cfg(test)]
@@ -666,6 +687,18 @@ mod tests {
         // Delete one; the count drops and no note is rewritten.
         delete_image_impl(&base, &newer).unwrap();
         assert_eq!(list_images_impl(&base).unwrap().len(), 1);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn save_image_filename_is_space_free_and_extensioned() {
+        let base = tmp();
+        let name = save_image_impl(&base, b"\x89PNG", "PNG").unwrap();
+        // Extension normalized to lowercase; name carries it.
+        assert!(name.ends_with(".png"), "got {name}");
+        // Collision-free ({ms}-{rand}) and free of whitespace (no ` ` in a link).
+        assert!(!name.chars().any(|c| c.is_whitespace()), "got {name}");
+        assert!(base.join(&name).exists());
         std::fs::remove_dir_all(&base).ok();
     }
 
