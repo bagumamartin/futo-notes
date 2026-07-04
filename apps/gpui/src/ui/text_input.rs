@@ -221,11 +221,77 @@ impl TextInput {
 
     fn on_mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.is_selecting = true;
-        if event.modifiers.shift {
-            self.select_to(self.index_for_mouse_position(event.position), cx);
-        } else {
-            self.move_to(self.index_for_mouse_position(event.position), cx)
+        let offset = self.index_for_mouse_position(event.position);
+        // Double-click selects the word under the pointer; triple-click (or
+        // more) selects the whole field — standard text-input behavior.
+        if event.click_count == 2 {
+            let (start, end) = self.word_range_at(offset);
+            self.selected_range = start..end;
+            self.selection_reversed = false;
+            cx.notify();
+            return;
         }
+        if event.click_count >= 3 {
+            self.selected_range = 0..self.content.len();
+            self.selection_reversed = false;
+            cx.notify();
+            return;
+        }
+        if event.modifiers.shift {
+            self.select_to(offset, cx);
+        } else {
+            self.move_to(offset, cx)
+        }
+    }
+
+    /// Byte range of the word (or same-class run) under `offset`. Three
+    /// char classes — word (alphanumeric or `_`), whitespace, punctuation.
+    fn word_range_at(&self, offset: usize) -> (usize, usize) {
+        let text = self.content.as_ref();
+        if text.is_empty() {
+            return (0, 0);
+        }
+        let local = offset.min(text.len());
+        let ref_byte = if local < text.len() {
+            local
+        } else {
+            text[..local]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let ref_char = text[ref_byte..].chars().next().unwrap();
+        let class = |c: char| -> u8 {
+            if c.is_alphanumeric() || c == '_' {
+                2
+            } else if c.is_whitespace() {
+                0
+            } else {
+                1
+            }
+        };
+        let cls = class(ref_char);
+        let mut start = ref_byte;
+        for (i, c) in text[..ref_byte].char_indices().rev() {
+            if class(c) == cls {
+                start = i;
+            } else {
+                break;
+            }
+        }
+        let mut end = ref_byte + ref_char.len_utf8();
+        for (i, c) in text.char_indices() {
+            if i < end {
+                continue;
+            }
+            if class(c) == cls {
+                end = i + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        (start, end)
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {

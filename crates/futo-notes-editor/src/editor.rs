@@ -74,6 +74,19 @@ actions!(
     ]
 );
 
+/// Character class for double-click word selection: 2 = word (alphanumeric
+/// or `_`), 1 = punctuation, 0 = whitespace. A double-click expands over the
+/// run sharing the clicked char's class.
+fn char_class(c: char) -> u8 {
+    if c.is_alphanumeric() || c == '_' {
+        2
+    } else if c.is_whitespace() {
+        0
+    } else {
+        1
+    }
+}
+
 /// Read-only view of the vault's note ids, used by the editor's wikilink
 /// resolver to distinguish live links from broken ones (and, later, to compute
 /// the shortest-unique-suffix display). Pure and gpui-free; the shell injects a
@@ -2092,28 +2105,109 @@ impl MarkdownEditor {
             self.commit_table_cell(cx);
             self.table_edit = None;
         }
-        // A checkbox click toggles WITHOUT moving the caret and WITHOUT
-        // taking focus (checked before focus, mirroring the TS widget's
-        // prevented mousedown).
-        if let Some(line) = self.checkbox_hit(event.position) {
-            self.toggle_checkbox_at_line(line, cx);
+        // A single click on a checkbox toggles WITHOUT moving the caret and
+        // WITHOUT taking focus (checked before focus, mirroring the TS
+        // widget's prevented mousedown). A double/triple click falls through
+        // to word/line selection.
+        if event.click_count == 1 {
+            if let Some(line) = self.checkbox_hit(event.position) {
+                self.toggle_checkbox_at_line(line, cx);
+                return;
+            }
+        }
+
+        window.focus(&self.focus_handle);
+        let offset = self.offset_for_position(event.position);
+
+        // Double-click selects the word under the pointer; triple-click
+        // selects the whole logical line (standard text-input behavior).
+        if event.click_count >= 2 {
+            self.pending_link = None;
+            let (start, end) = if event.click_count == 2 {
+                self.word_range_at(offset)
+            } else {
+                self.line_range_at(offset)
+            };
+            self.anchor = start;
+            self.head = end;
+            self.is_selecting = true;
+            self.goal_x = None;
+            cx.notify();
             return;
         }
+
         // A link press arms navigation; it fires on mouse-up unless the
         // pointer drags away (drag-select through a link stays a selection).
         self.pending_link = self
             .link_hit(event.position)
             .map(|hit| (hit, event.position));
 
-        window.focus(&self.focus_handle);
         self.is_selecting = true;
-        let offset = self.offset_for_position(event.position);
         self.head = offset;
         if !event.modifiers.shift {
             self.anchor = offset;
         }
         self.goal_x = None;
         cx.notify();
+    }
+
+    /// Byte range of the word (or same-class run) under `offset`, clamped to
+    /// the offset's logical line. Three char classes — word (alphanumeric or
+    /// `_`), whitespace, punctuation — expand over their own class, matching
+    /// the double-click behavior of standard text engines.
+    fn word_range_at(&self, offset: usize) -> (usize, usize) {
+        let line = self.buffer.byte_to_line(offset);
+        let ls = self.buffer.line_start_byte(line);
+        let le = self.buffer.line_end_byte(line);
+        let text = self.buffer.slice(ls..le);
+        if text.is_empty() {
+            return (ls, ls);
+        }
+        let local = offset.saturating_sub(ls).min(text.len());
+        // Reference char: the one at the click, or the last char when the
+        // click lands at the line end.
+        let ref_byte = if local < text.len() {
+            local
+        } else {
+            text[..local]
+                .char_indices()
+                .next_back()
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let ref_char = text[ref_byte..].chars().next().unwrap();
+        let cls = char_class(ref_char);
+
+        let mut start = ref_byte;
+        for (i, c) in text[..ref_byte].char_indices().rev() {
+            if char_class(c) == cls {
+                start = i;
+            } else {
+                break;
+            }
+        }
+        let mut end = ref_byte + ref_char.len_utf8();
+        for (i, c) in text.char_indices() {
+            if i < end {
+                continue;
+            }
+            if char_class(c) == cls {
+                end = i + c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        (ls + start, ls + end)
+    }
+
+    /// Byte range of the logical line under `offset` (triple-click), excluding
+    /// the trailing newline.
+    fn line_range_at(&self, offset: usize) -> (usize, usize) {
+        let line = self.buffer.byte_to_line(offset);
+        (
+            self.buffer.line_start_byte(line),
+            self.buffer.line_end_byte(line),
+        )
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -2914,6 +3008,28 @@ mod entity_tests {
             .detach();
         });
         events
+    }
+
+    // ── word / line selection (double / triple click) ──
+
+    #[gpui::test]
+    fn word_and_line_range_selection(cx: &mut TestAppContext) {
+        let ed = editor(cx, "hello world_2, foo\nsecond line");
+        ed.update(cx, |ed, _cx| {
+            // Double-click inside "world_2" (offset 8) selects the whole
+            // word run incl. the underscore + digit, stopping at the comma.
+            assert_eq!(ed.word_range_at(8), (6, 13));
+            assert_eq!(&ed.buffer.slice(6..13), "world_2");
+            // On the comma (punctuation) selects just the comma.
+            assert_eq!(ed.word_range_at(13), (13, 14));
+            // Word selection is clamped to the line (doesn't cross \n).
+            let (_, end) = ed.word_range_at(2);
+            assert!(end <= 18);
+            // Triple-click selects the whole second logical line, no newline.
+            let l2 = ed.buffer.line_start_byte(1);
+            assert_eq!(ed.line_range_at(l2 + 3), (19, 30));
+            assert_eq!(&ed.buffer.slice(19..30), "second line");
+        });
     }
 
     // ── apply_external_content (adopt contract) ──
