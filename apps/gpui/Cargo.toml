@@ -44,6 +44,11 @@ rfd = "0.16"
 # scope (the async client would panic — no reactor). Reused from the workspace
 # graph (futo-notes-sync); only the `blocking` feature is added here.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+# Dedicated multi-thread runtime for the E2EE sync bridge (services/sync_bridge.rs).
+# The sync loop lives in futo-notes-sync (already in the workspace lock); the
+# bridge owns a 2-worker runtime and marshals results back to the GPUI
+# foreground over a channel — never blocking the UI thread.
+tokio = { version = "1", default-features = false, features = ["rt-multi-thread"] }
 
 [dev-dependencies]
 tempfile = "3"

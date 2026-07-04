@@ -14,7 +14,8 @@
 //!   are instant (no CSS animation in hand-rolled GPUI widgets); the reset
 //!   spinner is a static primary ring.
 
-use crate::store::settings::{ResetPhase, SettingsState};
+use crate::store::settings::ResetPhase;
+use crate::store::sync::ConnectOverlay;
 use crate::theme::{Theme, ThemeMode};
 use crate::ui::components::{button, card, section_title, segmented_control, switch, ButtonKind};
 use crate::ui::text_input::TextInput;
@@ -75,10 +76,16 @@ pub fn render_settings_sheet(ws: &Workspace, cx: &mut Context<Workspace>) -> Any
     let settings = ws.settings_entity().clone();
     // Read the scalars we need up-front so no `read` borrow of `cx` outlives the
     // sub-section calls (which borrow `cx` mutably).
-    let (blocking, reset_phase) = {
+    let (reset_blocking, reset_phase) = {
         let s = settings.read(cx);
         (s.is_reset_blocking(), s.reset_phase.clone())
     };
+    let (connect_blocking, connect_overlay) = {
+        let s = ws.sync_entity().read(cx);
+        (s.is_connect_blocking(), s.connect_overlay().cloned())
+    };
+    // Either blocking overlay suppresses the × close and click-outside dismiss.
+    let blocking = reset_blocking || connect_blocking;
     let workspace = cx.entity();
 
     // ── Header ──
@@ -156,6 +163,12 @@ pub fn render_settings_sheet(ws: &Workspace, cx: &mut Context<Workspace>) -> Any
 
     if let Some(phase) = reset_phase {
         panel = panel.child(reset_overlay(phase, cx));
+    }
+    // The connect + sync blocking overlay (settings-visual.md §Blocking
+    // overlays → connect-sync overlay). Renders above the reset overlay slot;
+    // only one is ever active at a time.
+    if let Some(overlay) = connect_overlay {
+        panel = panel.child(connect_sync_overlay(overlay, cx));
     }
 
     // ── Scrim (bottom-anchored, h-centered) ──
@@ -255,22 +268,52 @@ fn appearance_section(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement
     section("Appearance", inner.into_any_element(), cx)
 }
 
-fn sync_section(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
-    let settings = ws.settings_entity();
-    let s = settings.read(cx);
-    let server_url = s.server_url.clone();
-    let password = s.password.clone();
-    let last_sync = "Last sync: never"; // Connected state + real timing land in M7.
-    let connect_ws = cx.entity();
+/// "Last sync: never" or "Last sync: 3m ago" (settings-visual.md §Sync). Reuses
+/// the shared relative-time bucketing (`for_you::relative_time`).
+fn last_sync_hint_text(last_synced_at: Option<i64>) -> String {
+    match last_synced_at {
+        Some(at) => format!(
+            "Last sync: {}",
+            crate::ui::for_you::relative_time(futo_notes_core::files::now_ms(), at)
+        ),
+        None => "Last sync: never".to_string(),
+    }
+}
 
-    let inner = card(cx)
+fn sync_section(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
+    // Clone the reactive status + the shared input entities up-front so the
+    // `read` borrows of `cx` don't outlive the card builders below.
+    let status = ws.sync_entity().read(cx).status().clone();
+    let (server_url, password) = {
+        let s = ws.settings_entity().read(cx);
+        (s.server_url.clone(), s.password.clone())
+    };
+
+    let inner = if status.connected {
+        connected_sync_card(&status, &server_url, &password, cx)
+    } else {
+        disconnected_sync_card(&status, &server_url, &password, cx)
+    };
+    section("Sync", inner, cx)
+}
+
+/// Disconnected Sync card (settings-visual.md §Disconnected): editable URL +
+/// password, a Connect button, and the last-sync hint.
+fn disconnected_sync_card(
+    status: &crate::store::sync::SyncUiStatus,
+    server_url: &Entity<TextInput>,
+    password: &Entity<TextInput>,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let connect_ws = cx.entity();
+    let mut inner = card(cx)
         .p(px(14.))
         .flex()
         .flex_col()
         .child(input_label("Server URL", cx))
-        .child(input_field(&server_url, cx).mb(px(10.)))
+        .child(input_field(server_url, cx).mb(px(10.)))
         .child(input_label("Password", cx))
-        .child(input_field(&password, cx).mb(px(10.)))
+        .child(input_field(password, cx).mb(px(10.)))
         .child(hint(
             "Use the password you configured when installing your FUTO Notes server.",
             cx,
@@ -285,8 +328,119 @@ fn sync_section(ws: &Workspace, cx: &mut Context<Workspace>) -> AnyElement {
                     }),
             ),
         )
-        .child(hint(last_sync, cx));
-    section("Sync", inner.into_any_element(), cx)
+        .child(hint(last_sync_hint_text(status.last_synced_at), cx));
+    if let Some(err) = &status.last_error {
+        inner = inner.child(status_line(err.clone(), cx));
+    }
+    inner.into_any_element()
+}
+
+/// Connected Sync card (settings-visual.md §Connected): read-only URL (click →
+/// reset-connection confirm), the password state, "Sync now", and the "Forget
+/// password" / "Reset connection" links.
+fn connected_sync_card(
+    status: &crate::store::sync::SyncUiStatus,
+    server_url: &Entity<TextInput>,
+    password: &Entity<TextInput>,
+    cx: &mut Context<Workspace>,
+) -> AnyElement {
+    let colors = cx.global::<Theme>().colors;
+    let url_text = server_url.read(cx).content().to_string();
+    let syncing = status.syncing;
+    let has_password = status.has_password;
+
+    let mut inner = card(cx).p(px(14.)).flex().flex_col();
+
+    // 1. Read-only URL — clicking it opens the reset-connection confirm.
+    let reset_ws = cx.entity();
+    inner = inner.child(input_label("Server URL", cx)).child(
+        div()
+            .id("sync-url-readonly")
+            .w_full()
+            .bg(colors.bg)
+            .border_1()
+            .border_color(colors.border)
+            .rounded(px(10.))
+            .px(px(12.))
+            .py(px(10.))
+            .mb(px(10.))
+            .opacity(0.7)
+            .cursor_pointer()
+            .text_size(px(14.))
+            .text_color(colors.text)
+            .child(SharedString::from(url_text))
+            .on_click(move |_, _, cx| {
+                reset_ws.update(cx, |w, cx| w.reset_sync_connection(cx));
+            }),
+    );
+
+    // 2. Password state: saved → hint; forgotten → re-entry field.
+    if has_password {
+        inner = inner.child(hint("Password saved on this device.", cx));
+    } else {
+        inner = inner
+            .child(input_label("Vault password", cx))
+            .child(input_field(password, cx).mb(px(10.)));
+    }
+
+    // 3. "Sync now" (→ "Working..." + disabled while busy).
+    let sync_ws = cx.entity();
+    inner = inner.child(
+        div().mt(px(4.)).mb(px(6.)).child(
+            button(
+                "settings-sync-now",
+                if syncing { "Working..." } else { "Sync now" },
+            )
+            .inline()
+            .full_width()
+            .disabled(syncing)
+            .on_click(move |_, _, cx| {
+                sync_ws.update(cx, |w, cx| w.sync_now(cx));
+            }),
+        ),
+    );
+
+    // 4. "Forget password" (only when a password is saved).
+    if has_password {
+        let forget_ws = cx.entity();
+        inner = inner.child(
+            button("settings-forget-password", "Forget password")
+                .link()
+                .on_click(move |_, _, cx| {
+                    forget_ws.update(cx, |w, cx| w.forget_sync_password(cx));
+                }),
+        );
+    }
+
+    // 5. "Reset connection".
+    let reset_link_ws = cx.entity();
+    inner = inner.child(
+        div().mt(px(4.)).child(
+            button("settings-reset-connection", "Reset connection")
+                .link()
+                .on_click(move |_, _, cx| {
+                    reset_link_ws.update(cx, |w, cx| w.reset_sync_connection(cx));
+                }),
+        ),
+    );
+
+    // 6. Last-sync hint + optional status/error line.
+    inner = inner.child(hint(last_sync_hint_text(status.last_synced_at), cx).mt(px(6.)));
+    if let Some(err) = &status.last_error {
+        inner = inner.child(status_line(err.clone(), cx));
+    }
+    inner.into_any_element()
+}
+
+/// A muted status/error hint below the sync actions (settings-visual.md: "an
+/// optional status line").
+fn status_line(message: String, cx: &Context<Workspace>) -> gpui::Div {
+    let colors = cx.global::<Theme>().colors;
+    div()
+        .mt(px(2.))
+        .text_size(px(13.))
+        .text_color(colors.danger)
+        .child(SharedString::from(message))
 }
 
 /// A crash-reporting toggle row (settings-visual.md §Crash Reporting). `sub`
@@ -528,6 +682,63 @@ fn reset_overlay(phase: ResetPhase, cx: &mut Context<Workspace>) -> AnyElement {
         }
     }
     overlay.into_any_element()
+}
+
+/// The in-panel connect + sync blocking overlay (settings-visual.md §Blocking
+/// overlays → connect-sync overlay). `Phase` shows the static spinner ring +
+/// phase text and blocks dismissal; `Error` shows the message + a "Close"
+/// button (→ `dismiss_connect_overlay`). Same layout as [`reset_overlay`].
+fn connect_sync_overlay(overlay: ConnectOverlay, cx: &mut Context<Workspace>) -> AnyElement {
+    let colors = cx.global::<Theme>().colors;
+    let workspace = cx.entity();
+    let mut el = div()
+        .absolute()
+        .inset_0()
+        .bg(colors.bg)
+        .rounded_t(px(16.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(16.));
+
+    match overlay {
+        ConnectOverlay::Phase(text) => {
+            el = el
+                .child(
+                    div()
+                        .size(px(32.))
+                        .rounded(px(16.))
+                        .border_2()
+                        .border_color(colors.primary),
+                )
+                .child(
+                    div()
+                        .px(px(24.))
+                        .text_size(px(15.))
+                        .text_color(colors.muted)
+                        .child(SharedString::from(text)),
+                );
+        }
+        ConnectOverlay::Error(message) => {
+            el = el
+                .child(
+                    div()
+                        .px(px(24.))
+                        .text_size(px(14.))
+                        .text_color(colors.danger)
+                        .child(SharedString::from(message)),
+                )
+                .child(
+                    button("connect-overlay-close", "Close")
+                        .kind(ButtonKind::Secondary)
+                        .on_click(move |_, _, cx| {
+                            workspace.update(cx, |w, cx| w.dismiss_connect_overlay(cx));
+                        }),
+                );
+        }
+    }
+    el.into_any_element()
 }
 
 // ── Crash dialog ───────────────────────────────────────────────────────────

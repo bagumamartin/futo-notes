@@ -264,6 +264,62 @@ mod tests {
     }
 
     #[test]
+    fn e2ee_credentials_and_last_sync_round_trip() {
+        // The full sync identity + last-sync bookkeeping the SyncController
+        // persists (via SettingsState::set_sync_credentials/set_last_synced)
+        // must survive a save→load with byte-compatible camelCase field names.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = AppState::default();
+        s.e2ee_server_url = Some("https://sync.example.com".into());
+        s.e2ee_auth_token = Some("tok-abc".into());
+        s.e2ee_user_id = Some("user-1".into());
+        s.e2ee_collection_id = Some("coll-9".into());
+        s.e2ee_salt = Some("saltysalt".into());
+        s.e2ee_password = Some("hunter2".into());
+        s.last_synced_at = Some(1_700_000_000_000);
+        s.last_sync_error = "prev boom".into();
+        save(tmp.path(), &s).unwrap();
+
+        let back = load(tmp.path());
+        assert_eq!(
+            back.e2ee_server_url.as_deref(),
+            Some("https://sync.example.com")
+        );
+        assert_eq!(back.e2ee_auth_token.as_deref(), Some("tok-abc"));
+        assert_eq!(back.e2ee_user_id.as_deref(), Some("user-1"));
+        assert_eq!(back.e2ee_collection_id.as_deref(), Some("coll-9"));
+        assert_eq!(back.e2ee_salt.as_deref(), Some("saltysalt"));
+        assert_eq!(back.e2ee_password.as_deref(), Some("hunter2"));
+        assert_eq!(back.last_synced_at, Some(1_700_000_000_000));
+        assert_eq!(back.last_sync_error, "prev boom");
+
+        // The on-disk key names must match the Svelte shell's `.app-state.json`.
+        let raw = std::fs::read_to_string(app_state_path(tmp.path())).unwrap();
+        for key in [
+            "\"e2eeServerUrl\"",
+            "\"e2eeAuthToken\"",
+            "\"e2eeUserId\"",
+            "\"e2eeCollectionId\"",
+            "\"e2eeSalt\"",
+            "\"e2eePassword\"",
+            "\"lastSyncedAt\"",
+            "\"lastSyncError\"",
+        ] {
+            assert!(raw.contains(key), "missing {key} in {raw}");
+        }
+    }
+
+    #[test]
+    fn absent_e2ee_fields_are_omitted_from_disk() {
+        // A disconnected vault (all e2ee fields None) must not emit any e2ee*
+        // keys — parity with the JS object-spread that omits absent credentials.
+        let tmp = tempfile::tempdir().unwrap();
+        save(tmp.path(), &AppState::default()).unwrap();
+        let raw = std::fs::read_to_string(app_state_path(tmp.path())).unwrap();
+        assert!(!raw.contains("e2ee"), "absent e2ee fields must be omitted: {raw}");
+    }
+
+    #[test]
     fn unknown_fields_round_trip_untouched() {
         let tmp = tempfile::tempdir().unwrap();
         // A file written by a future build with fields we don't model — at the

@@ -16,6 +16,7 @@ use std::time::Duration;
 use crate::paths;
 use crate::persist;
 use crate::persist::session::SessionEntry;
+use crate::services::sync_bridge::{SyncBridge, SyncCreds};
 use crate::services::watcher::{self, FsEvent, SuppressionMap};
 use crate::services::{crash, vault};
 use crate::store::dialogs::DialogState;
@@ -23,6 +24,7 @@ use crate::store::editor_session::{EditorSession, SessionEvent};
 use crate::store::notes::{NotesEvent, NotesStore};
 use crate::store::search::SearchController;
 use crate::store::settings::{validate_server_url, SettingsState};
+use crate::store::sync::{SyncController, SyncControllerEvent};
 use crate::store::tabs::{OpenMode, Tabs, TabViewState, TabsState, NEW};
 use crate::store::toasts::ToastState;
 use crate::theme::{apply_theme_mode, Theme, ThemeMode};
@@ -88,6 +90,10 @@ pub struct Workspace {
     session: Entity<EditorSession>,
     pub tabs: Entity<Tabs>,
     search: Entity<SearchController>,
+    /// E2EE sync (M7): the tokio bridge over `futo-notes-sync` + its reactive
+    /// controller. Drains sync events on the foreground, adopts peer edits into
+    /// the open note, and drives the Settings sync section + connect overlay.
+    sync: Entity<SyncController>,
     search_popup: Entity<SearchPopup>,
     folder_dialog: Entity<FolderNameDialog>,
 
@@ -186,10 +192,44 @@ impl Workspace {
                 this.needs_editor_focus = true;
                 cx.notify();
             }
+            // A local save landed on disk → nudge the sync auto-push.
+            SessionEvent::Saved => this.notify_sync_local_change(cx),
         })
         .detach();
         // Re-render on title / warning changes.
         cx.observe(&session, |_, _, cx| cx.notify()).detach();
+
+        // ── E2EE sync (M7) ──
+        // The bridge owns a dedicated tokio runtime; the controller drains its
+        // events on the foreground and adopts peer edits THROUGH the session
+        // (created above), so it must come after it. Peer renames/deletes need
+        // tab/`loaded_note` remapping, which the controller delegates back here
+        // via `SyncControllerEvent` (the store/search/session refresh is the
+        // controller's).
+        let (bridge, sync_events) = SyncBridge::new(vault_root.clone(), suppressions.clone());
+        let sync = cx.new(|cx| {
+            SyncController::new(
+                bridge,
+                sync_events,
+                notes.clone(),
+                search.read(cx).service(),
+                session.clone(),
+                settings.clone(),
+                cx,
+            )
+        });
+        cx.subscribe(
+            &sync,
+            |this: &mut Self, _, event: &SyncControllerEvent, cx| match event {
+                SyncControllerEvent::PeerRenamed { from, to } => {
+                    this.on_sync_peer_renamed(from, to, cx)
+                }
+                SyncControllerEvent::PeerRemoved { id } => this.on_sync_peer_removed(id, cx),
+            },
+        )
+        .detach();
+        // Re-render the Settings sync section as status/overlay changes.
+        cx.observe(&sync, |_, _, cx| cx.notify()).detach();
 
         cx.subscribe(&sidebar, |this: &mut Self, _, event: &SidebarEvent, cx| match event {
             SidebarEvent::OpenNote {
@@ -296,6 +336,7 @@ impl Workspace {
             session,
             tabs,
             search,
+            sync,
             search_popup,
             folder_dialog,
             suppressions,
@@ -783,8 +824,34 @@ impl Workspace {
         self.settings.update(cx, |s, cx| s.clear_reset(cx));
     }
 
-    /// Connect (M6 scope): validate the URL scheme, persist it to app-state so
-    /// M7's connect picks it up, and toast that connection is not yet wired.
+    /// The sync controller entity, for the settings-sheet renderer.
+    pub(crate) fn sync_entity(&self) -> &Entity<SyncController> {
+        &self.sync
+    }
+
+    /// Signal the sync bridge that a local change landed (write-once auto-push).
+    /// No-op when not connected/live; safe to call after every local mutation.
+    pub(crate) fn notify_sync_local_change(&self, cx: &mut Context<Self>) {
+        self.sync.read(cx).note_changed();
+    }
+
+    /// Cold-boot sync resume: hand the persisted credentials + last-sync
+    /// bookkeeping to the controller (which resumes + goes live when a password
+    /// is stored). Called from `main.rs` after `.app-state.json` hydrates.
+    pub fn boot_sync(
+        &mut self,
+        creds: Option<SyncCreds>,
+        last_synced_at: Option<i64>,
+        last_error: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync
+            .update(cx, |s, cx| s.boot(creds, last_synced_at, last_error, cx));
+    }
+
+    /// Connect: validate the URL scheme, then drive the bridge connect + initial
+    /// sync behind the blocking overlay (settings-visual.md). The controller
+    /// persists credentials + starts live sync on success.
     pub fn connect_sync(&mut self, cx: &mut Context<Self>) {
         let url = self
             .settings
@@ -798,9 +865,102 @@ impl Workspace {
             self.toasts.update(cx, |t, cx| t.show(err, cx));
             return;
         }
-        self.settings.update(cx, |s, cx| s.set_server_url(url, cx));
-        self.toasts
-            .update(cx, |t, cx| t.show("Sync connection lands with M7", cx));
+        let password = self
+            .settings
+            .read(cx)
+            .password
+            .read(cx)
+            .content()
+            .to_string();
+        self.sync.update(cx, |s, cx| s.connect(url, password, cx));
+    }
+
+    /// "Sync now" (connected state). Passes any entered Vault password through
+    /// (the forgotten-password-after-restart case) then clears the field.
+    pub fn sync_now(&mut self, cx: &mut Context<Self>) {
+        let password_input = self.settings.read(cx).password.clone();
+        let entered = {
+            let p = password_input.read(cx).content().to_string();
+            if p.is_empty() {
+                None
+            } else {
+                Some(p)
+            }
+        };
+        self.sync.update(cx, |s, cx| s.sync_now(entered.clone(), cx));
+        if entered.is_some() {
+            password_input.update(cx, |i, cx| i.set_content("", cx));
+        }
+    }
+
+    /// "Forget password" — drop the stored password (kept connection config),
+    /// behind a confirm.
+    pub fn forget_sync_password(&mut self, cx: &mut Context<Self>) {
+        let rx = self.dialogs.update(cx, |d, cx| {
+            d.confirm(
+                "Forget password",
+                "Forget the saved sync password? You will be asked to re-enter it to sync after the next restart.",
+                "Forget",
+                false,
+                cx,
+            )
+        });
+        let sync = self.sync.clone();
+        cx.spawn(async move |_, cx| {
+            if rx.await.unwrap_or(false) {
+                sync.update(cx, |s, cx| s.forget_password(cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// "Reset connection" — disconnect + clear the E2EE fields + stop live,
+    /// behind a confirm.
+    pub fn reset_sync_connection(&mut self, cx: &mut Context<Self>) {
+        let rx = self.dialogs.update(cx, |d, cx| {
+            d.confirm(
+                "Reset connection",
+                "Are you sure you want to reset the connection?",
+                "Reset",
+                true,
+                cx,
+            )
+        });
+        let sync = self.sync.clone();
+        cx.spawn(async move |_, cx| {
+            if rx.await.unwrap_or(false) {
+                sync.update(cx, |s, cx| s.disconnect(cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Dismiss the connect overlay's error state ("Close" button).
+    pub fn dismiss_connect_overlay(&mut self, cx: &mut Context<Self>) {
+        self.sync.update(cx, |s, cx| s.dismiss_overlay(cx));
+    }
+
+    // ── Sync peer-change tab remapping (the controller already refreshed the
+    // store / search / session; here we fix workspace-owned tab state only). ──
+
+    fn on_sync_peer_renamed(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        self.tabs.update(cx, |t, cx| {
+            t.state.apply_rename(from, to);
+            cx.notify();
+        });
+        if self.loaded_note.as_deref() == Some(from) {
+            self.loaded_note = Some(to.to_string());
+        }
+        self.schedule_session_save(cx);
+    }
+
+    fn on_sync_peer_removed(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.prune_tabs(cx);
+        if self.loaded_note.as_deref() == Some(id) {
+            self.loaded_note = None;
+        }
+        self.load_active_into_editor(cx);
+        self.schedule_session_save(cx);
     }
 
     pub fn change_notes_dir(&mut self, cx: &mut Context<Self>) {
@@ -926,9 +1086,12 @@ impl Workspace {
             // Cancel any pending/in-flight save + clear the session BEFORE the
             // wipe — persisting here would resurrect a just-deleted note. This
             // satisfies the flush-on-boundary intent (no pending save survives
-            // the reset) without recreating content.
+            // the reset) without recreating content. Also PAUSE sync: stop the
+            // live loop + drop the connection/stored password so a racing pull
+            // can't resurrect files mid-wipe (settings.md §Danger zone).
             this.update(cx, |ws, cx| {
                 ws.session.update(cx, |s, cx| s.cancel_and_clear(cx));
+                ws.sync.update(cx, |s, cx| s.disconnect(cx));
             })
             .ok();
             settings.update(cx, |s, cx| s.begin_reset(cx)).ok();

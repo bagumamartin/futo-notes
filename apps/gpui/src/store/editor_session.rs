@@ -221,6 +221,23 @@ impl SessionCore {
         self.current_id.as_deref()
     }
 
+    /// The last-saved (or last-loaded/last-adopted) content — the base a clean
+    /// editor still matches. Used as the `expected_base` for an external adopt
+    /// (a dirty draft, whose live text has diverged from this, is never
+    /// overwritten). See [`EditorSession::adopt_external`].
+    pub fn saved_content(&self) -> &str {
+        &self.saved_content
+    }
+
+    /// Advance the last-saved content snapshot after an echo-free external
+    /// adoption (the editor already shows `content`; `EditSource::External`
+    /// emits no `ContentChanged`, so no save is armed). Leaves title/id
+    /// untouched — a peer *content* update never changes the note id (a peer
+    /// rename is applied separately via [`apply_external_rename`]).
+    pub fn adopt_content(&mut self, content: &str) {
+        self.saved_content = content.to_string();
+    }
+
     /// The live (possibly-unsaved) title. Part of the session state surface the
     /// invariant tests read.
     #[allow(dead_code)]
@@ -548,7 +565,7 @@ use crate::services::vault;
 use crate::services::watcher::SuppressionMap;
 use crate::store::notes::NotesStore;
 use crate::ui::text_input::{InputEvent, TextInput};
-use futo_notes_editor::{EditorEvent, MarkdownEditor};
+use futo_notes_editor::{AdoptOutcome, EditorEvent, MarkdownEditor};
 use std::time::Duration;
 
 /// Events the workspace subscribes to. The session owns the note-domain side of
@@ -566,6 +583,11 @@ pub enum SessionEvent {
     Toast(String),
     /// Return focus to the editor body (e.g. Enter in the title field).
     FocusEditor,
+    /// A local save (content write OR title rename) landed on disk — the
+    /// workspace signals the sync bridge's write-once auto-push (`note_changed`)
+    /// so the edit propagates to peers (~1s, debounced). No-op when not
+    /// connected. Mirrors the desktop `notifySavedV2` hook.
+    Saved,
 }
 
 /// Adapter making the shared `Entity<MarkdownEditor>` speak [`EditorHandle`].
@@ -857,6 +879,8 @@ impl EditorSession {
                         self.search.notify_changed(rel);
                     }
                 }
+                // Local edit landed on disk → nudge the sync auto-push.
+                cx.emit(SessionEvent::Saved);
                 cx.notify();
                 if let Some(next) = complete.next_op {
                     self.exec_op(next, cx);
@@ -942,6 +966,7 @@ impl EditorSession {
                     self.search.notify_changed(format!("{}.md", meta.id));
                 }
             }
+            cx.emit(SessionEvent::Saved);
         }
     }
 
@@ -955,6 +980,38 @@ impl EditorSession {
         self.with_editor(cx, |core, ed| core.clear_note(ed));
         self.title_input.update(cx, |t, cx| t.set_content("", cx));
         cx.notify();
+    }
+
+    /// The note currently loaded in the editor, if any (the sync controller
+    /// uses this to decide whether a peer update targets the open note).
+    pub fn current_note_id(&self) -> Option<String> {
+        self.core.current_id().map(str::to_string)
+    }
+
+    /// Adopt a peer edit to note `id` into the OPEN editor (the sync/watcher
+    /// clean-adopt path). No-op unless `id` is the open note. Routes through the
+    /// editor's `apply_external_content`, which:
+    ///   - REFUSES (returns `SkippedDirty`) when the live draft has diverged
+    ///     from the last-saved base — a dirty draft always wins (sync.md);
+    ///   - applies a minimal-diff `EditSource::External` transaction (history
+    ///     rebased, caret/scroll preserved, NO `ContentChanged` echo);
+    ///   - defers while an IME composition is active (retried on unmark).
+    /// On a clean adopt the last-saved snapshot is advanced so the dirty-guard
+    /// doesn't then treat the adopted content as an unsaved edit.
+    pub fn adopt_external(&mut self, id: &str, content: &str, cx: &mut Context<Self>) -> AdoptOutcome {
+        if self.core.current_id() != Some(id) {
+            return AdoptOutcome::SkippedDirty;
+        }
+        let base = self.core.saved_content().to_string();
+        let Some(editor) = self.editor.upgrade() else {
+            return AdoptOutcome::SkippedDirty;
+        };
+        let outcome = editor.update(cx, |ed, cx| ed.apply_external_content(content, &base, cx));
+        if outcome == AdoptOutcome::Adopted {
+            self.core.adopt_content(content);
+            cx.notify();
+        }
+        outcome
     }
 
     // ── External mutations (watcher) ──

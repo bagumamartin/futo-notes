@@ -67,15 +67,16 @@ pub fn delete_all_content() -> Result<(), String> {
 
 // ── Single-note metadata (watcher/mutation incremental application) ─────────
 
-/// Build one note's [`NoteMetadata`] from disk — the incremental equivalent of
-/// one `scan_notes` iteration, used by the watcher drain (Add/Change) and after
-/// a create/rename/move to upsert a single row without re-scanning the vault.
-fn build_metadata(base: &Path, id: &str) -> Result<NoteMetadata, String> {
+/// Build one note's [`NoteMetadata`] + content from disk in a single read. The
+/// incremental equivalent of one `scan_notes` iteration; the content is
+/// returned alongside so callers that need the body (e.g. the sync live-pull
+/// adoption path) don't re-read the file.
+fn build_metadata_with_content(base: &Path, id: &str) -> Result<(NoteMetadata, String), String> {
     let path = safe_note_path(base, id)?;
     let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
     let content = std::fs::read_to_string(&path).unwrap_or_default();
     let (folder, title) = split_id(id);
-    Ok(NoteMetadata {
+    let note = NoteMetadata {
         id: id.to_string(),
         title,
         folder,
@@ -83,13 +84,29 @@ fn build_metadata(base: &Path, id: &str) -> Result<NoteMetadata, String> {
         preview: make_preview(&content),
         rich_preview: make_rich_preview(&content),
         tags: note_tags(&content),
-    })
+    };
+    Ok((note, content))
+}
+
+/// Build one note's [`NoteMetadata`] from disk — the incremental equivalent of
+/// one `scan_notes` iteration, used by the watcher drain (Add/Change) and after
+/// a create/rename/move to upsert a single row without re-scanning the vault.
+fn build_metadata(base: &Path, id: &str) -> Result<NoteMetadata, String> {
+    build_metadata_with_content(base, id).map(|(meta, _)| meta)
 }
 
 /// Public: build metadata for `id` under the resolved vault root.
 pub fn read_metadata(id: &str) -> Result<NoteMetadata, String> {
     let root = paths::notes_root()?;
     build_metadata(&root, id)
+}
+
+/// Public: build metadata AND read content for `id` in one disk read. Used by
+/// the sync controller's peer-update path, which upserts the list row AND may
+/// adopt the new content into the open editor.
+pub fn read_note_and_meta(id: &str) -> Result<(NoteMetadata, String), String> {
+    let root = paths::notes_root()?;
+    build_metadata_with_content(&root, id)
 }
 
 // ── Directory pruning (port of core::prune_empty_parent_dirs) ───────────────

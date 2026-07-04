@@ -165,6 +165,68 @@ impl SettingsState {
         self.persist(cx);
     }
 
+    // ── E2EE sync credentials (owned by `SyncController`, persisted here) ──
+
+    /// Persist the full E2EE connection identity after a successful connect /
+    /// resume. Field names round-trip byte-compatibly with the Svelte shell's
+    /// `.app-state.json` (`e2eeServerUrl`/`e2eeAuthToken`/`e2eeUserId`/
+    /// `e2eeCollectionId`/`e2eePassword`). Also reflects the URL into the
+    /// (now read-only) Server URL input.
+    pub fn set_sync_credentials(
+        &mut self,
+        server_url: &str,
+        token: &str,
+        user_id: &str,
+        collection_id: &str,
+        password: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.e2ee_server_url = Some(server_url.to_string());
+        self.state.e2ee_auth_token = Some(token.to_string());
+        self.state.e2ee_user_id = Some(user_id.to_string());
+        self.state.e2ee_collection_id = Some(collection_id.to_string());
+        self.state.e2ee_password = if password.is_empty() {
+            None
+        } else {
+            Some(password.to_string())
+        };
+        self.server_url
+            .update(cx, |i, cx| i.set_content(server_url.to_string(), cx));
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// "Reset connection": clear every E2EE field (server/token/ids/salt/
+    /// password) and blank the password input. The URL input is left as-is so
+    /// the user can immediately reconnect to the same server.
+    pub fn clear_sync_credentials(&mut self, cx: &mut Context<Self>) {
+        self.state.e2ee_auth_token = None;
+        self.state.e2ee_user_id = None;
+        self.state.e2ee_collection_id = None;
+        self.state.e2ee_salt = None;
+        self.state.e2ee_password = None;
+        self.password.update(cx, |i, cx| i.set_content("", cx));
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// "Forget password": drop the stored password only (connection config
+    /// kept). A restart then requires re-entering it to sync.
+    pub fn forget_sync_password(&mut self, cx: &mut Context<Self>) {
+        self.state.e2ee_password = None;
+        self.persist(cx);
+        cx.notify();
+    }
+
+    /// Persist the last-sync bookkeeping (`lastSyncedAt` + `lastSyncError`)
+    /// after a sync cycle. No `cx.notify()` — the `SyncController` owns the
+    /// reactive status; this is just the durable copy.
+    pub fn set_last_synced(&mut self, at: Option<i64>, error: String, cx: &mut Context<Self>) {
+        self.state.last_synced_at = at;
+        self.state.last_sync_error = error;
+        self.persist(cx);
+    }
+
     // ── Reset phase ──
 
     pub fn begin_reset(&mut self, cx: &mut Context<Self>) {

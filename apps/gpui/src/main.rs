@@ -16,6 +16,7 @@ use gpui::{
     prelude::*, px, size, App, Application, AsyncApp, Bounds, Entity, TitlebarOptions,
     WindowBounds, WindowHandle, WindowOptions,
 };
+use services::sync_bridge::SyncCreds;
 use std::path::PathBuf;
 use store::{
     dialogs::DialogState, notes::NotesStore, search::SearchController, settings::SettingsState,
@@ -63,10 +64,26 @@ fn boot_vault_scan(
     .detach();
 }
 
+/// Build the E2EE `SyncCreds` to resume from persisted `.app-state.json`. Needs
+/// the full connection identity (server URL + token + user/collection ids); the
+/// password may be absent (forgotten) — the controller then shows the connected
+/// UI but idles until the user re-enters it. Returns `None` (fully
+/// disconnected) when any identity field is missing.
+fn boot_sync_creds(state: &persist::app_state::AppState) -> Option<SyncCreds> {
+    Some(SyncCreds {
+        server_url: state.e2ee_server_url.clone()?,
+        token: state.e2ee_auth_token.clone()?,
+        user_id: state.e2ee_user_id.clone()?,
+        collection_id: state.e2ee_collection_id.clone()?,
+        password: state.e2ee_password.clone().unwrap_or_default(),
+    })
+}
+
 /// Background boot: load `.app-state.json` (vault root), hydrate `SettingsState`,
 /// thread the deviceId into the crash reporter, apply the persisted theme mode
-/// to the window, then scan `.crashlogs/` — sending silently ("Always send") or
-/// showing the crash dialog. Strictly AFTER first render; nothing awaited before.
+/// to the window, resume E2EE sync when credentials are present, then scan
+/// `.crashlogs/` — sending silently ("Always send") or showing the crash
+/// dialog. Strictly AFTER first render; nothing awaited before.
 fn boot_app_state(
     settings: Entity<SettingsState>,
     window: WindowHandle<Workspace>,
@@ -82,6 +99,10 @@ fn boot_app_state(
         let device_id = state.device_id.clone();
         let crash_enabled = state.crash_reporting.enabled;
         let always_send = state.crash_reporting.always_send;
+        // Extract the sync boot inputs BEFORE `hydrate` consumes `state`.
+        let boot_creds = boot_sync_creds(&state);
+        let boot_last_synced = state.last_synced_at;
+        let boot_last_error = state.last_sync_error.clone();
 
         settings.update(cx, |s, cx| s.hydrate(state, cx)).ok();
         if !device_id.is_empty() {
@@ -91,6 +112,16 @@ fn boot_app_state(
         window
             .update(cx, |_, window, cx| {
                 theme::apply_theme_mode(mode, window, cx);
+            })
+            .ok();
+
+        // Resume E2EE sync (M7): hand the persisted identity + last-sync
+        // bookkeeping to the workspace's controller, which resumes the session
+        // and goes live when a password is stored (silent — no overlay). With
+        // no stored password it stays in the connected UI, idle until re-entry.
+        window
+            .update(cx, |ws, _window, cx| {
+                ws.boot_sync(boot_creds, boot_last_synced, boot_last_error, cx);
             })
             .ok();
 
