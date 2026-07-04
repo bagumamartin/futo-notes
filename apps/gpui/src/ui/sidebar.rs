@@ -18,6 +18,7 @@ use crate::services::vault::{self, ImageEntry};
 use crate::store::notes::{NotesEvent, NotesStore};
 use crate::theme::Theme;
 use crate::ui::for_you::relative_time;
+use serde::{Deserialize, Serialize};
 use gpui::{
     actions, anchored, deferred, div, list, prelude::*, px, AnyElement, Context, Entity,
     EventEmitter, FocusHandle, ListAlignment, ListState, Modifiers, MouseButton, MouseDownEvent,
@@ -66,11 +67,16 @@ pub enum SidebarEvent {
     MoveFolderToFolder { from: String, to: String },
     /// Delete an image blob by leaf filename (confirm handled by the workspace).
     DeleteImage { name: String },
+    /// The selected sidebar tab changed (persist `sidebarTab` in the session).
+    TabChanged,
 }
 
-/// Which sidebar tab is showing (docs/spec/list.md sidebar tabs).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SidebarTab {
+/// Which sidebar tab is showing (docs/spec/list.md sidebar tabs). Serialized
+/// into `gpui-session.json` so the chosen tab is restored on the next launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarTab {
+    #[default]
     Files,
     Tags,
     Images,
@@ -210,6 +216,26 @@ impl Sidebar {
         self.context_menu = None;
         // Re-list on every switch to Images — the watcher doesn't track image
         // blobs, so this is the freshness point (matches the Tauri on-demand list).
+        if tab == SidebarTab::Images {
+            self.reload_images(cx);
+        }
+        cx.emit(SidebarEvent::TabChanged);
+        cx.notify();
+    }
+
+    /// The currently-selected sidebar tab (persisted in the session).
+    pub fn active_tab(&self) -> SidebarTab {
+        self.tab
+    }
+
+    /// Restore the selected tab (session hydration). Lists images if that's
+    /// the restored tab. Does NOT emit `TabChanged` — this is a restore, not a
+    /// user edit (mirrors `set_expanded`).
+    pub fn set_active_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
         if tab == SidebarTab::Images {
             self.reload_images(cx);
         }

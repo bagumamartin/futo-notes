@@ -3,6 +3,7 @@
 //! in M2.
 
 use crate::ui::search_popup;
+use crate::ui::settings_sheet;
 use crate::ui::sidebar;
 use crate::ui::text_input;
 use crate::ui::workspace as ws;
@@ -13,7 +14,21 @@ pub fn init(cx: &mut App) {
     bind_workspace(cx);
     bind_search_popup(cx);
     bind_sidebar(cx);
+    bind_settings_sheet(cx);
     futo_notes_editor::editor::init(cx);
+}
+
+/// Settings-sheet dismissal. Escape closes the sheet (parity with the ×/
+/// click-outside affordances) unless a blocking op is mid-flight — the handler
+/// re-checks that. Bound under `"SettingsSheet"`, the context on the sheet's
+/// tracked-focus scrim; a focused inner `TextInput` owns Escape first (its own
+/// Cancel), so this only fires when focus rests on the sheet itself.
+fn bind_settings_sheet(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        settings_sheet::CloseSettingsSheet,
+        Some("SettingsSheet"),
+    )]);
 }
 
 /// Sidebar context-menu dismissal. Escape closes an open right-click menu (the

@@ -9,6 +9,7 @@
 //! round-trip via `#[serde(flatten)]`.
 
 use crate::store::tabs::{PersistedTab, PersistedTabs};
+use crate::ui::sidebar::SidebarTab;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -29,6 +30,9 @@ pub struct SessionEntry {
     pub sidebar_width: Option<f32>,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    /// The selected sidebar tab (files/tags/images), restored on hydrate.
+    #[serde(default)]
+    pub sidebar_tab: SidebarTab,
     #[serde(default)]
     pub open_folders: Vec<String>,
     /// Forward-compat: unknown keys round-trip untouched.
@@ -136,6 +140,7 @@ mod tests {
             active_tab_id: Some("t2".into()),
             sidebar_width: Some(260.0),
             sidebar_collapsed: true,
+            sidebar_tab: SidebarTab::Tags,
             open_folders: vec!["Work".into(), "Work/2026".into()],
             extra: Default::default(),
         };
@@ -154,6 +159,36 @@ mod tests {
         let back_b = load_entry(dir, "/vault/b").unwrap();
         assert_eq!(back_b.tabs[0].note_id.as_deref(), Some("z.md"));
         assert!(load_entry(dir, "/vault/missing").is_none());
+    }
+
+    #[test]
+    fn sidebar_tab_round_trips_and_defaults_to_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+
+        // Default (never persisted) is Files.
+        assert_eq!(SessionEntry::default().sidebar_tab, SidebarTab::Files);
+
+        // A chosen tab survives save → load.
+        let entry = SessionEntry {
+            sidebar_tab: SidebarTab::Images,
+            ..Default::default()
+        };
+        save_entry(dir, "/vault/a", &entry).unwrap();
+        let back = load_entry(dir, "/vault/a").unwrap();
+        assert_eq!(back.sidebar_tab, SidebarTab::Images);
+
+        // On-disk name is the lowercase discriminant.
+        let raw = std::fs::read_to_string(session_path(dir)).unwrap();
+        assert!(raw.contains("\"sidebarTab\": \"images\""), "got {raw}");
+
+        // An entry with no sidebarTab key loads as Files (forward/back compat).
+        let legacy = r#"{"version":1,"vaults":{"/vault/b":{"tabs":[],"activeTabId":null}}}"#;
+        std::fs::write(session_path(dir), legacy).unwrap();
+        assert_eq!(
+            load_entry(dir, "/vault/b").unwrap().sidebar_tab,
+            SidebarTab::Files
+        );
     }
 
     #[test]

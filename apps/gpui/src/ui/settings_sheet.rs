@@ -21,9 +21,11 @@ use crate::ui::components::{button, card, section_title, segmented_control, swit
 use crate::ui::text_input::TextInput;
 use crate::ui::workspace::Workspace;
 use gpui::{
-    div, prelude::*, px, relative, AnyElement, Context, Entity, FontWeight, MouseButton,
+    actions, div, prelude::*, px, relative, AnyElement, Context, Entity, FontWeight, MouseButton,
     SharedString,
 };
+
+actions!(settings, [CloseSettingsSheet]);
 
 /// A styled text-field container wrapping a [`TextInput`] entity (the input
 /// renders itself; this supplies the border/background/padding).
@@ -174,6 +176,12 @@ pub fn render_settings_sheet(ws: &Workspace, cx: &mut Context<Workspace>) -> Any
     // ── Scrim (bottom-anchored, h-centered) ──
     let backdrop_ws = workspace.clone();
     div()
+        // Escape dismisses the sheet (audit): the tracked focus + key context
+        // let the `"SettingsSheet"` binding dispatch; the handler re-checks the
+        // blocking-op suppression, so it's safe to always wire.
+        .key_context("SettingsSheet")
+        .track_focus(ws.settings_focus_handle())
+        .on_action(cx.listener(Workspace::on_close_settings_sheet))
         .absolute()
         .inset_0()
         .bg(theme.overlay())

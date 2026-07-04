@@ -5,6 +5,7 @@
 //! reactively. Nothing is awaited before the first frame.
 
 mod keymap;
+mod menus;
 mod paths;
 mod persist;
 mod services;
@@ -155,7 +156,14 @@ fn boot_app_state(
 }
 
 fn main() {
-    Application::new().run(|cx: &mut App| {
+    // Single-instance guard (desktop parity with the Tauri shell): a second
+    // launch focuses the running window and exits. Claimed BEFORE the window
+    // opens; `FUTO_NOTES_MULTI_INSTANCE` disables it for parallel dev/QA.
+    let instance = services::single_instance::acquire();
+    if instance.should_exit() {
+        return;
+    }
+    Application::new().run(move |cx: &mut App| {
         // Placeholder theme so the first frame paints; re-resolved against
         // the real window appearance inside the open callback, and again
         // when `.app-state.json` loads in the background.
@@ -164,6 +172,9 @@ fn main() {
             gpui::WindowAppearance::Light,
         ));
         keymap::init(cx);
+        // Native menu bar (macOS-primary; no-op elsewhere). Menu items dispatch
+        // the SAME action structs the keymap binds, so shortcuts stay in sync.
+        menus::init(cx);
 
         // Entities start EMPTY — the first frame renders the shell with
         // empty state and data streams in reactively.
@@ -229,6 +240,9 @@ fn main() {
         // Boot the BM25 engine (opens the Tantivy index on the background
         // executor) and wire its readiness into the search controller.
         services::search::start(search, vault_root, cx);
+        // Keep the single-instance listener alive + focus this window when a
+        // later launch pings us (no-op if the guard is disabled/secondary).
+        instance.listen_if_primary(window, cx);
         cx.activate(true);
     });
 }

@@ -129,6 +129,12 @@ pub struct Workspace {
     /// the next render focuses the editor body (list.md: desktop keeps body
     /// focus on create).
     needs_editor_focus: bool,
+    /// Focus target for the open Settings sheet; tracked on its scrim so the
+    /// `"SettingsSheet"` Escape binding dispatches (audit: Escape closes it).
+    settings_focus: FocusHandle,
+    /// Set when the Settings sheet opens; the next render focuses its scrim so
+    /// Escape works immediately.
+    needs_settings_focus: bool,
     /// Installed once, on first render (needs a `Window`): flush the open note's
     /// pending save before the window closes.
     close_hook_installed: bool,
@@ -307,6 +313,7 @@ impl Workspace {
                 this.drag_move_folder(from.clone(), to.clone(), cx)
             }
             SidebarEvent::DeleteImage { name } => this.delete_image(name.clone(), cx),
+            SidebarEvent::TabChanged => this.schedule_session_save(cx),
         })
         .detach();
 
@@ -396,6 +403,8 @@ impl Workspace {
             resizing_sidebar: false,
             needs_focus_return: false,
             needs_editor_focus: false,
+            settings_focus: cx.focus_handle(),
+            needs_settings_focus: false,
             close_hook_installed: false,
             _quit_subscription: Some(quit_subscription),
             vault_root,
@@ -841,6 +850,9 @@ impl Workspace {
                 self.sidebar_width = w.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
             }
             self.sidebar_collapsed = e.sidebar_collapsed;
+            let sidebar_tab = e.sidebar_tab;
+            self.sidebar
+                .update(cx, |s, cx| s.set_active_tab(sidebar_tab, cx));
             let folders = e.open_folders;
             self.sidebar.update(cx, |s, cx| s.set_expanded(folders, cx));
         }
@@ -868,6 +880,7 @@ impl Workspace {
         entry.set_tabs(self.tabs.read(cx).state.snapshot());
         entry.sidebar_width = Some(self.sidebar_width);
         entry.sidebar_collapsed = self.sidebar_collapsed;
+        entry.sidebar_tab = self.sidebar.read(cx).active_tab();
         entry.open_folders = self.sidebar.read(cx).expanded_folders();
 
         let app_data = paths::app_data_dir();
@@ -892,10 +905,40 @@ impl Workspace {
 
     pub fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.settings.update(cx, |s, cx| s.open_sheet(cx));
+        // Focus the sheet scrim on the next render so Escape closes it without
+        // a click first.
+        self.needs_settings_focus = true;
     }
 
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        let was_open = self.settings.read(cx).open;
         self.settings.update(cx, |s, cx| s.close_sheet(cx));
+        // If it actually closed (not suppressed by a blocking op), return focus
+        // to the workspace root so tab/editor shortcuts dispatch again.
+        if was_open && !self.settings.read(cx).open {
+            self.needs_focus_return = true;
+        }
+    }
+
+    /// Escape in the Settings sheet (audit: Escape closes it). Matches the ×/
+    /// click-outside suppression — no dismiss mid blocking op (reset/connect).
+    pub(crate) fn on_close_settings_sheet(
+        &mut self,
+        _: &settings_sheet::CloseSettingsSheet,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let blocking = self.settings.read(cx).is_reset_blocking()
+            || self.sync.read(cx).is_connect_blocking();
+        if !blocking {
+            self.close_settings(cx);
+        }
+    }
+
+    /// The Settings sheet's focus target (tracked on its scrim so the Escape
+    /// binding under `"SettingsSheet"` dispatches).
+    pub(crate) fn settings_focus_handle(&self) -> &FocusHandle {
+        &self.settings_focus
     }
 
     /// Persist the chosen theme mode AND apply it to the window immediately.
@@ -1275,8 +1318,17 @@ impl Workspace {
             Some(p) => p.pending.clone(),
             None => return,
         };
-        self.settings
-            .update(cx, |s, cx| s.dismiss_crash_prompt(cx));
+        // "Don't Send" is a PERMANENT opt-out (Tauri parity — see
+        // src/App.svelte `handleCrashDialogResolved`): disable crash reporting
+        // (persisted to `.app-state.json`) and toast, in addition to discarding
+        // the pending reports. GPUI previously only discarded + re-prompted.
+        self.settings.update(cx, |s, cx| {
+            s.set_crash_enabled(false, cx);
+            s.dismiss_crash_prompt(cx);
+        });
+        self.toasts.update(cx, |t, cx| {
+            t.show("Crash reporting disabled. Re-enable in Settings.", cx)
+        });
         cx.background_spawn(async move { crash::discard(&pending) })
             .detach();
     }
@@ -2058,6 +2110,12 @@ impl Render for Workspace {
         if self.needs_editor_focus {
             self.needs_editor_focus = false;
             self.editor.read(cx).focus(window);
+        }
+        // A just-opened Settings sheet wants focus on its scrim so Escape can
+        // dismiss it without a click first.
+        if self.needs_settings_focus {
+            self.needs_settings_focus = false;
+            window.focus(&self.settings_focus);
         }
         let colors = cx.global::<Theme>().colors;
         let strip = render_tab_strip(self, cx);

@@ -264,6 +264,31 @@ mod tests {
     }
 
     #[test]
+    fn crash_opt_out_persists() {
+        // "Don't Send" is a permanent opt-out: crashReporting.enabled=false
+        // must survive a restart (save → load), matching the Tauri shell. This
+        // mirrors the state SettingsState::set_crash_enabled(false) writes
+        // (enabled cleared AND always_send cleared).
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = AppState::default();
+        assert!(s.crash_reporting.enabled, "defaults ON before opt-out");
+        s.crash_reporting.enabled = false;
+        s.crash_reporting.always_send = false;
+        save(tmp.path(), &s).unwrap();
+
+        let back = load(tmp.path());
+        assert!(
+            !back.crash_reporting.enabled,
+            "opt-out must persist across restart"
+        );
+        assert!(!back.crash_reporting.always_send);
+
+        // The on-disk key is the Svelte-compatible camelCase name.
+        let raw = std::fs::read_to_string(app_state_path(tmp.path())).unwrap();
+        assert!(raw.contains("\"enabled\": false"), "got {raw}");
+    }
+
+    #[test]
     fn e2ee_credentials_and_last_sync_round_trip() {
         // The full sync identity + last-sync bookkeeping the SyncController
         // persists (via SettingsState::set_sync_credentials/set_last_synced)

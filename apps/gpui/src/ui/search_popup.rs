@@ -26,7 +26,7 @@
 
 use gpui::{
     actions, div, prelude::*, px, relative, App, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, Modifiers, MouseButton, MouseDownEvent, SharedString, Window,
+    Focusable, Modifiers, MouseButton, MouseDownEvent, ScrollHandle, SharedString, Window,
 };
 
 use crate::store::search::{SearchController, SearchControllerEvent, SearchResult};
@@ -54,6 +54,9 @@ pub struct SearchPopup {
     open: bool,
     /// Highlighted row, or [`NO_SELECTION`].
     selected: i32,
+    /// Scroll handle for the results list, so keyboard nav can reveal the
+    /// selected row when it moves past the visible window.
+    results_scroll: ScrollHandle,
 }
 
 impl EventEmitter<SearchPopupEvent> for SearchPopup {}
@@ -90,6 +93,17 @@ impl SearchPopup {
             controller,
             open: false,
             selected: NO_SELECTION,
+            results_scroll: ScrollHandle::new(),
+        }
+    }
+
+    /// Scroll the selected row into view (called after keyboard nav). The
+    /// results list adds a leading "Indexing…" hint child while the index is
+    /// warming, so the child index is offset by one in that case.
+    fn reveal_selected(&self, cx: &App) {
+        let ready = self.controller.read(cx).ready();
+        if let Some(ix) = result_child_index(self.selected, ready) {
+            self.results_scroll.scroll_to_item(ix);
         }
     }
 
@@ -182,11 +196,13 @@ impl SearchPopup {
     fn on_move_down(&mut self, _: &MoveDown, _: &mut Window, cx: &mut Context<Self>) {
         let len = self.controller.read(cx).results().len();
         self.selected = next_selection(self.selected, len);
+        self.reveal_selected(cx);
         cx.notify();
     }
 
     fn on_move_up(&mut self, _: &MoveUp, _: &mut Window, cx: &mut Context<Self>) {
         self.selected = prev_selection(self.selected);
+        self.reveal_selected(cx);
         cx.notify();
     }
 
@@ -203,6 +219,17 @@ fn next_selection(selected: i32, len: usize) -> i32 {
 /// Up-arrow: retreat one, clamped to the `-1` no-selection sentinel (no wrap).
 fn prev_selection(selected: i32) -> i32 {
     (selected - 1).max(NO_SELECTION)
+}
+
+/// The scroll-container child index of the selected result, or `None` when
+/// nothing is selected. The results list prepends a single "Indexing…" hint
+/// child while `!ready`, which shifts every result row down by one.
+fn result_child_index(selected: i32, ready: bool) -> Option<usize> {
+    if selected < 0 {
+        return None;
+    }
+    let leading = if ready { 0 } else { 1 };
+    Some(selected as usize + leading)
 }
 
 impl Focusable for SearchPopup {
@@ -258,6 +285,7 @@ impl Render for SearchPopup {
         // ── Results list ──
         let mut list = div()
             .id("search-results")
+            .track_scroll(&self.results_scroll)
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -429,5 +457,18 @@ mod tests {
     fn navigation_is_a_noop_on_empty_results() {
         assert_eq!(next_selection(NO_SELECTION, 0), NO_SELECTION);
         assert_eq!(prev_selection(NO_SELECTION), NO_SELECTION);
+    }
+
+    #[test]
+    fn reveal_child_index_accounts_for_indexing_hint() {
+        // No selection → nothing to reveal.
+        assert_eq!(result_child_index(NO_SELECTION, true), None);
+        assert_eq!(result_child_index(NO_SELECTION, false), None);
+        // Index ready: result row i is child i.
+        assert_eq!(result_child_index(0, true), Some(0));
+        assert_eq!(result_child_index(3, true), Some(3));
+        // Warming: a leading "Indexing…" child shifts rows down by one.
+        assert_eq!(result_child_index(0, false), Some(1));
+        assert_eq!(result_child_index(3, false), Some(4));
     }
 }
