@@ -32,6 +32,8 @@ use crate::element::EditorElement;
 use crate::history::History;
 use crate::motion::{self, CursorState, VerticalDir};
 use crate::parse::block::BlockMap;
+use crate::parse::table::{parse_markdown_table, Align, ParsedTable};
+use crate::parse::table_ops;
 
 actions!(
     editor,
@@ -66,6 +68,9 @@ actions!(
         PopupDown,
         PopupConfirm,
         PopupCancel,
+        CellNext,
+        CellPrev,
+        CellEscape,
     ]
 );
 
@@ -148,6 +153,131 @@ pub enum EditorEvent {
 
 /// Typing runs coalesce into one undo group within this window.
 const TYPING_RUN_GAP: Duration = Duration::from_secs(1);
+
+/// Table cell edits commit (one re-serialize of the WHOLE table as a single
+/// `EditSource::Command` transaction) after this quiet period — the port of
+/// `SYNC_DEBOUNCE_MS` in `src/lib/editorUX/tableEditor.ts`.
+pub const TABLE_CELL_SYNC_DEBOUNCE_MS: u64 = 180;
+
+/// The in-place table cell editor: ONE focused mini cell editor overlaying
+/// the rendered table widget (the plan's projection model — the table stays
+/// a buffer region; this is the native port of the TS `TableEditorWidget`
+/// interaction contract).
+#[derive(Debug, Clone)]
+pub(crate) struct TableEdit {
+    /// Doc line of the region's header row — the region's identity. Cell
+    /// state dissolves when no table region starts here anymore.
+    pub(crate) header_line: usize,
+    /// Focused row: `-1` = header row, else data row index.
+    pub(crate) row: isize,
+    pub(crate) col: usize,
+    /// Working parsed copy (the TS widget's `this.table`) — the focused
+    /// cell's live text is applied on every settled keystroke, so pending
+    /// edits are never invisible to a content read.
+    pub(crate) table: ParsedTable,
+    /// The focused cell's raw text plus its local selection (byte offsets).
+    pub(crate) text: String,
+    pub(crate) anchor: usize,
+    pub(crate) head: usize,
+    /// IME marked range within `text` (composition suspends table sync,
+    /// mirroring the TS `isComposing` gate).
+    pub(crate) marked: Option<Range<usize>>,
+    /// An uncommitted change is pending the debounce (or a flush).
+    pub(crate) dirty: bool,
+    /// Debounce generation — bumped per change; a timer task commits only
+    /// while its generation is still current.
+    pub(crate) generation: u64,
+}
+
+/// The right-click table context menu (anchored-popup pattern).
+#[derive(Debug, Clone)]
+pub(crate) struct TableMenu {
+    header_line: usize,
+    /// `-1` = header row.
+    row: isize,
+    col: usize,
+    position: Point<Pixels>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableMenuOp {
+    InsertRowAbove,
+    InsertRowBelow,
+    InsertColLeft,
+    InsertColRight,
+    DeleteRow,
+    DeleteCol,
+    CycleAlign,
+}
+
+pub(crate) const TABLE_MENU_ITEMS: &[(&str, TableMenuOp)] = &[
+    ("Insert row above", TableMenuOp::InsertRowAbove),
+    ("Insert row below", TableMenuOp::InsertRowBelow),
+    ("Insert column left", TableMenuOp::InsertColLeft),
+    ("Insert column right", TableMenuOp::InsertColRight),
+    ("Delete row", TableMenuOp::DeleteRow),
+    ("Delete column", TableMenuOp::DeleteCol),
+    ("Cycle alignment", TableMenuOp::CycleAlign),
+];
+
+/// The focused cell's text for `(row, col)` of a parsed table (`-1` = header).
+fn cell_text_of(table: &ParsedTable, row: isize, col: usize) -> String {
+    if row < 0 {
+        table
+            .headers
+            .get(col)
+            .map(|c| c.content.clone())
+            .unwrap_or_default()
+    } else {
+        table
+            .rows
+            .get(row as usize)
+            .and_then(|r| r.get(col))
+            .map(|c| c.content.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// Cells are plain text: newlines aren't valid in markdown cells, so any
+/// inserted text collapses them to spaces (TS `cellTextFromElement`).
+fn clean_cell_insert(text: &str) -> String {
+    text.replace("\r\n", " ").replace(['\n', '\r'], " ")
+}
+
+// UTF-16 code-unit ↔ byte offset conversions for a plain string (the cell
+// editor's IME coordinate space; the buffer path uses the rope's converters).
+
+fn str_byte_to_utf16(s: &str, byte: usize) -> usize {
+    s[..byte.min(s.len())].chars().map(char::len_utf16).sum()
+}
+
+fn str_utf16_to_byte(s: &str, cu: usize) -> usize {
+    let mut count = 0;
+    for (ix, ch) in s.char_indices() {
+        if count >= cu {
+            return ix;
+        }
+        count += ch.len_utf16();
+    }
+    s.len()
+}
+
+fn prev_char_boundary(s: &str, at: usize) -> usize {
+    s[..at.min(s.len())]
+        .char_indices()
+        .next_back()
+        .map(|(ix, _)| ix)
+        .unwrap_or(0)
+}
+
+fn next_char_boundary(s: &str, at: usize) -> usize {
+    let at = at.min(s.len());
+    s[at..]
+        .chars()
+        .next()
+        .map(|c| at + c.len_utf8())
+        .unwrap_or(s.len())
+}
 
 /// File extension for a clipboard image format (mirrors the TS
 /// `extFromMime`; follows `@futo-notes/shared` `IMAGE_EXTENSIONS`).
@@ -311,6 +441,18 @@ pub(crate) struct FrameLine {
     pub links: Vec<(Range<usize>, LinkHit)>,
     /// Set when the line rendered as an atomic block widget.
     pub block: Option<crate::decor::BlockRole>,
+    /// Cell hit targets (window coords) for a `TableFirst` block line —
+    /// empty for every other line. Backs click-to-edit hit-testing.
+    pub table_cells: Vec<TableCellBox>,
+}
+
+/// One table cell's paint rect (window coords) plus its identity for the
+/// mouse path. `row == -1` is the header row.
+#[derive(Debug, Clone)]
+pub(crate) struct TableCellBox {
+    pub row: isize,
+    pub col: usize,
+    pub bounds: Bounds<Pixels>,
 }
 
 /// What a click on a link span should do — resolved at prepaint time so the
@@ -356,6 +498,11 @@ pub struct MarkdownEditor {
     ac_last_query: Option<String>,
     /// An adoption queued during IME composition: `(new, expected_base)`.
     pending_external: Option<(String, String)>,
+    /// The in-place table cell editor (the focused mini cell), when a cell is
+    /// being edited. `None` = no table is in cell-edit mode.
+    pub(crate) table_edit: Option<TableEdit>,
+    /// The open right-click table context menu.
+    pub(crate) table_menu: Option<TableMenu>,
 }
 
 impl EventEmitter<EditorEvent> for MarkdownEditor {}
@@ -385,6 +532,8 @@ impl MarkdownEditor {
             ac_selected: 0,
             ac_last_query: None,
             pending_external: None,
+            table_edit: None,
+            table_menu: None,
         }
     }
 
@@ -400,7 +549,22 @@ impl MarkdownEditor {
         self.images = images;
     }
 
+    /// DATA-LOSS RULE: a dirty table cell must never be invisible to a content
+    /// read. The buffer lags a debounced cell edit, so when a cell is dirty we
+    /// project the live table (with the focused cell's current text applied)
+    /// over the region — the save path (`read(cx).text()`) always sees it.
     pub fn text(&self) -> String {
+        if let Some(te) = &self.table_edit {
+            if te.dirty {
+                if let Some((from, to)) = self.table_region_bytes(te.header_line) {
+                    let live =
+                        table_ops::set_cell_content(&te.table, te.row, te.col, &te.text);
+                    let md = table_ops::serialize(&live);
+                    let full = self.buffer.text();
+                    return format!("{}{}{}", &full[..from], md, &full[to..]);
+                }
+            }
+        }
         self.buffer.text()
     }
 
@@ -417,6 +581,8 @@ impl MarkdownEditor {
         self.slash_from = None;
         self.ac_open = false;
         self.pending_external = None;
+        self.table_edit = None;
+        self.table_menu = None;
         cx.notify();
     }
 
@@ -609,6 +775,11 @@ impl MarkdownEditor {
     /// Tab: quote lines gain a `>` level; list lines indent one step;
     /// anything else is left alone (Tab types nothing).
     fn indent(&mut self, _: &Indent, _: &mut Window, cx: &mut Context<Self>) {
+        // Guard: the `Editor && table_cell` Tab→CellNext binding wins while a
+        // cell is focused, but never let a stray Tab indent inside one.
+        if self.table_edit.is_some() {
+            return self.cell_move_focus(1, cx);
+        }
         let sel = (self.anchor, self.head);
         let edit = list_continuation::change_quote_depth(&self.buffer, sel, 1)
             .or_else(|| crate::commands::indent_list_lines(&self.buffer, sel));
@@ -618,6 +789,9 @@ impl MarkdownEditor {
     }
 
     fn outdent(&mut self, _: &Outdent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.table_edit.is_some() {
+            return self.cell_move_focus(-1, cx);
+        }
         let sel = (self.anchor, self.head);
         let edit = list_continuation::change_quote_depth(&self.buffer, sel, -1)
             .or_else(|| crate::commands::outdent_list_lines(&self.buffer, sel));
@@ -851,6 +1025,511 @@ impl MarkdownEditor {
         );
     }
 
+    // ── Table cell editor ──
+    //
+    // The table stays a buffer region; the widget is a projection. A focused
+    // cell holds the live edit; every commit re-serializes the WHOLE table as
+    // one `EditSource::Command` transaction over the region. Cell TEXT edits
+    // are debounced (`TABLE_CELL_SYNC_DEBOUNCE_MS`); STRUCTURAL edits
+    // (row/col insert/delete, align) commit immediately so the widget
+    // re-renders with the new shape under the caret.
+
+    /// Byte range `[from, to)` of the table region whose header is
+    /// `header_line`, or `None` if no such region exists (dissolved).
+    pub(crate) fn table_region_bytes(&self, header_line: usize) -> Option<(usize, usize)> {
+        let blocks = BlockMap::build(&self.buffer);
+        let region = blocks.table_region_at(header_line)?;
+        if region.header_line != header_line {
+            return None;
+        }
+        Some((
+            self.buffer.line_start_byte(region.header_line),
+            self.buffer.line_end_byte(region.last_line),
+        ))
+    }
+
+    /// Set the focused cell from the buffer's current parse of the region.
+    /// Clamps out-of-range coordinates by dissolving the edit (revalidation:
+    /// a region that no longer parses as a table drops cell mode).
+    fn set_cell_focus(&mut self, header_line: usize, row: isize, col: usize, cx: &mut Context<Self>) -> bool {
+        let Some((from, to)) = self.table_region_bytes(header_line) else {
+            self.table_edit = None;
+            return false;
+        };
+        let Some(table) = parse_markdown_table(&self.buffer.slice(from..to)) else {
+            self.table_edit = None;
+            return false;
+        };
+        let ncols = table.headers.len();
+        let nrows = table.rows.len() as isize;
+        if ncols == 0 || col >= ncols || row < -1 || row >= nrows {
+            self.table_edit = None;
+            return false;
+        }
+        let text = cell_text_of(&table, row, col);
+        let head = text.len();
+        self.table_edit = Some(TableEdit {
+            header_line,
+            row,
+            col,
+            table,
+            text,
+            anchor: head,
+            head,
+            marked: None,
+            dirty: false,
+            generation: 0,
+        });
+        cx.notify();
+        true
+    }
+
+    /// Enter cell-edit mode for `(row, col)` of the table at `header_line`
+    /// (click-to-edit). Commits any cell already being edited first.
+    pub(crate) fn begin_cell_edit(&mut self, header_line: usize, row: isize, col: usize, cx: &mut Context<Self>) {
+        self.commit_table_cell(cx);
+        self.slash_from = None;
+        self.ac_open = false;
+        self.table_menu = None;
+        self.set_cell_focus(header_line, row, col, cx);
+    }
+
+    /// Apply a settled (non-IME) cell text edit: update the focused cell's
+    /// text/selection, keep the working table current, and debounce the
+    /// buffer commit.
+    fn cell_set_text(&mut self, text: String, anchor: usize, head: usize, cx: &mut Context<Self>) {
+        if let Some(te) = &mut self.table_edit {
+            te.text = text;
+            te.anchor = anchor;
+            te.head = head;
+            te.dirty = true;
+            if te.marked.is_none() {
+                te.table = table_ops::set_cell_content(&te.table, te.row, te.col, &te.text);
+            }
+        }
+        self.schedule_cell_sync(cx);
+        cx.notify();
+    }
+
+    /// Move the caret within the focused cell (no text change).
+    fn cell_move(&mut self, head: usize, select: bool, cx: &mut Context<Self>) {
+        if let Some(te) = &mut self.table_edit {
+            te.head = head;
+            if !select {
+                te.anchor = head;
+            }
+        }
+        cx.notify();
+    }
+
+    /// The focused cell's ordered byte selection.
+    fn cell_ordered(&self) -> (usize, usize) {
+        self.table_edit
+            .as_ref()
+            .map(|te| (te.anchor.min(te.head), te.anchor.max(te.head)))
+            .unwrap_or((0, 0))
+    }
+
+    /// Debounce the buffer commit of the focused cell's text
+    /// (`SYNC_DEBOUNCE_MS`); a stale generation never commits.
+    fn schedule_cell_sync(&mut self, cx: &mut Context<Self>) {
+        let Some(te) = &mut self.table_edit else {
+            return;
+        };
+        te.generation += 1;
+        let generation = te.generation;
+        // Executor timer (not `smol::Timer`) so it rides the dispatcher clock —
+        // production-correct and test-advanceable.
+        let timer = cx
+            .background_executor()
+            .timer(Duration::from_millis(TABLE_CELL_SYNC_DEBOUNCE_MS));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            this.update(cx, |editor, cx| {
+                if editor.table_edit.as_ref().map(|t| t.generation) == Some(generation) {
+                    editor.commit_table_cell(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Flush the focused cell's pending text into the buffer as ONE
+    /// `EditSource::Command` transaction (re-serializing the whole table). A
+    /// no-op when nothing is dirty or the region has dissolved.
+    pub(crate) fn commit_table_cell(&mut self, cx: &mut Context<Self>) {
+        let Some(te) = &self.table_edit else {
+            return;
+        };
+        if !te.dirty {
+            return;
+        }
+        let header_line = te.header_line;
+        let table = table_ops::set_cell_content(&te.table, te.row, te.col, &te.text);
+        if let Some(te) = &mut self.table_edit {
+            te.table = table.clone();
+            te.dirty = false;
+        }
+        let Some((from, to)) = self.table_region_bytes(header_line) else {
+            self.table_edit = None;
+            return;
+        };
+        let new_md = table_ops::serialize(&table);
+        let old = self.buffer.slice(from..to);
+        if old == new_md {
+            return;
+        }
+        // Caret parks at the region start — harmless while cell mode suppresses
+        // reveal (see `reveal_state`); Escape moves it out of the region.
+        self.apply_edit(
+            ChangeSet::single(from..to, old, new_md),
+            (from, from),
+            EditSource::Command,
+            cx,
+        );
+    }
+
+    /// Run a structural table transform (row/col/align) as one immediate
+    /// `EditSource::Command` transaction; flushes any pending cell text first,
+    /// then re-focuses `focus` clamped to the new shape (revalidation).
+    fn table_mutate_and_commit(
+        &mut self,
+        header_line: usize,
+        f: impl FnOnce(&ParsedTable) -> ParsedTable,
+        focus: Option<(isize, usize)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_table_cell(cx);
+        let Some((from, to)) = self.table_region_bytes(header_line) else {
+            self.table_edit = None;
+            return;
+        };
+        let Some(table) = parse_markdown_table(&self.buffer.slice(from..to)) else {
+            self.table_edit = None;
+            return;
+        };
+        let new_table = f(&table);
+        let new_md = table_ops::serialize(&new_table);
+        let old = self.buffer.slice(from..to);
+        if old != new_md {
+            self.apply_edit(
+                ChangeSet::single(from..to, old, new_md),
+                (from, from),
+                EditSource::Command,
+                cx,
+            );
+        }
+        match focus {
+            Some((r, c)) => {
+                let nrows = new_table.rows.len() as isize;
+                let ncols = new_table.headers.len();
+                let r = r.clamp(-1, (nrows - 1).max(-1));
+                let c = c.min(ncols.saturating_sub(1));
+                self.set_cell_focus(header_line, r, c, cx);
+            }
+            None => cx.notify(),
+        }
+    }
+
+    /// Tab / Shift-Tab: linear cell navigation over header → data rows. Tab
+    /// past the last cell of the last row appends a row (TS `moveFocus`).
+    fn cell_move_focus(&mut self, dir: isize, cx: &mut Context<Self>) {
+        let Some(te) = &self.table_edit else {
+            return;
+        };
+        let header_line = te.header_line;
+        let (row, col) = (te.row, te.col);
+        let ncols = te.table.headers.len() as isize;
+        let nrows = te.table.rows.len() as isize;
+        if ncols == 0 {
+            return;
+        }
+        let mut r = row;
+        let mut c = col as isize + dir;
+        if c >= ncols {
+            c = 0;
+            r += 1;
+        } else if c < 0 {
+            c = ncols - 1;
+            r -= 1;
+        }
+        if r > nrows - 1 {
+            // Off the end → append a row, focus its first cell.
+            self.table_mutate_and_commit(
+                header_line,
+                |t| table_ops::add_row(t, t.rows.len()),
+                Some((nrows, 0)),
+                cx,
+            );
+            return;
+        }
+        if r == -2 {
+            self.focus_cell(-1, (ncols - 1) as usize, cx);
+            return;
+        }
+        self.focus_cell(r, c as usize, cx);
+    }
+
+    /// Switch the focused cell within the same table, committing the current
+    /// cell first so no pending edit is lost.
+    fn focus_cell(&mut self, row: isize, col: usize, cx: &mut Context<Self>) {
+        self.commit_table_cell(cx);
+        let Some(header_line) = self.table_edit.as_ref().map(|te| te.header_line) else {
+            return;
+        };
+        self.set_cell_focus(header_line, row, col, cx);
+    }
+
+    /// Enter: append a row below the focused row and move into it (so on the
+    /// last row it appends — TS parity).
+    fn cell_enter(&mut self, cx: &mut Context<Self>) {
+        let Some(te) = &self.table_edit else {
+            return;
+        };
+        let header_line = te.header_line;
+        let (row, col) = (te.row, te.col);
+        let insert_at = (row + 1).max(0) as usize;
+        self.table_mutate_and_commit(
+            header_line,
+            move |t| table_ops::add_row(t, insert_at.min(t.rows.len())),
+            Some(((row + 1).max(0), col)),
+            cx,
+        );
+    }
+
+    /// Escape: commit and exit cell mode, moving the buffer caret to just past
+    /// the table region.
+    fn cell_escape(&mut self, cx: &mut Context<Self>) {
+        self.commit_table_cell(cx);
+        if let Some(te) = self.table_edit.take() {
+            let after = self
+                .table_region_bytes(te.header_line)
+                .map(|(_, to)| {
+                    let last_line = self.buffer.byte_to_line(to);
+                    if last_line + 1 < self.buffer.len_lines() {
+                        self.buffer.line_start_byte(last_line + 1)
+                    } else {
+                        to
+                    }
+                })
+                .unwrap_or(self.head);
+            self.anchor = after;
+            self.head = after;
+            self.goal_x = None;
+        }
+        cx.notify();
+    }
+
+    fn cell_backspace(&mut self, cx: &mut Context<Self>) {
+        let Some(te) = &self.table_edit else {
+            return;
+        };
+        let (a, h) = (te.anchor, te.head);
+        let (s, e) = if a != h {
+            (a.min(h), a.max(h))
+        } else if h > 0 {
+            (prev_char_boundary(&te.text, h), h)
+        } else {
+            return;
+        };
+        let mut text = te.text.clone();
+        text.replace_range(s..e, "");
+        self.cell_set_text(text, s, s, cx);
+    }
+
+    fn cell_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(te) = &self.table_edit else {
+            return;
+        };
+        let (a, h) = (te.anchor, te.head);
+        let (s, e) = if a != h {
+            (a.min(h), a.max(h))
+        } else if h < te.text.len() {
+            (h, next_char_boundary(&te.text, h))
+        } else {
+            return;
+        };
+        let mut text = te.text.clone();
+        text.replace_range(s..e, "");
+        self.cell_set_text(text, s, s, cx);
+    }
+
+    /// Insert `raw` at the focused cell's selection (paste / typed text that
+    /// arrives as an action rather than IME). Newlines collapse to spaces.
+    fn cell_insert(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let insert = clean_cell_insert(raw);
+        let Some(te) = &self.table_edit else {
+            return;
+        };
+        let (s, e) = (te.anchor.min(te.head), te.anchor.max(te.head));
+        let mut text = te.text.clone();
+        text.replace_range(s..e, &insert);
+        let caret = s + insert.len();
+        self.cell_set_text(text, caret, caret, cx);
+    }
+
+    /// Vertical arrows inside a cell: move rows only at the cell boundary,
+    /// else jump the caret to the cell edge (single-line cells).
+    fn cell_move_vertical(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(te) = &self.table_edit else {
+            return;
+        };
+        let (row, col, len) = (te.row, te.col, te.text.len());
+        if down {
+            if te.head == len {
+                self.focus_cell(row + 1, col, cx);
+            } else {
+                self.cell_move(len, false, cx);
+            }
+        } else if te.head == 0 {
+            self.focus_cell(row - 1, col, cx);
+        } else {
+            self.cell_move(0, false, cx);
+        }
+    }
+
+    /// IME/typed replace scoped to the focused cell (buffer path bypassed).
+    /// Newlines collapse to spaces — cells are single-line.
+    fn cell_replace_text(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let (mut text, marked, anchor, head) = match &self.table_edit {
+            Some(te) => (te.text.clone(), te.marked.clone(), te.anchor, te.head),
+            None => return,
+        };
+        let range = range_utf16
+            .map(|r| str_utf16_to_byte(&text, r.start)..str_utf16_to_byte(&text, r.end))
+            .or(marked)
+            .unwrap_or(anchor.min(head)..anchor.max(head));
+        let range = range.start.min(text.len())..range.end.min(text.len());
+        let insert = clean_cell_insert(new_text);
+        text.replace_range(range.clone(), &insert);
+        let caret = range.start + insert.len();
+        if let Some(te) = &mut self.table_edit {
+            te.marked = None;
+        }
+        self.cell_set_text(text, caret, caret, cx);
+    }
+
+    /// IME marked (composing) text scoped to the focused cell. Composition
+    /// does not sync the working table (`isComposing` gate); `text()` still
+    /// projects the live cell text so a composing cell is never invisible.
+    fn cell_replace_and_mark(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        cx: &mut Context<Self>,
+    ) {
+        let (mut text, marked, anchor, head) = match &self.table_edit {
+            Some(te) => (te.text.clone(), te.marked.clone(), te.anchor, te.head),
+            None => return,
+        };
+        let range = range_utf16
+            .map(|r| str_utf16_to_byte(&text, r.start)..str_utf16_to_byte(&text, r.end))
+            .or(marked)
+            .unwrap_or(anchor.min(head)..anchor.max(head));
+        let range = range.start.min(text.len())..range.end.min(text.len());
+        text.replace_range(range.clone(), new_text);
+        let new_marked = if new_text.is_empty() {
+            None
+        } else {
+            Some(range.start..range.start + new_text.len())
+        };
+        let (a, h) = match new_selected_range_utf16 {
+            Some(r) => {
+                let base = str_byte_to_utf16(&text, range.start);
+                (
+                    str_utf16_to_byte(&text, base + r.start),
+                    str_utf16_to_byte(&text, base + r.end),
+                )
+            }
+            None => {
+                let c = range.start + new_text.len();
+                (c, c)
+            }
+        };
+        if let Some(te) = &mut self.table_edit {
+            te.text = text;
+            te.marked = new_marked;
+            te.anchor = a;
+            te.head = h;
+            te.dirty = true;
+        }
+        self.schedule_cell_sync(cx);
+        cx.notify();
+    }
+
+    /// Apply the pending context-menu op (all via `table_ops`, one Command
+    /// transaction). Re-focuses the edited cell (clamped) when a cell was
+    /// active; otherwise leaves cell mode off.
+    pub(crate) fn apply_table_menu_op(&mut self, op: TableMenuOp, cx: &mut Context<Self>) {
+        let Some(menu) = self.table_menu.take() else {
+            return;
+        };
+        let (header_line, row, col) = (menu.header_line, menu.row, menu.col);
+        let refocus = self.table_edit.as_ref().map(|te| (te.row, te.col));
+        macro_rules! mutate {
+            ($f:expr) => {
+                self.table_mutate_and_commit(header_line, $f, refocus, cx)
+            };
+        }
+        match op {
+            TableMenuOp::InsertRowAbove => {
+                let at = if row < 0 { 0 } else { row as usize };
+                mutate!(move |t| table_ops::add_row(t, at.min(t.rows.len())));
+            }
+            TableMenuOp::InsertRowBelow => {
+                let at = if row < 0 { 0 } else { row as usize + 1 };
+                mutate!(move |t| table_ops::add_row(t, at.min(t.rows.len())));
+            }
+            TableMenuOp::InsertColLeft => {
+                mutate!(move |t| {
+                    let a = t.alignments.get(col).copied().unwrap_or(Align::Left);
+                    table_ops::add_column(t, col, a)
+                });
+            }
+            TableMenuOp::InsertColRight => {
+                mutate!(move |t| {
+                    let a = t.alignments.get(col).copied().unwrap_or(Align::Left);
+                    table_ops::add_column(t, col + 1, a)
+                });
+            }
+            TableMenuOp::DeleteRow => {
+                if row >= 0 {
+                    mutate!(move |t| table_ops::delete_row(t, row as usize));
+                } else {
+                    cx.notify();
+                }
+            }
+            TableMenuOp::DeleteCol => {
+                mutate!(move |t| table_ops::delete_column(t, col));
+            }
+            TableMenuOp::CycleAlign => {
+                mutate!(move |t| {
+                    let cur = t.alignments.get(col).copied().unwrap_or(Align::Left);
+                    table_ops::set_align(t, col, table_ops::cycle_align(cur))
+                });
+            }
+        }
+    }
+
+    fn cell_next(&mut self, _: &CellNext, _: &mut Window, cx: &mut Context<Self>) {
+        self.cell_move_focus(1, cx);
+    }
+
+    fn cell_prev(&mut self, _: &CellPrev, _: &mut Window, cx: &mut Context<Self>) {
+        self.cell_move_focus(-1, cx);
+    }
+
+    fn cell_escape_action(&mut self, _: &CellEscape, _: &mut Window, cx: &mut Context<Self>) {
+        self.cell_escape(cx);
+    }
+
     // ── Keyboard actions ──
 
     pub(crate) fn reveal_state(&self, focused: bool) -> RevealState {
@@ -861,6 +1540,11 @@ impl MarkdownEditor {
                 from: start,
                 to: end,
             }],
+            // While a cell is being edited the buffer caret parks inside the
+            // region; suppressing reveal keeps the table rendered as its
+            // widget (with the cell overlay on top) instead of dissolving to
+            // raw markdown (`suppressSelectionReveal` parity).
+            suppress_selection_reveal: self.table_edit.is_some(),
             ..Default::default()
         }
     }
@@ -899,6 +1583,9 @@ impl MarkdownEditor {
     }
 
     fn move_up(&mut self, _: &MoveUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table_edit.is_some() {
+            return self.cell_move_vertical(false, cx);
+        }
         let next = self.with_map(window, |m| {
             motion::move_vertical(m, self.cursor_state(), VerticalDir::Up)
         });
@@ -906,6 +1593,9 @@ impl MarkdownEditor {
     }
 
     fn move_down(&mut self, _: &MoveDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table_edit.is_some() {
+            return self.cell_move_vertical(true, cx);
+        }
         let next = self.with_map(window, |m| {
             motion::move_vertical(m, self.cursor_state(), VerticalDir::Down)
         });
@@ -913,6 +1603,9 @@ impl MarkdownEditor {
     }
 
     fn select_up(&mut self, _: &SelectUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table_edit.is_some() {
+            return self.cell_move(0, true, cx);
+        }
         let next = self.with_map(window, |m| {
             motion::move_vertical(m, self.cursor_state(), VerticalDir::Up)
         });
@@ -920,6 +1613,10 @@ impl MarkdownEditor {
     }
 
     fn select_down(&mut self, _: &SelectDown, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(te) = &self.table_edit {
+            let len = te.text.len();
+            return self.cell_move(len, true, cx);
+        }
         let next = self.with_map(window, |m| {
             motion::move_vertical(m, self.cursor_state(), VerticalDir::Down)
         });
@@ -927,6 +1624,14 @@ impl MarkdownEditor {
     }
 
     fn move_left(&mut self, _: &MoveLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(te) = &self.table_edit {
+            let head = if te.anchor != te.head {
+                self.cell_ordered().0
+            } else {
+                prev_char_boundary(&te.text, te.head)
+            };
+            return self.cell_move(head, false, cx);
+        }
         if self.anchor != self.head {
             let (start, _) = self.ordered_selection();
             self.apply_motion(CursorState::at(start), false, cx);
@@ -937,6 +1642,14 @@ impl MarkdownEditor {
     }
 
     fn move_right(&mut self, _: &MoveRight, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(te) = &self.table_edit {
+            let head = if te.anchor != te.head {
+                self.cell_ordered().1
+            } else {
+                next_char_boundary(&te.text, te.head)
+            };
+            return self.cell_move(head, false, cx);
+        }
         if self.anchor != self.head {
             let (_, end) = self.ordered_selection();
             self.apply_motion(CursorState::at(end), false, cx);
@@ -947,42 +1660,80 @@ impl MarkdownEditor {
     }
 
     fn select_left(&mut self, _: &SelectLeft, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(te) = &self.table_edit {
+            let head = prev_char_boundary(&te.text, te.head);
+            return self.cell_move(head, true, cx);
+        }
         let next = self.with_map(window, |m| motion::move_left(m, self.cursor_state()));
         self.apply_motion(next, true, cx);
     }
 
     fn select_right(&mut self, _: &SelectRight, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(te) = &self.table_edit {
+            let head = next_char_boundary(&te.text, te.head);
+            return self.cell_move(head, true, cx);
+        }
         let next = self.with_map(window, |m| motion::move_right(m, self.cursor_state()));
         self.apply_motion(next, true, cx);
     }
 
     fn move_home(&mut self, _: &MoveHome, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table_edit.is_some() {
+            return self.cell_move(0, false, cx);
+        }
         let next = self.with_map(window, |m| motion::move_home(m, self.cursor_state()));
         self.apply_motion(next, false, cx);
     }
 
     fn move_end(&mut self, _: &MoveEnd, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(te) = &self.table_edit {
+            let len = te.text.len();
+            return self.cell_move(len, false, cx);
+        }
         let next = self.with_map(window, |m| motion::move_end(m, self.cursor_state()));
         self.apply_motion(next, false, cx);
     }
 
     fn select_home(&mut self, _: &SelectHome, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table_edit.is_some() {
+            return self.cell_move(0, true, cx);
+        }
         let next = self.with_map(window, |m| motion::move_home(m, self.cursor_state()));
         self.apply_motion(next, true, cx);
     }
 
     fn select_end(&mut self, _: &SelectEnd, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(te) = &self.table_edit {
+            let len = te.text.len();
+            return self.cell_move(len, true, cx);
+        }
         let next = self.with_map(window, |m| motion::move_end(m, self.cursor_state()));
         self.apply_motion(next, true, cx);
     }
 
     fn select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(te) = &self.table_edit {
+            let len = te.text.len();
+            return self.cell_move_to(0, len, cx);
+        }
         self.anchor = 0;
         self.head = self.buffer.len_bytes();
         cx.notify();
     }
 
+    /// Set the focused cell's full selection (used by Select-All).
+    fn cell_move_to(&mut self, anchor: usize, head: usize, cx: &mut Context<Self>) {
+        if let Some(te) = &mut self.table_edit {
+            te.anchor = anchor;
+            te.head = head;
+        }
+        cx.notify();
+    }
+
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table_edit.is_some() {
+            return self.cell_backspace(cx);
+        }
         if self.anchor == self.head {
             // List-item Backspace first: dedent at content start / delete an
             // empty item (listContinuation.ts handleBackspace).
@@ -1002,6 +1753,9 @@ impl MarkdownEditor {
     }
 
     fn delete(&mut self, _: &Delete, window: &mut Window, cx: &mut Context<Self>) {
+        if self.table_edit.is_some() {
+            return self.cell_delete(cx);
+        }
         if self.anchor == self.head {
             let next = self.with_map(window, |m| motion::move_right(m, self.cursor_state()));
             if next.offset == self.head {
@@ -1013,6 +1767,9 @@ impl MarkdownEditor {
     }
 
     fn enter(&mut self, _: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        if self.table_edit.is_some() {
+            return self.cell_enter(cx);
+        }
         // List continuation runs before the plain newline (listContinuation.ts
         // handleEnter): continue list/quote items, clear empty items, escape
         // hatch past a closing fence, strip stray leading spaces.
@@ -1027,6 +1784,12 @@ impl MarkdownEditor {
     }
 
     fn undo(&mut self, _: &Undo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.table_edit.is_some() {
+            // Flush the cell first so its edit is a real undo step, then exit
+            // cell mode; the undo below reverts buffer transactions.
+            self.commit_table_cell(cx);
+            self.table_edit = None;
+        }
         if let Some((steps, sel)) = self.history.undo() {
             for cs in &steps {
                 self.buffer.apply(cs);
@@ -1040,6 +1803,10 @@ impl MarkdownEditor {
     }
 
     fn redo(&mut self, _: &Redo, _: &mut Window, cx: &mut Context<Self>) {
+        if self.table_edit.is_some() {
+            self.commit_table_cell(cx);
+            self.table_edit = None;
+        }
         if let Some((steps, sel)) = self.history.redo() {
             for cs in &steps {
                 self.buffer.apply(cs);
@@ -1053,6 +1820,13 @@ impl MarkdownEditor {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(te) = &self.table_edit {
+            let (s, e) = self.cell_ordered();
+            if s < e {
+                cx.write_to_clipboard(ClipboardItem::new_string(te.text[s..e].to_string()));
+            }
+            return;
+        }
         let (start, end) = self.ordered_selection();
         if start < end {
             cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.slice(start..end)));
@@ -1060,6 +1834,16 @@ impl MarkdownEditor {
     }
 
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(te) = &self.table_edit {
+            let (s, e) = self.cell_ordered();
+            if s < e {
+                cx.write_to_clipboard(ClipboardItem::new_string(te.text[s..e].to_string()));
+                let mut text = te.text.clone();
+                text.replace_range(s..e, "");
+                self.cell_set_text(text, s, s, cx);
+            }
+            return;
+        }
         let (start, end) = self.ordered_selection();
         if start < end {
             cx.write_to_clipboard(ClipboardItem::new_string(self.buffer.slice(start..end)));
@@ -1071,6 +1855,13 @@ impl MarkdownEditor {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
+        // Inside a cell, only text pastes (an image can't live in a cell).
+        if self.table_edit.is_some() {
+            if let Some(text) = item.text() {
+                self.cell_insert(&text, cx);
+            }
+            return;
+        }
         self.paste_clipboard_item(item, cx);
     }
 
@@ -1203,7 +1994,36 @@ impl MarkdownEditor {
         true
     }
 
+    /// The table cell `(header_line, row, col)` under a window position, from
+    /// the last painted frame.
+    fn table_cell_hit(&self, position: Point<Pixels>) -> Option<(usize, isize, usize)> {
+        let frame = self.last_frame.as_ref()?;
+        for line in &frame.lines {
+            if line.block != Some(crate::decor::BlockRole::TableFirst) {
+                continue;
+            }
+            for cell in &line.table_cells {
+                if cell.bounds.contains(&position) {
+                    return Some((line.doc_line, cell.row, cell.col));
+                }
+            }
+        }
+        None
+    }
+
     fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.table_menu = None;
+        // A click on a rendered table cell enters in-place edit mode.
+        if let Some((header_line, row, col)) = self.table_cell_hit(event.position) {
+            window.focus(&self.focus_handle);
+            self.begin_cell_edit(header_line, row, col, cx);
+            return;
+        }
+        // A click anywhere else ends any active cell edit (committing it).
+        if self.table_edit.is_some() {
+            self.commit_table_cell(cx);
+            self.table_edit = None;
+        }
         // A checkbox click toggles WITHOUT moving the caret and WITHOUT
         // taking focus (checked before focus, mirroring the TS widget's
         // prevented mousedown).
@@ -1256,6 +2076,23 @@ impl MarkdownEditor {
                 }
                 LinkHit::Url(url) => cx.emit(EditorEvent::OpenUrl { url }),
             }
+        }
+    }
+
+    /// Right-click on a table cell opens the row/column context menu anchored
+    /// at the pointer (does not itself start a cell edit).
+    fn on_mouse_down_right(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some((header_line, row, col)) = self.table_cell_hit(event.position) {
+            self.table_menu = Some(TableMenu {
+                header_line,
+                row,
+                col,
+                position: event.position,
+            });
+            cx.stop_propagation();
+            cx.notify();
+        } else if self.table_menu.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -1564,6 +2401,41 @@ impl MarkdownEditor {
         )
     }
 
+    /// Right-click table context menu (anchored at the pointer). Each row
+    /// commits its op via `apply_table_menu_op` on mouse-down.
+    fn render_table_menu(&mut self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let menu = self.table_menu.as_ref()?;
+        let position = menu.position;
+        // Header rows have no "delete row" target — hide it there.
+        let on_header = menu.row < 0;
+        const MENU_WIDTH: f32 = 210.;
+
+        let mut container = self.popup_container(px(MENU_WIDTH));
+        for (label, op) in TABLE_MENU_ITEMS {
+            if on_header && *op == TableMenuOp::DeleteRow {
+                continue;
+            }
+            let op = *op;
+            container = container.child(
+                div()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .child(*label)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |editor, _, _, cx| {
+                            cx.stop_propagation();
+                            editor.apply_table_menu_op(op, cx);
+                        }),
+                    ),
+            );
+        }
+
+        Some(
+            deferred(anchored().position(position).child(container)).into_any_element(),
+        )
+    }
+
     // ── UTF-16 helpers for IME ──
 
     fn range_from_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -1583,6 +2455,13 @@ impl EntityInputHandler for MarkdownEditor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
+        if let Some(te) = &self.table_edit {
+            let s = str_utf16_to_byte(&te.text, range_utf16.start);
+            let e = str_utf16_to_byte(&te.text, range_utf16.end);
+            actual_range
+                .replace(str_byte_to_utf16(&te.text, s)..str_byte_to_utf16(&te.text, e));
+            return Some(te.text[s..e].to_string());
+        }
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
         Some(self.buffer.slice(range))
@@ -1594,6 +2473,13 @@ impl EntityInputHandler for MarkdownEditor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
+        if let Some(te) = &self.table_edit {
+            let (s, e) = self.cell_ordered();
+            return Some(UTF16Selection {
+                range: str_byte_to_utf16(&te.text, s)..str_byte_to_utf16(&te.text, e),
+                reversed: te.head < te.anchor,
+            });
+        }
         let (start, end) = self.ordered_selection();
         Some(UTF16Selection {
             range: self.range_to_utf16(&(start..end)),
@@ -1602,10 +2488,26 @@ impl EntityInputHandler for MarkdownEditor {
     }
 
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        if let Some(te) = &self.table_edit {
+            return te
+                .marked
+                .as_ref()
+                .map(|r| str_byte_to_utf16(&te.text, r.start)..str_byte_to_utf16(&te.text, r.end));
+        }
         self.marked_range.as_ref().map(|r| self.range_to_utf16(r))
     }
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.table_edit.is_some() {
+            if let Some(te) = &mut self.table_edit {
+                te.marked = None;
+                te.table = table_ops::set_cell_content(&te.table, te.row, te.col, &te.text);
+                te.dirty = true;
+            }
+            self.schedule_cell_sync(cx);
+            cx.notify();
+            return;
+        }
         self.marked_range = None;
         self.history.end_composition();
         self.flush_pending_external(cx);
@@ -1618,6 +2520,9 @@ impl EntityInputHandler for MarkdownEditor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.table_edit.is_some() {
+            return self.cell_replace_text(range_utf16, new_text, cx);
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -1656,6 +2561,9 @@ impl EntityInputHandler for MarkdownEditor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.table_edit.is_some() {
+            return self.cell_replace_and_mark(range_utf16, new_text, new_selected_range_utf16, cx);
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -1709,6 +2617,22 @@ impl EntityInputHandler for MarkdownEditor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if let Some(te) = &self.table_edit {
+            // IME candidate window anchors at the focused cell (window coords).
+            let frame = self.last_frame.as_ref()?;
+            let line = frame.lines.iter().find(|l| {
+                l.doc_line == te.header_line
+                    && l.block == Some(crate::decor::BlockRole::TableFirst)
+            })?;
+            let cell = line
+                .table_cells
+                .iter()
+                .find(|c| c.row == te.row && c.col == te.col)?;
+            return Some(Bounds::new(
+                cell.bounds.origin,
+                gpui::size(px(2.), cell.bounds.size.height),
+            ));
+        }
         let frame = self.last_frame.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
         let line_ix = self.buffer.byte_to_line(range.start);
@@ -1734,6 +2658,11 @@ impl EntityInputHandler for MarkdownEditor {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if let Some(te) = &self.table_edit {
+            // Best-effort: the caret position within the focused cell (cell
+            // hit → glyph mapping isn't threaded through the entity).
+            return Some(str_byte_to_utf16(&te.text, te.head));
+        }
         let offset = self.offset_for_position(point);
         Some(self.buffer.byte_to_utf16(offset))
     }
@@ -1747,11 +2676,19 @@ impl Focusable for MarkdownEditor {
 
 impl Render for MarkdownEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Popup keys (Up/Down/Enter/Tab/Escape) bind under
-        // `"Editor && popup"` — the flag is stamped here so the bindings
-        // only fire while a menu is actually open.
+        // Popup keys (Up/Down/Enter/Tab/Escape) bind under `"Editor && popup"`;
+        // cell keys (Tab/Shift-Tab/Escape) under `"Editor && table_cell"`. The
+        // active sub-context is stamped here so those bindings only fire when
+        // the corresponding surface is open. Cell mode wins over popups (they
+        // are mutually exclusive — a cell edit closes any menu).
         let popup_open = self.any_popup_open();
-        let key_context = if popup_open { "Editor popup" } else { "Editor" };
+        let key_context = if self.table_edit.is_some() {
+            "Editor table_cell"
+        } else if popup_open {
+            "Editor popup"
+        } else {
+            "Editor"
+        };
 
         let mut root = div()
             .key_context(key_context)
@@ -1788,7 +2725,11 @@ impl Render for MarkdownEditor {
             .on_action(cx.listener(Self::popup_down))
             .on_action(cx.listener(Self::popup_confirm))
             .on_action(cx.listener(Self::popup_cancel))
+            .on_action(cx.listener(Self::cell_next))
+            .on_action(cx.listener(Self::cell_prev))
+            .on_action(cx.listener(Self::cell_escape_action))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down_right))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -1803,6 +2744,9 @@ impl Render for MarkdownEditor {
             root = root.child(menu);
         } else if let Some(toolbar) = self.render_selection_toolbar(window, cx) {
             root = root.child(toolbar);
+        }
+        if let Some(menu) = self.render_table_menu(cx) {
+            root = root.child(menu);
         }
         root
     }
@@ -1863,6 +2807,17 @@ pub fn init(cx: &mut App) {
         KeyBinding::new("enter", PopupConfirm, POPUP),
         KeyBinding::new("tab", PopupConfirm, POPUP),
         KeyBinding::new("escape", PopupCancel, POPUP),
+    ]);
+    // Table cell navigation binds under `Editor && table_cell`, registered
+    // AFTER the base bindings so Tab/Shift-Tab move cells (not indent) and
+    // Escape exits the cell while one is focused. Editing keys
+    // (backspace/arrows/enter) reuse the base bindings — their handlers
+    // branch on the active cell.
+    const CELL: Option<&str> = Some("Editor && table_cell");
+    cx.bind_keys([
+        KeyBinding::new("tab", CellNext, CELL),
+        KeyBinding::new("shift-tab", CellPrev, CELL),
+        KeyBinding::new("escape", CellEscape, CELL),
     ]);
 }
 
@@ -2214,6 +3169,207 @@ mod entity_tests {
             ed.exec(Command::Bold, cx);
             assert_eq!(ed.text(), "**hello** world");
             assert_eq!(ed.selection(), (2, 7));
+        });
+    }
+
+    // ── M-E6: in-place table cell editing ──
+
+    const TABLE: &str = "| A | B |\n| --- | --- |\n| 1 | 2 |";
+
+    fn cell_text(ed: &MarkdownEditor) -> String {
+        ed.table_edit.as_ref().unwrap().text.clone()
+    }
+
+    fn cell_pos(ed: &MarkdownEditor) -> (isize, usize) {
+        let te = ed.table_edit.as_ref().unwrap();
+        (te.row, te.col)
+    }
+
+    /// DATA-LOSS: a dirty cell that has not yet been committed to the buffer
+    /// must still be visible to a content read (the save path is
+    /// `read(cx).text()`).
+    #[gpui::test]
+    fn dirty_cell_is_never_invisible_to_a_save(cx: &mut TestAppContext) {
+        let ed = editor(cx, TABLE);
+        ed.update(cx, |ed, cx| {
+            ed.begin_cell_edit(0, 0, 0, cx); // data cell (0,0) = "1"
+            assert_eq!(cell_text(ed), "1");
+            ed.cell_replace_text(None, "X", cx); // caret at end → "1X"
+            assert!(ed.table_edit.as_ref().unwrap().dirty);
+            // The buffer still holds the OLD serialization…
+            assert!(ed.buffer.text().contains("| 1 | 2 |"));
+            // …but text() projects the live cell so the dirty edit is saved.
+            assert!(
+                ed.text().contains("1X"),
+                "dirty cell invisible to text(): {:?}",
+                ed.text()
+            );
+            // Flushing catches the buffer up as one transaction.
+            ed.commit_table_cell(cx);
+            assert!(ed.buffer.text().contains("| 1X | 2 |"));
+            assert!(!ed.table_edit.as_ref().unwrap().dirty);
+        });
+    }
+
+    #[gpui::test]
+    fn cell_commit_is_one_command_transaction_and_undoes_atomically(cx: &mut TestAppContext) {
+        let ed = editor(cx, TABLE);
+        ed.update(cx, |ed, cx| {
+            ed.begin_cell_edit(0, -1, 0, cx); // header cell "A"
+            ed.cell_replace_text(None, "!", cx); // "A!"
+            ed.commit_table_cell(cx);
+            assert!(ed.buffer.text().contains("| A! | B |"));
+            // One undo reverts the whole table to its original text.
+            let (steps, _) = ed.history.undo().expect("undo available");
+            for cs in &steps {
+                ed.buffer.apply(cs);
+            }
+            assert_eq!(ed.buffer.text(), TABLE);
+        });
+    }
+
+    #[gpui::test]
+    fn tab_navigates_cells_and_appends_a_row_past_the_end(cx: &mut TestAppContext) {
+        let ed = editor(cx, TABLE);
+        ed.update(cx, |ed, cx| {
+            ed.begin_cell_edit(0, 0, 0, cx); // (0,0) = "1"
+            ed.cell_move_focus(1, cx); // Tab → (0,1) = "2"
+            assert_eq!(cell_pos(ed), (0, 1));
+            assert_eq!(cell_text(ed), "2");
+            // Tab past the last cell of the last row appends a row.
+            ed.cell_move_focus(1, cx);
+            assert_eq!(cell_pos(ed), (1, 0));
+            assert_eq!(ed.buffer.text().lines().count(), 4, "a row was appended");
+            assert_eq!(cell_text(ed), "");
+        });
+    }
+
+    #[gpui::test]
+    fn shift_tab_from_first_data_cell_wraps_to_header(cx: &mut TestAppContext) {
+        let ed = editor(cx, TABLE);
+        ed.update(cx, |ed, cx| {
+            ed.begin_cell_edit(0, 0, 0, cx); // (0,0)
+            ed.cell_move_focus(-1, cx); // Shift-Tab → header col 1 = "B"
+            assert_eq!(cell_pos(ed), (-1, 1));
+            assert_eq!(cell_text(ed), "B");
+        });
+    }
+
+    #[gpui::test]
+    fn enter_appends_a_row_below_and_focuses_it(cx: &mut TestAppContext) {
+        let ed = editor(cx, TABLE);
+        ed.update(cx, |ed, cx| {
+            ed.begin_cell_edit(0, 0, 1, cx); // data cell (0,1) = "2"
+            ed.cell_enter(cx);
+            assert_eq!(cell_pos(ed), (1, 1));
+            assert_eq!(ed.buffer.text().lines().count(), 4);
+        });
+    }
+
+    #[gpui::test]
+    fn escape_commits_and_moves_the_caret_past_the_table(cx: &mut TestAppContext) {
+        let ed = editor(cx, "above\n| A | B |\n| --- | --- |\n| 1 | 2 |\nbelow");
+        ed.update(cx, |ed, cx| {
+            ed.begin_cell_edit(1, 0, 0, cx); // table header is line 1
+            ed.cell_replace_text(None, "9", cx); // "19"
+            ed.cell_escape(cx);
+            assert!(ed.table_edit.is_none(), "cell mode exited");
+            assert!(ed.buffer.text().contains("| 19 | 2 |"), "escape flushed the edit");
+            // Caret parked at the start of the line after the table ("below").
+            let below_start = ed.buffer.line_start_byte(4);
+            assert_eq!(ed.selection(), (below_start, below_start));
+        });
+    }
+
+    #[gpui::test]
+    fn cell_backspace_and_typing_edit_within_the_cell(cx: &mut TestAppContext) {
+        let ed = editor(cx, TABLE);
+        ed.update(cx, |ed, cx| {
+            ed.begin_cell_edit(0, 0, 0, cx); // "1", caret at end
+            ed.cell_backspace(cx); // ""
+            assert_eq!(cell_text(ed), "");
+            ed.cell_replace_text(None, "hi", cx); // "hi"
+            assert_eq!(cell_text(ed), "hi");
+            ed.commit_table_cell(cx);
+            assert!(ed.buffer.text().contains("| hi | 2 |"));
+        });
+    }
+
+    #[gpui::test]
+    fn debounced_cell_commit_writes_the_buffer(cx: &mut TestAppContext) {
+        let ed = editor(cx, TABLE);
+        ed.update(cx, |ed, cx| {
+            ed.begin_cell_edit(0, 0, 0, cx);
+            ed.cell_replace_text(None, "Z", cx); // schedules the debounce
+            assert!(ed.buffer.text().contains("| 1 | 2 |"), "buffer lags the debounce");
+        });
+        // Poll the spawned task to its `Timer::after` await, THEN advance the
+        // clock past the debounce so the continuation commits.
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(Duration::from_millis(TABLE_CELL_SYNC_DEBOUNCE_MS + 50));
+        cx.run_until_parked();
+        ed.update(cx, |ed, _| {
+            assert!(
+                ed.buffer.text().contains("| 1Z | 2 |"),
+                "debounce committed to the buffer: {:?}",
+                ed.buffer.text()
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn context_menu_insert_row_below_adds_a_row(cx: &mut TestAppContext) {
+        let ed = editor(cx, TABLE);
+        ed.update(cx, |ed, cx| {
+            ed.table_menu = Some(TableMenu {
+                header_line: 0,
+                row: 0,
+                col: 0,
+                position: point(px(0.), px(0.)),
+            });
+            ed.apply_table_menu_op(TableMenuOp::InsertRowBelow, cx);
+            assert_eq!(ed.buffer.text().lines().count(), 4, "row inserted");
+            assert!(ed.table_menu.is_none(), "menu closed after op");
+        });
+    }
+
+    #[gpui::test]
+    fn context_menu_delete_column_and_cycle_align(cx: &mut TestAppContext) {
+        let ed = editor(cx, TABLE);
+        ed.update(cx, |ed, cx| {
+            // Delete column 1 → single-column table.
+            ed.table_menu = Some(TableMenu {
+                header_line: 0,
+                row: -1,
+                col: 1,
+                position: point(px(0.), px(0.)),
+            });
+            ed.apply_table_menu_op(TableMenuOp::DeleteCol, cx);
+            assert!(ed.buffer.text().contains("| A |"));
+            assert!(!ed.buffer.text().contains("| B |"));
+
+            // Cycle column 0 alignment left → center.
+            ed.table_menu = Some(TableMenu {
+                header_line: 0,
+                row: -1,
+                col: 0,
+                position: point(px(0.), px(0.)),
+            });
+            ed.apply_table_menu_op(TableMenuOp::CycleAlign, cx);
+            assert!(ed.buffer.text().contains(":---:"), "align cycled to center");
+        });
+    }
+
+    #[gpui::test]
+    fn set_content_clears_active_cell_edit(cx: &mut TestAppContext) {
+        let ed = editor(cx, TABLE);
+        ed.update(cx, |ed, cx| {
+            ed.begin_cell_edit(0, 0, 0, cx);
+            assert!(ed.table_edit.is_some());
+            ed.set_content("plain text", cx);
+            assert!(ed.table_edit.is_none());
+            assert_eq!(ed.text(), "plain text");
         });
     }
 }

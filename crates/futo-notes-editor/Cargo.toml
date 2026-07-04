@@ -30,3 +30,11 @@ pulldown-cmark = "0.13"
 # Entity-level tests (adopt contract, paste gate, slash trigger) run on
 # gpui's TestAppContext; feature-unified into the lib for test builds only.
 gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }
+# Typing benchmark harness (benches/typing.rs). The CI catastrophic-regression
+# guard is a plain #[test] (tests/typing_bench.rs), so criterion only gates
+# `cargo bench`, never `cargo test`.
+criterion = "0.5"
+
+[[bench]]
+name = "typing"
+harness = false

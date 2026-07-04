@@ -24,7 +24,7 @@ use crate::decor::{line_decorations, BlockRole, LineDecor, LineStyle, StyleKind,
 use crate::display::map::{compose_display, compose_display_with};
 use crate::display::wrap::TextLayout;
 use crate::display::{DisplayLine, MapBias};
-use crate::editor::{EditorStyle, FrameLayout, FrameLine, LinkHit, MarkdownEditor};
+use crate::editor::{EditorStyle, FrameLayout, FrameLine, LinkHit, MarkdownEditor, TableCellBox, TableEdit};
 use crate::parse::block::BlockMap;
 use crate::parse::inline::{parse_inline, InlineKind};
 use crate::parse::table::{Align, ParsedTable};
@@ -303,6 +303,7 @@ impl EditorElement {
         wrap_width: Pixels,
         style: &EditorStyle,
         images: &dyn crate::editor::ImageStore,
+        table_edit: Option<&TableEdit>,
         window: &mut Window,
         lines: &mut Vec<FrameLine>,
         quads: &mut Vec<PaintQuad>,
@@ -313,6 +314,7 @@ impl EditorElement {
         }
 
         let top = bounds.top() + y - scroll_top;
+        let mut table_cells: Vec<TableCellBox> = Vec::new();
         let real_height = match role {
             BlockRole::Hr => {
                 // A 2px rule vertically centered in the widget's 50px
@@ -333,9 +335,12 @@ impl EditorElement {
                     WidgetKind::Table(t) => Some(t),
                     _ => None,
                 });
+                // The focused cell overlay draws only for THIS region.
+                let focus = table_edit.filter(|te| te.header_line == doc_line);
                 match table {
                     Some(table) => Self::prepaint_table(
-                        table, top, bounds, wrap_width, style, window, quads, texts,
+                        table, top, bounds, wrap_width, style, focus, window, quads, texts,
+                        &mut table_cells,
                     ),
                     None => style.line_height,
                 }
@@ -435,6 +440,7 @@ impl EditorElement {
             checkboxes: Vec::new(),
             links: Vec::new(),
             block: Some(role),
+            table_cells,
         });
         real_height
     }
@@ -448,9 +454,11 @@ impl EditorElement {
         bounds: Bounds<Pixels>,
         wrap_width: Pixels,
         style: &EditorStyle,
+        focus: Option<&TableEdit>,
         window: &mut Window,
         quads: &mut Vec<PaintQuad>,
         texts: &mut Vec<ExtraText>,
+        cells: &mut Vec<TableCellBox>,
     ) -> Pixels {
         let ncols = table.headers.len();
         let row_h = style.line_height + px(TABLE_ROW_PAD_Y * 2.);
@@ -506,34 +514,127 @@ impl EditorElement {
             border,
         ));
 
-        // Cell texts (alignment-aware within their columns).
+        // Cell texts (alignment-aware within their columns). Each cell records
+        // its hit rect; the focused cell renders the live in-place editor
+        // (raw text + caret + selection) instead of its static rendering.
         for (row_ix, shaped_row) in shaped_rows.iter().enumerate() {
+            let row_id = row_ix as isize - 1; // row_ix 0 = header (row -1)
+            let row_top = top + row_h * row_ix as f32;
             let mut col_x = bounds.left();
             for (col_ix, shaped) in shaped_row.iter().enumerate() {
                 let col_w = col_widths.get(col_ix).copied().unwrap_or(px(0.));
-                let align = table
-                    .alignments
-                    .get(col_ix)
-                    .copied()
-                    .unwrap_or(Align::Left);
-                let free = (col_w - shaped.width).max(px(0.));
-                let x_off = match align {
-                    Align::Left => px(0.),
-                    Align::Center => free / 2.,
-                    Align::Right => free,
-                };
-                texts.push(ExtraText {
-                    shaped: shaped.clone(),
-                    origin: point(
-                        col_x + pad + x_off,
-                        top + row_h * row_ix as f32 + px(TABLE_ROW_PAD_Y),
-                    ),
-                    line_height: style.line_height,
+                let cell_w = col_w + pad * 2.;
+                let cell_bounds = Bounds::new(point(col_x, row_top), size(cell_w, row_h));
+                cells.push(TableCellBox {
+                    row: row_id,
+                    col: col_ix,
+                    bounds: cell_bounds,
                 });
-                col_x += col_w + pad * 2.;
+
+                if focus.is_some_and(|te| te.row == row_id && te.col == col_ix) {
+                    Self::paint_focused_cell(
+                        focus.unwrap(),
+                        cell_bounds,
+                        pad,
+                        row_ix == 0,
+                        style,
+                        window,
+                        quads,
+                        texts,
+                    );
+                } else {
+                    let align = table
+                        .alignments
+                        .get(col_ix)
+                        .copied()
+                        .unwrap_or(Align::Left);
+                    let free = (col_w - shaped.width).max(px(0.));
+                    let x_off = match align {
+                        Align::Left => px(0.),
+                        Align::Center => free / 2.,
+                        Align::Right => free,
+                    };
+                    texts.push(ExtraText {
+                        shaped: shaped.clone(),
+                        origin: point(col_x + pad + x_off, row_top + px(TABLE_ROW_PAD_Y)),
+                        line_height: style.line_height,
+                    });
+                }
+                col_x += cell_w;
             }
         }
         table_h
+    }
+
+    /// Paint the focused in-place cell editor: an input border, the RAW cell
+    /// text being edited (markdown source), the selection highlight, and the
+    /// caret.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_focused_cell(
+        te: &TableEdit,
+        cell: Bounds<Pixels>,
+        pad: Pixels,
+        header: bool,
+        style: &EditorStyle,
+        window: &mut Window,
+        quads: &mut Vec<PaintQuad>,
+        texts: &mut Vec<ExtraText>,
+    ) {
+        let border = style.caret_color;
+        let bw = px(1.5);
+        quads.push(fill(Bounds::new(cell.origin, size(cell.size.width, bw)), border));
+        quads.push(fill(
+            Bounds::new(point(cell.left(), cell.bottom() - bw), size(cell.size.width, bw)),
+            border,
+        ));
+        quads.push(fill(Bounds::new(cell.origin, size(bw, cell.size.height)), border));
+        quads.push(fill(
+            Bounds::new(point(cell.right() - bw, cell.top()), size(bw, cell.size.height)),
+            border,
+        ));
+
+        let mut font = style.font.clone();
+        if header {
+            font.weight = FontWeight::BOLD;
+        }
+        let shared: SharedString = te.text.clone().into();
+        let run = TextRun {
+            len: shared.len(),
+            font,
+            color: style.text_color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(shared, style.font_size, &[run], None);
+
+        let text_x = cell.left() + pad;
+        let text_y = cell.top() + px(TABLE_ROW_PAD_Y);
+        let len = te.text.len();
+
+        let (s, e) = (te.anchor.min(te.head).min(len), te.anchor.max(te.head).min(len));
+        if s < e {
+            let x0 = shaped.x_for_index(s);
+            let x1 = shaped.x_for_index(e);
+            quads.push(fill(
+                Bounds::new(point(text_x + x0, text_y), size((x1 - x0).max(px(1.)), style.line_height)),
+                style.selection_color,
+            ));
+        }
+
+        texts.push(ExtraText {
+            shaped: shaped.clone(),
+            origin: point(text_x, text_y),
+            line_height: style.line_height,
+        });
+
+        let caret_x = shaped.x_for_index(te.head.min(len));
+        quads.push(fill(
+            Bounds::new(point(text_x + caret_x, text_y), size(px(1.5), style.line_height)),
+            style.caret_color,
+        ));
     }
 }
 
@@ -642,6 +743,7 @@ impl Element for EditorElement {
                         wrap_width,
                         &style,
                         editor.images.as_ref(),
+                        editor.table_edit.as_ref(),
                         window,
                         &mut lines,
                         &mut quads,
@@ -882,6 +984,7 @@ impl Element for EditorElement {
                     checkboxes,
                     links,
                     block: None,
+                    table_cells: Vec::new(),
                 });
                 y += real_height;
                 content_height += real_height;
