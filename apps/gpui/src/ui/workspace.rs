@@ -38,7 +38,7 @@ use crate::ui::sidebar::{Sidebar, SidebarEvent};
 use crate::ui::settings_sheet;
 use crate::ui::tab_strip::render_tab_strip;
 use crate::ui::text_input::TextInput;
-use futo_notes_editor::{EditorEvent, EditorStyle, MarkdownEditor, TagBar};
+use futo_notes_editor::{AdoptOutcome, EditorEvent, EditorStyle, MarkdownEditor, TagBar};
 use futures::StreamExt;
 use gpui::{
     actions, div, prelude::*, px, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
@@ -409,9 +409,12 @@ impl Workspace {
 
     /// Start the `notify` watcher on the background executor and drain its
     /// [`FsEvent`]s on the foreground, applying each to `NotesStore` / tabs /
-    /// search incrementally. Never touches the open editor's content — external
-    /// adoption is M3/M7; here a change to the open note only refreshes its list
-    /// metadata (the editor keeps its buffer).
+    /// search incrementally. A change/delete to the OPEN note is routed through
+    /// the editor session's clean-adopt / dirty-guard path (see `on_fs_upsert` /
+    /// `on_fs_unlink`) so a genuine external edit reaches the buffer instead of
+    /// being clobbered by the next keystroke. Our own writes are watcher-
+    /// suppressed (suppression-first in `vault`), so these fire only for
+    /// genuinely external changes.
     fn spawn_watcher(base: PathBuf, suppressions: SuppressionMap, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let (tx, mut rx) = futures::channel::mpsc::unbounded::<FsEvent>();
@@ -435,12 +438,18 @@ impl Workspace {
                         let Some(id) = rel.strip_suffix(".md").map(str::to_string) else {
                             continue;
                         };
+                        // Read metadata AND body in one pass (read_metadata reads
+                        // the file to compute its preview anyway, so the body is
+                        // free) — the body is what the open-note adopt needs.
                         let read_id = id.clone();
-                        let meta = cx
-                            .background_spawn(async move { vault::read_metadata(&read_id) })
+                        let read = cx
+                            .background_spawn(async move { vault::read_note_and_meta(&read_id) })
                             .await;
-                        if let Ok(meta) = meta {
-                            if this.update(cx, |ws, cx| ws.on_fs_upsert(meta, rel, cx)).is_err() {
+                        if let Ok((meta, content)) = read {
+                            if this
+                                .update(cx, |ws, cx| ws.on_fs_upsert(meta, content, rel, cx))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
@@ -479,19 +488,45 @@ impl Workspace {
         .detach();
     }
 
-    /// A watcher Add/Change: refresh the note's list metadata (never the editor
-    /// buffer) + reindex.
-    fn on_fs_upsert(&mut self, meta: futo_notes_model::NoteMetadata, rel: String, cx: &mut Context<Self>) {
+    /// A watcher Add/Change: refresh the note's list metadata + reindex, and —
+    /// when the changed file IS the currently-open note (BUG-1) — route the
+    /// fresh `content` through the SAME clean-adopt path sync uses. A clean
+    /// draft adopts the external edit (echo-free, caret preserved); a dirty
+    /// draft is KEPT and we toast (Tauri parity), so the next keystroke can't
+    /// clobber the external change via a stale-base write.
+    fn on_fs_upsert(
+        &mut self,
+        meta: futo_notes_model::NoteMetadata,
+        content: String,
+        rel: String,
+        cx: &mut Context<Self>,
+    ) {
+        let id = meta.id.clone();
         self.notes.update(cx, |n, cx| n.upsert(meta, cx));
         self.search.read(cx).service().notify_changed(rel);
+        if self.session.read(cx).current_note_id().as_deref() == Some(id.as_str()) {
+            let outcome = self
+                .session
+                .update(cx, |s, cx| s.adopt_external(&id, &content, cx));
+            if outcome == AdoptOutcome::SkippedDirty {
+                self.toasts.update(cx, |t, cx| {
+                    t.show("Open note changed externally; keeping local draft", cx)
+                });
+            }
+        }
     }
 
     /// A watcher Unlink: drop the note, null any tab pointing at it, reindex.
+    /// BUG-2: if the OPEN note vanished WITH unsaved edits, the session keeps
+    /// the draft (and re-arms a save that re-creates the file); in that case we
+    /// leave the store/tab/search row alone so a reload can't clobber the kept
+    /// draft — the pending re-save re-materializes it.
     fn on_fs_unlink(&mut self, id: &str, rel: &str, cx: &mut Context<Self>) {
+        let kept = self.session.update(cx, |s, cx| s.note_unlinked(id, cx));
+        if kept {
+            return;
+        }
         self.notes.update(cx, |n, cx| n.remove(id, cx));
-        // If the OPEN note vanished, clear the session WITHOUT a spurious save
-        // (a fired debounce must not recreate a deleted note).
-        self.session.update(cx, |s, cx| s.note_unlinked(id, cx));
         self.prune_tabs(cx);
         self.search.read(cx).service().notify_removed(rel.to_string());
         // Keep loaded_note bookkeeping honest if the open note vanished.
@@ -1491,6 +1526,8 @@ impl Workspace {
                 Ok(()) => {
                     ws.search.read(cx).service().notify_removed(format!("{id2}.md"));
                     ws.schedule_session_save(cx);
+                    // Auto-push the delete to peers (no-op when not connected).
+                    ws.notify_sync_local_change(cx);
                     ws.toasts.update(cx, |t, cx| t.show("Note deleted", cx));
                 }
                 Err(err) => {
@@ -1536,6 +1573,8 @@ impl Workspace {
                         .service()
                         .notify_renamed(format!("{id2}.md"), format!("{final_id}.md"));
                     ws.schedule_session_save(cx);
+                    // Auto-push the move/rename to peers (no-op when not connected).
+                    ws.notify_sync_local_change(cx);
                     let label = if folder2.is_empty() {
                         "Notes".to_string()
                     } else {
@@ -1693,6 +1732,9 @@ impl Workspace {
                         ws.load_active_into_editor(cx);
                         ws.search.read(cx).service().rescan();
                         ws.schedule_session_save(cx);
+                        // Auto-push the folder rename/move (relinked notes) to
+                        // peers (no-op when not connected).
+                        ws.notify_sync_local_change(cx);
                         if let Some(label) = toast_label {
                             ws.toasts
                                 .update(cx, |t, cx| t.show(format!("Moved to {label}"), cx));
@@ -1766,6 +1808,9 @@ impl Workspace {
                         ws.load_active_into_editor(cx);
                         ws.search.read(cx).service().rescan();
                         ws.schedule_session_save(cx);
+                        // Auto-push the folder delete (moved-up notes) to peers
+                        // (no-op when not connected).
+                        ws.notify_sync_local_change(cx);
                         let msg = if moved > 0 {
                             format!(
                                 "Folder deleted; moved {moved} note{}",

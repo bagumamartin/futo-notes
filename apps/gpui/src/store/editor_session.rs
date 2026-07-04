@@ -178,6 +178,20 @@ pub struct TitleEdit {
     pub forbidden: bool,
 }
 
+/// The DIRTY-GUARD decision for an external unlink (delete) of the OPEN note —
+/// see [`SessionCore::note_unlinked`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnlinkOutcome {
+    /// The unlink was not for the open note — nothing happened.
+    NotOpen,
+    /// The draft had uncommitted edits: it was KEPT (never discarded/blanked)
+    /// so the queued save re-creates the file (Tauri parity — a local edit
+    /// always wins over an external delete; the data-loss guard).
+    KeptDirty,
+    /// The draft was clean: the session was cleared + the buffer blanked.
+    Cleared,
+}
+
 // ── The pure state machine ───────────────────────────────────────────────────
 
 /// Pure, gpui-free note session state. Owns every save *decision*; the entity
@@ -236,6 +250,38 @@ impl SessionCore {
     /// rename is applied separately via [`apply_external_rename`]).
     pub fn adopt_content(&mut self, content: &str) {
         self.saved_content = content.to_string();
+    }
+
+    /// External-content adopt (the watcher/sync clean-adopt path), as a pure
+    /// gate over the [`EditorHandle`] seam. Adopts `content` into the editor
+    /// only when the live draft is still CLEAN — its text equals the last-saved
+    /// base (`saved_content`), the same `expected_base` the entity hands the
+    /// editor crate's minimal-diff `apply_external_content`. A dirty draft is
+    /// refused (returns `false`) and preserved — a local edit always wins over
+    /// an external change (sync.md). On a clean adopt the buffer is replaced and
+    /// the snapshot advanced so the adopted content isn't then re-seen as an
+    /// unsaved edit.
+    ///
+    /// The gpui entity ([`EditorSession::adopt_external`]) applies the real,
+    /// echo-free, caret-preserving minimal diff via the editor crate (which
+    /// enforces the SAME `buffer == expected_base` gate + advances the snapshot
+    /// via [`adopt_content`](Self::adopt_content)); this pure equivalent exists
+    /// so the gate + snapshot-advance are provable headlessly over the
+    /// `FakeEditor` seam.
+    #[cfg(test)]
+    pub fn adopt_external(&mut self, id: &str, content: &str, editor: &mut dyn EditorHandle) -> bool {
+        if self.current_id.as_deref() != Some(id) {
+            return false;
+        }
+        let Some(current) = editor.content() else {
+            return false; // editor gone → nothing to adopt into
+        };
+        if current != self.saved_content {
+            return false; // dirty draft wins — never overwrite it
+        }
+        editor.set_content(content);
+        self.saved_content = content.to_string();
+        true
     }
 
     /// The live (possibly-unsaved) title. Part of the session state surface the
@@ -342,6 +388,24 @@ impl SessionCore {
         self.title = new_title.to_string();
         self.saved_title = new_title.to_string();
         self.title_warning = None;
+    }
+
+    /// External unlink (delete) of the open note. The DIRTY-GUARD decides: a
+    /// draft with uncommitted edits is KEPT (never discarded/blanked) so a
+    /// queued save can re-create the file (Tauri parity —
+    /// src/lib/syncManager.svelte.ts: a local edit wins over an external
+    /// delete); a clean draft is discarded + the buffer blanked. No-op for any
+    /// note other than the open one.
+    pub fn note_unlinked(&mut self, id: &str, editor: &mut dyn EditorHandle) -> UnlinkOutcome {
+        if self.current_id.as_deref() != Some(id) {
+            return UnlinkOutcome::NotOpen;
+        }
+        if self.is_dirty(editor) {
+            return UnlinkOutcome::KeptDirty;
+        }
+        self.discard();
+        self.clear_note(editor);
+        UnlinkOutcome::Cleared
     }
 
     // ── Title editing ──
@@ -473,6 +537,25 @@ impl SessionCore {
                 title: new_title,
             }
         })
+    }
+
+    /// Whether the live editor holds uncommitted edits — the EXACT comparison
+    /// the DIRTY-GUARD in [`compute_save`](Self::compute_save) makes (content or
+    /// the normalized title diverged from the last-saved snapshot), factored out
+    /// so the external-delete path can decide whether a draft must be preserved
+    /// WITHOUT a title-validity/duplicate gate masking real unsaved content. A
+    /// gone editor (`None`) has nothing to preserve → not dirty.
+    pub fn is_dirty(&self, editor: &mut dyn EditorHandle) -> bool {
+        let Some(content) = editor.content() else {
+            return false;
+        };
+        let trimmed = self.title.trim();
+        let new_title = if trimmed.is_empty() {
+            FALLBACK_TITLE
+        } else {
+            trimmed
+        };
+        content != self.saved_content || new_title != self.saved_title.as_str()
     }
 
     // ── Single-flight (SINGLE-FLIGHT) ──
@@ -1016,17 +1099,37 @@ impl EditorSession {
 
     // ── External mutations (watcher) ──
 
-    /// The open note was unlinked externally: cancel pending saves and clear the
-    /// session without a spurious write (a fired timer must not recreate it).
-    pub fn note_unlinked(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.core.current_id() != Some(id) {
-            return;
+    /// The open note was unlinked externally (watcher Unlink / sync peer
+    /// delete). DIRTY-GUARD: when the draft has uncommitted edits, KEEP it and
+    /// re-arm a save so the next write re-creates the file (Tauri parity — a
+    /// local edit wins over an external delete), toasting so it's visible; when
+    /// the draft is clean, discard the pending save + blank the buffer as
+    /// before. Returns `true` when the draft was KEPT — the caller must then
+    /// leave the store/tab/search row alone (the pending re-save re-materializes
+    /// it) so a reload can't clobber the kept draft.
+    pub fn note_unlinked(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        match self.with_editor(cx, |core, ed| core.note_unlinked(id, ed)) {
+            UnlinkOutcome::KeptDirty => {
+                // Re-arm a body save so the deleted file is re-created promptly
+                // (the original debounce timer may already have fired / the edit
+                // been flushed-then-deleted). A no-op if nothing actually changed.
+                self.schedule_save(SaveKind::Body, cx);
+                cx.emit(SessionEvent::Toast(
+                    "This note was deleted elsewhere — your unsaved changes will be re-saved."
+                        .to_string(),
+                ));
+                cx.notify();
+                true
+            }
+            UnlinkOutcome::Cleared => {
+                // Cancel the outgoing debounce so a fired timer can't recreate it.
+                self.save_timer_generation += 1;
+                self.title_input.update(cx, |t, cx| t.set_content("", cx));
+                cx.notify();
+                false
+            }
+            UnlinkOutcome::NotOpen => false,
         }
-        self.save_timer_generation += 1;
-        self.core.discard();
-        self.with_editor(cx, |core, ed| core.clear_note(ed));
-        self.title_input.update(cx, |t, cx| t.set_content("", cx));
-        cx.notify();
     }
 
     /// The open note was renamed externally (watcher rename / folder move): the
@@ -1322,28 +1425,119 @@ mod tests {
         assert!(core.compute_save(&mut ed, &idx).is_none());
     }
 
-    // ── Watcher: external change during a pending debounce ──
+    // ── Watcher: external change to the open note (BUG-1) ──
 
     #[test]
-    fn external_change_during_debounce_does_not_cancel_or_duplicate_save() {
-        // An external metadata refresh (watcher Add/Change of the open note)
-        // never touches the session — the workspace routes it to NotesStore
-        // only. So a pending save is neither cancelled nor duplicated: it still
-        // fires exactly once.
+    fn external_change_clean_draft_adopts_and_advances_snapshot_without_writing() {
+        // BUG-1: an external filesystem change to the OPEN note is routed
+        // through adopt_external. A CLEAN draft (buffer == last-saved base)
+        // adopts the external body: the buffer updates, the saved snapshot
+        // advances, and NO save is produced (the adopted content is the new
+        // base, never written back).
         let mut core = SessionCore::new();
         let mut ed = FakeEditor::new();
         let idx = FakeIndex::with(&["a"]);
         load(&mut core, &mut ed, "a", "x");
-        ed.set_text("y");
-        // Pending edit exists.
+        assert!(core.adopt_external("a", "external body", &mut ed));
+        assert_eq!(ed.text, "external body", "clean draft adopts external content");
+        assert_eq!(core.saved_content(), "external body", "snapshot advanced");
+        // The adopted content is the new base → nothing to write.
+        assert!(core.compute_save(&mut ed, &idx).is_none());
+    }
+
+    #[test]
+    fn external_change_dirty_draft_is_kept_and_save_still_fires_once() {
+        // BUG-1: a DIRTY draft (edited within the debounce window) must be KEPT
+        // when an external change arrives — the adopt is REFUSED — so the
+        // pending save still fires exactly once and writes the LOCAL draft
+        // (never clobbered by, and never clobbering, the external base).
+        let mut core = SessionCore::new();
+        let mut ed = FakeEditor::new();
+        let idx = FakeIndex::with(&["a"]);
+        load(&mut core, &mut ed, "a", "x");
+        ed.set_text("y"); // dirty draft
+        // External change arrives: adopt refused (draft diverged from base).
+        assert!(!core.adopt_external("a", "external body", &mut ed));
+        assert_eq!(ed.text, "y", "dirty draft kept, external content not applied");
+        assert_eq!(core.saved_content(), "x", "snapshot not advanced on refusal");
         assert!(!core.in_flight());
-        // (external change happens here — no session method is called for it)
-        // The save fires exactly once.
+        // The pending save fires exactly once and writes the local draft.
         let op = core.request_save(&mut ed, &idx).expect("fires once");
+        assert_eq!(op.content(), "y");
         core.complete_save(&op, "a".into(), "a".into(), "y".into());
-        // No duplicate queued.
         assert!(!core.has_pending());
         assert!(core.request_save(&mut ed, &idx).is_none());
+    }
+
+    #[test]
+    fn adopt_external_ignores_a_change_to_a_different_note() {
+        // An external change to a note that isn't the open one is a no-op.
+        let mut core = SessionCore::new();
+        let mut ed = FakeEditor::new();
+        load(&mut core, &mut ed, "a", "x");
+        assert!(!core.adopt_external("b", "other body", &mut ed));
+        assert_eq!(ed.text, "x", "open note buffer untouched");
+        assert_eq!(core.saved_content(), "x");
+    }
+
+    // ── Watcher / sync: external delete of the open note (BUG-2) ──
+
+    #[test]
+    fn unlink_dirty_draft_is_kept_and_save_still_queued() {
+        // BUG-2: an external delete of the open note WITH unsaved edits must
+        // KEEP the draft (no clear/discard) so the queued save re-creates the
+        // file — unsaved edits are never silently discarded.
+        let mut core = SessionCore::new();
+        let mut ed = FakeEditor::new();
+        let idx = FakeIndex::with(&["a"]);
+        load(&mut core, &mut ed, "a", "x");
+        ed.set_text("unsaved edit"); // dirty draft
+        assert_eq!(core.note_unlinked("a", &mut ed), UnlinkOutcome::KeptDirty);
+        // Draft preserved: buffer + current note intact.
+        assert_eq!(ed.text, "unsaved edit");
+        assert_eq!(core.current_id(), Some("a"));
+        // The save is still computable → re-creates the file on next fire.
+        let op = core.compute_save(&mut ed, &idx).expect("dirty draft re-saves");
+        assert_eq!(op.content(), "unsaved edit");
+        assert_eq!(op.target_id(), "a");
+    }
+
+    #[test]
+    fn unlink_clean_draft_clears_the_buffer() {
+        // BUG-2: an external delete of a CLEAN open note clears the session +
+        // blanks the buffer (nothing to preserve).
+        let mut core = SessionCore::new();
+        let mut ed = FakeEditor::new();
+        load(&mut core, &mut ed, "a", "x");
+        // No edits since load → clean.
+        assert_eq!(core.note_unlinked("a", &mut ed), UnlinkOutcome::Cleared);
+        assert_eq!(core.current_id(), None);
+        assert_eq!(ed.text, "");
+    }
+
+    #[test]
+    fn unlink_of_a_different_note_leaves_the_open_draft_untouched() {
+        let mut core = SessionCore::new();
+        let mut ed = FakeEditor::new();
+        load(&mut core, &mut ed, "a", "x");
+        ed.set_text("y");
+        assert_eq!(core.note_unlinked("b", &mut ed), UnlinkOutcome::NotOpen);
+        assert_eq!(core.current_id(), Some("a"));
+        assert_eq!(ed.text, "y");
+    }
+
+    #[test]
+    fn unlink_dirty_by_title_only_is_kept() {
+        // A pending RENAME (title changed, body unchanged) is also uncommitted
+        // work — a delete must keep it, not blank the buffer.
+        let mut core = SessionCore::new();
+        let mut ed = FakeEditor::new();
+        let idx = FakeIndex::with(&["a"]);
+        load(&mut core, &mut ed, "a", "x");
+        core.edit_title("renamed", &idx); // body still == base
+        assert_eq!(core.note_unlinked("a", &mut ed), UnlinkOutcome::KeptDirty);
+        assert_eq!(core.current_id(), Some("a"));
+        assert_eq!(ed.text, "x");
     }
 
     // ── Title editing ──

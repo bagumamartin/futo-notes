@@ -418,11 +418,17 @@ impl SyncController {
     /// The watcher ALSO sees these disk writes, but they were pre-write
     /// suppressed, so this summary is the authoritative refresh signal.
     fn apply_peer_changes(&mut self, summary: &SyncSummaryLite, cx: &mut Context<Self>) {
-        // Deletions.
+        // Deletions. If a peer-deleted note is the OPEN note WITH unsaved edits,
+        // the session KEEPS the draft (and re-arms a save that re-creates +
+        // re-uploads the file — a local edit wins over a peer delete). In that
+        // case skip the store/search/tab teardown so a reload can't clobber it.
         for id in &summary.peer_deleted_ids {
+            let kept = self.session.update(cx, |s, cx| s.note_unlinked(id, cx));
+            if kept {
+                continue;
+            }
             self.notes.update(cx, |n, cx| n.remove(id, cx));
             self.search.notify_removed(format!("{id}.md"));
-            self.session.update(cx, |s, cx| s.note_unlinked(id, cx));
             cx.emit(SyncControllerEvent::PeerRemoved { id: id.clone() });
         }
 
