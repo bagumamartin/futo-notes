@@ -75,6 +75,18 @@ pub struct DisplayMap<'a> {
 /// Shared by the headless path (rows from a [`TextLayout`]) and the gpui
 /// element (rows from real shaping).
 pub fn compose_display(text: &str, decor: &LineDecor) -> (String, Vec<Segment>) {
+    compose_display_with(text, decor, WidgetKind::display_text)
+}
+
+/// [`compose_display`] with a custom widget-text projection. The element
+/// layer shapes with [`WidgetKind::paint_text`] (checkboxes reserve glyph
+/// space for the painted square); the fixture harness keeps
+/// [`WidgetKind::display_text`] (DOM innerText parity).
+pub fn compose_display_with(
+    text: &str,
+    decor: &LineDecor,
+    widget_text: impl Fn(&WidgetKind) -> String,
+) -> (String, Vec<Segment>) {
     let mut replaced: Vec<(Range<usize>, Option<String>)> = decor
         .conceals
         .iter()
@@ -83,7 +95,7 @@ pub fn compose_display(text: &str, decor: &LineDecor) -> (String, Vec<Segment>) 
             decor
                 .widgets
                 .iter()
-                .map(|(r, w)| (r.clone(), Some(w.display_text()))),
+                .map(|(r, w)| (r.clone(), Some(widget_text(w)))),
         )
         .collect();
     if replaced.is_empty() {

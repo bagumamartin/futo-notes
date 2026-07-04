@@ -122,7 +122,10 @@ impl WidgetKind {
             WidgetKind::Bullet { depth } => {
                 ["•", "◦", "▪"][depth % 3].to_string()
             }
-            WidgetKind::Number { n } => format!("{n}."),
+            // Trailing space matters: the widget replaces the whole "N. "
+            // marker run, so without it the number renders glued to the
+            // item text ("1.Ordered").
+            WidgetKind::Number { n } => format!("{n}. "),
             WidgetKind::Checkbox { .. } | WidgetKind::Image { .. } | WidgetKind::Hr => {
                 String::new()
             }
@@ -144,6 +147,18 @@ impl WidgetKind {
                 rows.join(" ")
             }
             WidgetKind::WikilinkDisplay { display, .. } => display.clone(),
+        }
+    }
+
+    /// Display text used when SHAPING FOR PAINT (`element.rs`). Identical to
+    /// [`Self::display_text`] except the task checkbox, which reserves glyph
+    /// space (spaces) for the painted square so the square doesn't overlap
+    /// the task text. The headless/fixture path keeps the empty string — the
+    /// DOM `<input type=checkbox>` contributes no innerText.
+    pub fn paint_text(&self) -> String {
+        match self {
+            WidgetKind::Checkbox { .. } => "    ".to_string(),
+            other => other.display_text(),
         }
     }
 }

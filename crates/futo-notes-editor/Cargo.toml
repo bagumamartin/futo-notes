@@ -27,3 +27,6 @@ serde_json = "1"
 # Test-only oracle for the inline emphasis parser (never shipped: it cannot
 # disable setext headings, which the markdown spec requires disabled).
 pulldown-cmark = "0.13"
+# Entity-level tests (adopt contract, paste gate, slash trigger) run on
+# gpui's TestAppContext; feature-unified into the lib for test builds only.
+gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }

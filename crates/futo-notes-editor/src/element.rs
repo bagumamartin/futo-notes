@@ -21,7 +21,7 @@ use gpui::{
 
 use crate::decor::reveal::RevealState;
 use crate::decor::{line_decorations, BlockRole, LineDecor, LineStyle, StyleKind, WidgetKind};
-use crate::display::map::compose_display;
+use crate::display::map::{compose_display, compose_display_with};
 use crate::display::wrap::TextLayout;
 use crate::display::{DisplayLine, MapBias};
 use crate::editor::{EditorStyle, FrameLayout, FrameLine, LinkHit, MarkdownEditor};
@@ -652,7 +652,11 @@ impl Element for EditorElement {
                     continue;
                 }
 
-                let (display_text, segments) = compose_display(&text, &decor);
+                // Shape with the PAINT projection: checkbox widgets reserve
+                // glyph space so the painted square sits in its own slot
+                // instead of overlapping the task text.
+                let (display_text, segments) =
+                    compose_display_with(&text, &decor, WidgetKind::paint_text);
                 let font_size = style.font_size_for(decor.line_style.as_ref());
                 let line_height = style.line_height_for(decor.line_style.as_ref());
 
