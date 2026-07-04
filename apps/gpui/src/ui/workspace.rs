@@ -19,6 +19,7 @@ use crate::persist::session::SessionEntry;
 use crate::services::watcher::{self, FsEvent, SuppressionMap};
 use crate::services::{crash, vault};
 use crate::store::dialogs::DialogState;
+use crate::store::editor_session::{EditorSession, SessionEvent};
 use crate::store::notes::{NotesEvent, NotesStore};
 use crate::store::search::SearchController;
 use crate::store::settings::{validate_server_url, SettingsState};
@@ -26,17 +27,20 @@ use crate::store::tabs::{OpenMode, Tabs, TabViewState, TabsState, NEW};
 use crate::store::toasts::ToastState;
 use crate::theme::{apply_theme_mode, Theme, ThemeMode};
 use crate::ui::components::{button, ButtonKind};
+use crate::ui::editor_host;
 use crate::ui::folder_picker::{self, FolderNameAction, FolderNameDialog, FolderNameEvent};
 use crate::ui::for_you::for_you_feed;
 use crate::ui::search_popup::{SearchPopup, SearchPopupEvent};
 use crate::ui::sidebar::{Sidebar, SidebarEvent};
 use crate::ui::settings_sheet;
 use crate::ui::tab_strip::render_tab_strip;
+use crate::ui::text_input::TextInput;
 use futo_notes_editor::{EditorStyle, MarkdownEditor};
 use futures::StreamExt;
 use gpui::{
     actions, div, prelude::*, px, ClipboardItem, Context, CursorStyle, Entity, FocusHandle,
-    Focusable, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, SharedString, Timer, Window,
+    Focusable, Modifiers, MouseButton, MouseMoveEvent, MouseUpEvent, SharedString, Subscription,
+    Timer, Window,
 };
 
 pub const SIDEBAR_MIN_WIDTH: f32 = 200.0;
@@ -79,6 +83,9 @@ pub struct Workspace {
     settings: Entity<SettingsState>,
     sidebar: Entity<Sidebar>,
     editor: Entity<MarkdownEditor>,
+    /// The note load/save/rename state machine (M3). Owns the title field and
+    /// the debounced-save pipeline; drives the shared `editor` above.
+    session: Entity<EditorSession>,
     pub tabs: Entity<Tabs>,
     search: Entity<SearchController>,
     search_popup: Entity<SearchPopup>,
@@ -102,6 +109,15 @@ pub struct Workspace {
     /// Set when a modal (the search popup) closes; the next render returns
     /// focus to the workspace root so tab/editor shortcuts dispatch again.
     needs_focus_return: bool,
+    /// Set after a new note is created (or a note opened that wants the caret);
+    /// the next render focuses the editor body (list.md: desktop keeps body
+    /// focus on create).
+    needs_editor_focus: bool,
+    /// Installed once, on first render (needs a `Window`): flush the open note's
+    /// pending save before the window closes.
+    close_hook_installed: bool,
+    /// Kept alive so the `on_app_quit` flush stays registered.
+    _quit_subscription: Option<Subscription>,
 
     // ── session persistence ──
     vault_root: PathBuf,
@@ -142,6 +158,39 @@ impl Workspace {
         let search_popup = cx.new(|cx| SearchPopup::new(search.clone(), cx));
         let folder_dialog = cx.new(FolderNameDialog::new);
 
+        // Shared self-write suppression map (watcher ↔ vault mutations). Created
+        // up front so the editor session (whose saves register here) can share it.
+        let suppressions: SuppressionMap = Arc::new(Mutex::new(HashMap::new()));
+
+        // The note session (M3): owns the title field + the debounced save/rename
+        // pipeline, driving the shared `editor`.
+        let title_input = cx.new(|cx| TextInput::new(cx, "Untitled").with_text_size(px(24.)));
+        let search_service = search.read(cx).service();
+        let session = cx.new(|cx| {
+            EditorSession::new(
+                editor.clone(),
+                title_input,
+                notes.clone(),
+                search_service,
+                suppressions.clone(),
+                cx,
+            )
+        });
+        cx.subscribe(&session, |this: &mut Self, _, event: &SessionEvent, cx| match event {
+            SessionEvent::Renamed { from, to } => this.on_session_rename(from, to, cx),
+            SessionEvent::OpenCreated { id } => this.on_session_created(id.clone(), cx),
+            SessionEvent::Toast(msg) => {
+                this.toasts.update(cx, |t, cx| t.show(msg.clone(), cx));
+            }
+            SessionEvent::FocusEditor => {
+                this.needs_editor_focus = true;
+                cx.notify();
+            }
+        })
+        .detach();
+        // Re-render on title / warning changes.
+        cx.observe(&session, |_, _, cx| cx.notify()).detach();
+
         cx.subscribe(&sidebar, |this: &mut Self, _, event: &SidebarEvent, cx| match event {
             SidebarEvent::OpenNote {
                 id,
@@ -151,7 +200,10 @@ impl Workspace {
             SidebarEvent::FoldersChanged => this.schedule_session_save(cx),
             SidebarEvent::ToggleCollapse => this.collapse_sidebar(cx),
             SidebarEvent::OpenSettings => this.open_settings(cx),
-            SidebarEvent::CreateNote { folder } => this.create_note_in(folder.clone(), cx),
+            SidebarEvent::CreateNote { folder } => {
+                let folder = folder.clone();
+                this.session.update(cx, |s, cx| s.create_and_open(folder, cx));
+            }
             SidebarEvent::RequestNewFolder { parent } => this.open_new_folder_dialog(parent.clone(), cx),
             SidebarEvent::RequestRenameFolder { path } => this.open_rename_folder_dialog(path.clone(), cx),
             SidebarEvent::DeleteFolder { path } => this.delete_folder(path.clone(), cx),
@@ -219,11 +271,17 @@ impl Workspace {
 
         let vault_key = vault_root.to_string_lossy().to_string();
 
-        // Shared self-write suppression map (watcher ↔ vault mutations).
-        let suppressions: SuppressionMap = Arc::new(Mutex::new(HashMap::new()));
         // Start the filesystem watcher + its foreground drain. Spawned, so
         // nothing is awaited before first render (app.md never-gate-render).
         Self::spawn_watcher(vault_root.clone(), suppressions.clone(), cx);
+
+        // Flush the open note's pending edit before the app quits (data-loss
+        // guard for an edit caught inside the autosave debounce). The flush is
+        // synchronous so the bytes land before shutdown.
+        let quit_subscription = cx.on_app_quit(|this, cx| {
+            this.session.update(cx, |s, cx| s.flush_blocking(cx));
+            async move {}
+        });
 
         Workspace {
             focus_handle: cx.focus_handle(),
@@ -235,6 +293,7 @@ impl Workspace {
             settings,
             sidebar,
             editor,
+            session,
             tabs,
             search,
             search_popup,
@@ -246,6 +305,9 @@ impl Workspace {
             drop_target: None,
             resizing_sidebar: false,
             needs_focus_return: false,
+            needs_editor_focus: false,
+            close_hook_installed: false,
+            _quit_subscription: Some(quit_subscription),
             vault_root,
             vault_key,
             hydration_started: false,
@@ -337,6 +399,9 @@ impl Workspace {
     /// A watcher Unlink: drop the note, null any tab pointing at it, reindex.
     fn on_fs_unlink(&mut self, id: &str, rel: &str, cx: &mut Context<Self>) {
         self.notes.update(cx, |n, cx| n.remove(id, cx));
+        // If the OPEN note vanished, clear the session WITHOUT a spurious save
+        // (a fired debounce must not recreate a deleted note).
+        self.session.update(cx, |s, cx| s.note_unlinked(id, cx));
         self.prune_tabs(cx);
         self.search.read(cx).service().notify_removed(rel.to_string());
         // Keep loaded_note bookkeeping honest if the open note vanished.
@@ -360,6 +425,10 @@ impl Workspace {
             t.state.apply_rename(from_id, &to_id);
             cx.notify();
         });
+        // The session's id follows the rename (a pending save writes to the new
+        // path; no spurious save to the old id).
+        self.session
+            .update(cx, |s, cx| s.apply_external_rename(from_id, &to_id, cx));
         if self.loaded_note.as_deref() == Some(from_id) {
             self.loaded_note = Some(to_id);
         }
@@ -418,9 +487,10 @@ impl Workspace {
         });
     }
 
-    /// Load the active tab's note into the editor (background read), restoring
-    /// its saved selection. Home / `new` tabs clear `loaded_note` so the main
-    /// pane shows the For-You feed.
+    /// Load the active tab's note into the editor via the session (background
+    /// read, restoring its saved selection). Home / `new` tabs clear the session
+    /// so the main pane shows the For-You feed. Redundant reloads of the
+    /// already-loaded note only restore selection.
     fn load_active_into_editor(&mut self, cx: &mut Context<Self>) {
         let active = self.active_note_id(cx);
         let sel = self.active_tab_selection(cx);
@@ -433,45 +503,25 @@ impl Workspace {
                     return;
                 }
                 self.loaded_note = Some(id.clone());
-                let editor = self.editor.clone();
-                let toasts = self.toasts.clone();
-                cx.spawn(async move |_, cx| {
-                    let read_id = id.clone();
-                    let result = cx
-                        .background_spawn(async move { vault::read_note(&read_id) })
-                        .await;
-                    match result {
-                        Ok(content) => {
-                            editor
-                                .update(cx, |editor, cx| {
-                                    editor.set_content(&content, cx);
-                                    if let Some((a, b)) = sel {
-                                        editor.set_selection(a, b, cx);
-                                    }
-                                })
-                                .ok();
-                        }
-                        Err(err) => {
-                            toasts
-                                .update(cx, |toasts, cx| {
-                                    toasts.show(format!("Could not open note: {err}"), cx)
-                                })
-                                .ok();
-                        }
-                    }
-                })
-                .detach();
+                self.session
+                    .update(cx, |s, cx| s.load_note(Some(id), sel, false, cx));
             }
             _ => {
                 self.loaded_note = None;
+                self.session.update(cx, |s, cx| s.load_note(None, None, false, cx));
             }
         }
         cx.notify();
     }
 
-    /// Central tab mutation: snapshot the outgoing view-state, run the change,
-    /// load the newly-active note if it changed, and schedule a session save.
+    /// Central tab mutation: flush the outgoing note's pending save, snapshot the
+    /// outgoing view-state, run the change, load the newly-active note if it
+    /// changed, and schedule a session save.
     fn mutate_tabs(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut TabsState)) {
+        // Persist any pending edit to the OUTGOING note before we switch away
+        // (flush captures its id + content synchronously, so the subsequent
+        // load can't corrupt it — FLUSH-ON-BOUNDARY).
+        self.session.update(cx, |s, cx| s.flush_save(cx));
         self.snapshot_active_view_state(cx);
         let prev = self.active_note_id(cx);
         self.tabs.update(cx, |t, cx| {
@@ -587,9 +637,10 @@ impl Workspace {
         self.mutate_tabs(cx, |t| t.activate_last());
     }
     fn on_new_note(&mut self, _: &NewNote, _: &mut Window, cx: &mut Context<Self>) {
-        // Cmd/Ctrl+N: a new "Untitled" note in the vault root, opened in the
-        // current tab (M3 will refine focus/session semantics).
-        self.create_note_in(String::new(), cx);
+        // Cmd/Ctrl+N: a new "Untitled" note in the vault root. The session
+        // creates it, then emits OpenCreated → we open it + focus the body.
+        self.session
+            .update(cx, |s, cx| s.create_and_open(String::new(), cx));
     }
     fn on_open_search(&mut self, _: &OpenSearch, window: &mut Window, cx: &mut Context<Self>) {
         // Open the popup on first press; a second press while open is a no-op
@@ -872,6 +923,14 @@ impl Workspace {
             if !rx.await.unwrap_or(false) {
                 return;
             }
+            // Cancel any pending/in-flight save + clear the session BEFORE the
+            // wipe — persisting here would resurrect a just-deleted note. This
+            // satisfies the flush-on-boundary intent (no pending save survives
+            // the reset) without recreating content.
+            this.update(cx, |ws, cx| {
+                ws.session.update(cx, |s, cx| s.cancel_and_clear(cx));
+            })
+            .ok();
             settings.update(cx, |s, cx| s.begin_reset(cx)).ok();
             let del = cx
                 .background_spawn(async move { vault::delete_all_content() })
@@ -1002,32 +1061,36 @@ impl Workspace {
         });
     }
 
-    /// Create a new "Untitled" note in `folder` and open it in the current tab.
-    fn create_note_in(&mut self, folder: String, cx: &mut Context<Self>) {
-        let suppressed = self.suppressions.clone();
-        let folder2 = folder;
-        cx.spawn(async move |this, cx| {
-            let result = {
-                let s = suppressed.clone();
-                let f = folder2.clone();
-                cx.background_spawn(async move { vault::create_note(&s, &f) }).await
-            };
-            this.update(cx, |ws, cx| match result {
-                Ok(meta) => {
-                    let id = meta.id.clone();
-                    let rel = format!("{id}.md");
-                    ws.notes.update(cx, |n, cx| n.upsert(meta, cx));
-                    ws.search.read(cx).service().notify_changed(rel);
-                    ws.open_note_id(id, OpenMode::Current, cx);
-                }
-                Err(err) => {
-                    ws.toasts
-                        .update(cx, |t, cx| t.show(format!("Could not create note: {err}"), cx));
-                }
-            })
-            .ok();
-        })
-        .detach();
+    // ── Editor session accessors + event handlers (M3) ──
+
+    pub(crate) fn session(&self) -> &Entity<EditorSession> {
+        &self.session
+    }
+
+    pub(crate) fn editor(&self) -> &Entity<MarkdownEditor> {
+        &self.editor
+    }
+
+    /// A `create_and_open` finished: open the created note in the current tab and
+    /// focus the body (list.md — desktop keeps body focus on create).
+    fn on_session_created(&mut self, id: String, cx: &mut Context<Self>) {
+        self.open_note_id(id, OpenMode::Current, cx);
+        self.needs_editor_focus = true;
+        cx.notify();
+    }
+
+    /// A title-edit save renamed the open note: the session already updated
+    /// `NotesStore` + search + relinked backlinks; here we follow the id on the
+    /// open tabs + the loaded-note tracker (mirrors the TS `onNoteRenamed`).
+    fn on_session_rename(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        self.tabs.update(cx, |t, cx| {
+            t.state.apply_rename(from, to);
+            cx.notify();
+        });
+        if self.loaded_note.as_deref() == Some(from) {
+            self.loaded_note = Some(to.to_string());
+        }
+        self.schedule_session_save(cx);
     }
 
     /// Delete a note permanently (list.md: no trash in the UI flow) behind a
@@ -1400,42 +1463,7 @@ impl Workspace {
     fn render_main_pane(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let active = self.active_note_id(cx);
         match active {
-            Some(id) if id != NEW => {
-                let title = self
-                    .notes
-                    .read(cx)
-                    .get(&id)
-                    .map(|n| n.title.clone())
-                    .unwrap_or_else(|| id.clone());
-                div()
-                    .size_full()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .flex_none()
-                            .w_full()
-                            .px_6()
-                            .py_3()
-                            .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(SharedString::from(title)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .px_6()
-                            .pb_6()
-                            .child(self.editor.clone()),
-                    )
-                    .into_any_element()
-            }
+            Some(id) if id != NEW => editor_host::render_editor_host(self, cx),
             _ => {
                 let store = self.notes.read(cx);
                 let notes = store.notes().to_vec();
@@ -1604,11 +1632,28 @@ impl Focusable for Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Install the window-close flush hook once (needs a `Window`): persist
+        // the open note's pending edit before the window closes.
+        if !self.close_hook_installed {
+            self.close_hook_installed = true;
+            let this = cx.entity().downgrade();
+            window.on_window_should_close(cx, move |_window, cx| {
+                this.update(cx, |ws, cx| ws.session.update(cx, |s, cx| s.flush_blocking(cx)))
+                    .ok();
+                true
+            });
+        }
+
         // A just-closed modal (search popup) left focus on a destroyed element;
         // return it to the workspace root so tab/editor shortcuts dispatch.
         if self.needs_focus_return {
             self.needs_focus_return = false;
             window.focus(&self.focus_handle);
+        }
+        // A freshly-created / opened note wants the caret in the body (list.md).
+        if self.needs_editor_focus {
+            self.needs_editor_focus = false;
+            self.editor.read(cx).focus(window);
         }
         let colors = cx.global::<Theme>().colors;
         let strip = render_tab_strip(self, cx);

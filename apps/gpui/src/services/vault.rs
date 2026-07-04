@@ -126,6 +126,32 @@ pub(crate) fn prune_empty_parent_dirs(base: &Path, path: &Path) {
 
 // ── Note mutations (ports of apps/tauri/src-tauri/src/notes.rs `_impl`s) ─────
 
+fn write_note_impl(
+    base: &Path,
+    suppressed: &SuppressionMap,
+    id: &str,
+    content: &str,
+) -> Result<(), String> {
+    // Suppression-first (like every other mutation): register the note's echo
+    // BEFORE the atomic write so the watcher swallows our own save and the
+    // optimistic `NotesStore` update is the only refresh.
+    suppress_filename(suppressed, &format!("{id}.md"));
+    model::write_note(base, id, content)
+}
+
+/// Persist `content` to note `id` (the debounced editor save / boundary flush).
+/// Suppresses its own watcher echo, then returns the note's fresh metadata so
+/// the caller can `NotesStore::upsert` without a second disk read.
+pub fn write_note(
+    suppressed: &SuppressionMap,
+    id: &str,
+    content: &str,
+) -> Result<NoteMetadata, String> {
+    let root = paths::notes_root()?;
+    write_note_impl(&root, suppressed, id, content)?;
+    build_metadata(&root, id)
+}
+
 fn create_note_impl(
     base: &Path,
     suppressed: &SuppressionMap,
@@ -443,6 +469,19 @@ mod tests {
 
     fn suppressed_has(map: &SuppressionMap, key: &str) -> bool {
         map.lock().unwrap().contains_key(key)
+    }
+
+    #[test]
+    fn write_note_suppresses_and_persists() {
+        let base = tmp();
+        let s = sup();
+        write_note_impl(&base, &s, "note", "hello").unwrap();
+        assert_eq!(model::read_note(&base, "note"), "hello");
+        assert!(suppressed_has(&s, "note.md"));
+        // Overwrite path (existing note) still works + re-suppresses.
+        write_note_impl(&base, &s, "note", "hello world").unwrap();
+        assert_eq!(model::read_note(&base, "note"), "hello world");
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
