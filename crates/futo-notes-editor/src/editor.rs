@@ -503,6 +503,10 @@ pub struct MarkdownEditor {
     pub(crate) table_edit: Option<TableEdit>,
     /// The open right-click table context menu.
     pub(crate) table_menu: Option<TableMenu>,
+    /// Set by a caret-moving edit/motion; the element brings the caret's line
+    /// into view (block:"nearest") on the next paint and clears it. Never set
+    /// for `External` adoption (that path anchors the viewport itself).
+    pub(crate) pending_scroll_to_caret: bool,
 }
 
 impl EventEmitter<EditorEvent> for MarkdownEditor {}
@@ -534,6 +538,7 @@ impl MarkdownEditor {
             pending_external: None,
             table_edit: None,
             table_menu: None,
+            pending_scroll_to_caret: false,
         }
     }
 
@@ -583,7 +588,39 @@ impl MarkdownEditor {
         self.pending_external = None;
         self.table_edit = None;
         self.table_menu = None;
+        // A wholesale content swap parks the caret at the top and resets
+        // scroll; there is no caret-follow to perform.
+        self.pending_scroll_to_caret = false;
         cx.notify();
+    }
+
+    /// Current vertical scroll offset (content coords). The shell reads this
+    /// to persist per-tab scroll position.
+    pub fn scroll_top(&self) -> Pixels {
+        self.scroll_top
+    }
+
+    /// Restore the vertical scroll offset (content coords), clamped to the
+    /// scrollable range when a laid-out frame is available. Cancels any
+    /// pending caret-follow so an explicit restore wins.
+    pub fn set_scroll_top(&mut self, y: Pixels, cx: &mut Context<Self>) {
+        let max = self
+            .last_frame
+            .as_ref()
+            .map(|f| (f.content_height - f.bounds.size.height).max(px(0.)));
+        self.scroll_top = match max {
+            Some(max) => y.clamp(px(0.), max),
+            None => y.max(px(0.)),
+        };
+        self.pending_scroll_to_caret = false;
+        cx.notify();
+    }
+
+    /// Ask the element to bring the caret's line into view on the next paint
+    /// (block:"nearest"). Cheap flag — the actual math needs the laid-out
+    /// frame, which only the element has.
+    fn request_scroll_to_caret(&mut self) {
+        self.pending_scroll_to_caret = true;
     }
 
     pub fn selection(&self) -> (usize, usize) {
@@ -634,6 +671,11 @@ impl MarkdownEditor {
                 None
             };
             cx.emit(EditorEvent::ContentChanged);
+        }
+        // Every caret-moving edit follows the caret (block:"nearest"), except
+        // External adoption, which anchors the viewport by the top line above.
+        if source != EditSource::External {
+            self.request_scroll_to_caret();
         }
         self.after_transaction(&changes, source, cx);
         cx.notify();
@@ -749,6 +791,7 @@ impl MarkdownEditor {
             self.anchor = edit.sel_after.0;
             self.head = edit.sel_after.1;
             self.goal_x = None;
+            self.request_scroll_to_caret();
             cx.notify();
         } else {
             self.apply_edit(edit.changes, edit.sel_after, EditSource::Command, cx);
@@ -1579,6 +1622,7 @@ impl MarkdownEditor {
             self.anchor = next.offset;
         }
         self.goal_x = next.goal_x;
+        self.request_scroll_to_caret();
         cx.notify();
     }
 
@@ -1797,6 +1841,7 @@ impl MarkdownEditor {
             self.anchor = sel.0.min(self.buffer.len_bytes());
             self.head = sel.1.min(self.buffer.len_bytes());
             self.goal_x = None;
+            self.request_scroll_to_caret();
             cx.emit(EditorEvent::ContentChanged);
             cx.notify();
         }
@@ -1814,6 +1859,7 @@ impl MarkdownEditor {
             self.anchor = sel.0.min(self.buffer.len_bytes());
             self.head = sel.1.min(self.buffer.len_bytes());
             self.goal_x = None;
+            self.request_scroll_to_caret();
             cx.emit(EditorEvent::ContentChanged);
             cx.notify();
         }

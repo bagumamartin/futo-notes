@@ -174,7 +174,10 @@ fn style_runs(
                     run.font = style.code_font();
                     run.background_color = Some(style.code_background());
                 }
-                StyleKind::Wikilink { .. } | StyleKind::Link | StyleKind::Tag => {
+                StyleKind::Wikilink { .. }
+                | StyleKind::Link
+                | StyleKind::Autolink
+                | StyleKind::Tag => {
                     run.color = style.caret_color;
                 }
                 kind if kind.is_marker() => run.color = style.marker_color(),
@@ -648,6 +651,10 @@ pub struct EditorPrepaint {
     texts: Vec<ExtraText>,
     /// Hitboxes that show a pointing-hand cursor (links, checkboxes).
     pointer_hitboxes: Vec<Hitbox>,
+    /// Caret-follow request: bring [`Self::caret_band`] into view in `paint`.
+    want_scroll: bool,
+    /// The caret row's vertical band (content coords) when `want_scroll`.
+    caret_band: Option<(Pixels, Pixels)>,
 }
 
 impl IntoElement for EditorElement {
@@ -703,6 +710,12 @@ impl Element for EditorElement {
         let viewport = bounds.size.height;
         let line_count = editor.buffer.len_lines();
         let (sel_anchor, sel_head) = (editor.anchor, editor.head);
+        // Caret-follow (block:"nearest"): when a caret-moving edit/motion asked
+        // to keep the caret visible, record the caret line's vertical band as
+        // the walk lays it out; `paint` applies the scroll after the frame.
+        let want_scroll = editor.pending_scroll_to_caret;
+        let caret_doc_line = editor.buffer.byte_to_line(sel_head);
+        let mut caret_band: Option<(Pixels, Pixels)> = None;
         let (sel_start, sel_end) = editor.ordered_selection();
         let focused = editor.focus_handle.is_focused(window);
 
@@ -749,6 +762,9 @@ impl Element for EditorElement {
                         &mut quads,
                         &mut texts,
                     );
+                    if want_scroll && doc_line == caret_doc_line {
+                        caret_band = Some((y, y + real_height));
+                    }
                     y += real_height;
                     content_height += real_height;
                     continue;
@@ -975,6 +991,17 @@ impl Element for EditorElement {
                     }
                 }
 
+                // Caret-follow band: the visual ROW the caret sits on (so a
+                // wrapped line reveals just the caret's row, not the whole line).
+                if want_scroll && doc_line == caret_doc_line {
+                    let local = sel_head.saturating_sub(line_start).min(text.len());
+                    let disp = display.display_for_doc(local, MapBias::Start);
+                    let row_y = wrapped
+                        .position_for_index(disp, line_height)
+                        .map_or(px(0.), |p| p.y);
+                    caret_band = Some((y + row_y, y + row_y + line_height));
+                }
+
                 lines.push(FrameLine {
                     doc_line,
                     y,
@@ -989,6 +1016,9 @@ impl Element for EditorElement {
                 y += real_height;
                 content_height += real_height;
             } else {
+                if want_scroll && doc_line == caret_doc_line {
+                    caret_band = Some((y, y + est_height));
+                }
                 y += est_height;
                 content_height += est_height;
             }
@@ -1002,6 +1032,8 @@ impl Element for EditorElement {
             scroll_top,
             texts,
             pointer_hitboxes,
+            want_scroll,
+            caret_band,
         }
     }
 
@@ -1067,8 +1099,34 @@ impl Element for EditorElement {
             content_height: prepaint.content_height,
             lines: std::mem::take(&mut prepaint.lines),
         };
-        self.editor.update(cx, |editor, _| {
+        let want_scroll = prepaint.want_scroll;
+        let caret_band = prepaint.caret_band;
+        let content_height = prepaint.content_height;
+        let painted_scroll = prepaint.scroll_top;
+        let viewport = bounds.size.height;
+        self.editor.update(cx, |editor, cx| {
             editor.last_frame = Some(frame);
+            // Caret-follow: this is a single-shot request — clear it whether or
+            // not the scroll moves, so it can't loop across frames. When the
+            // caret band lies outside the viewport, scroll block:"nearest" and
+            // repaint once to settle (the newly-visible line re-shapes then).
+            if want_scroll {
+                editor.pending_scroll_to_caret = false;
+                if let Some((top, bottom)) = caret_band {
+                    let max = (content_height - viewport).max(px(0.));
+                    let target = px(crate::motion::nearest_scroll(
+                        f32::from(top),
+                        f32::from(bottom),
+                        f32::from(viewport),
+                        f32::from(painted_scroll),
+                    ))
+                    .min(max);
+                    if (editor.scroll_top - target).abs() > px(0.5) {
+                        editor.scroll_top = target;
+                        cx.notify();
+                    }
+                }
+            }
         });
     }
 }

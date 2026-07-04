@@ -6,8 +6,15 @@
 //! carry equals the stored carry-in of the next untouched line
 //! ([`BlockMap::update`]).
 //!
-//! Setext headings do not exist by construction (spec decision — `===`/`---`
-//! underlines never form headings; a bare `---` is a thematic break instead).
+//! Setext headings never produce an H2 (spec decision — a `===`/`---`
+//! underline never gains heading styling). But CommonMark parity (divergence
+//! D1) requires that a dashes-only `---` line DIRECTLY under a paragraph text
+//! line is a setext underline, NOT a thematic break: CM6/Lezer parse it as
+//! `SetextHeading`, and — with headings disabled — the transform leaves it as
+//! raw paragraph text. So [`BlockMap::is_setext_underline`] suppresses the HR
+//! widget for that shape; a `---` preceded by a blank line or block boundary
+//! stays a thematic break. `*`/`_` breaks and `- - -` (internal spaces) are
+//! never setext underlines and always stay HRs.
 //!
 //! Tables need one line of lookahead (a header row is only a header because
 //! the NEXT line is a valid separator), which doesn't fit the carry model —
@@ -163,6 +170,30 @@ pub fn thematic_break(text: &str) -> bool {
         }
     }
     count >= 3
+}
+
+/// `^ {0,3}-+[ \t]*$` — the dashes-only shape a setext H2 underline shares
+/// with a thematic break. `*`/`_` runs and dashes split by internal spaces
+/// (`- - -`) return false (CommonMark: only a contiguous `-`/`=` run can
+/// underline a setext heading; `=` is never a thematic break so isn't checked
+/// here).
+fn is_setext_dash_line(text: &str) -> bool {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    if i > 3 {
+        return false;
+    }
+    let start = i;
+    while i < b.len() && b[i] == b'-' {
+        i += 1;
+    }
+    if i == start {
+        return false;
+    }
+    b[i..].iter().all(|&c| c == b' ' || c == b'\t')
 }
 
 /// `# ` marker of an ATX heading: `(level, marker byte range)` where the
@@ -533,6 +564,26 @@ impl BlockMap {
         }
     }
 
+    /// Whether `line` is a SETEXT heading underline rather than a thematic
+    /// break: a dashes-only `---` line directly under a paragraph text line.
+    /// CommonMark/Lezer parse this as `SetextHeading`; with headings disabled
+    /// the render leaves both lines as raw paragraph text (divergence D1). A
+    /// `---` preceded by a blank line / heading / list / block boundary — or
+    /// a paragraph row that belongs to a table region — stays an HR, as do
+    /// `*`/`_` breaks and `- - -`. Reads only the stable per-line
+    /// classification + the line's own text, so it's correct incrementally.
+    pub fn is_setext_underline(&self, buffer: &Buffer, line: usize) -> bool {
+        if line == 0 || self.lines.get(line).map(|l| &l.kind) != Some(&BlockKind::Hr) {
+            return false;
+        }
+        if self.lines[line - 1].kind != BlockKind::Paragraph
+            || self.table_region_at(line - 1).is_some()
+        {
+            return false;
+        }
+        is_setext_dash_line(&buffer.line_text(line))
+    }
+
     /// The table region containing `line`, if any.
     pub fn table_region_at(&self, line: usize) -> Option<TableRegion> {
         let ix = self
@@ -684,10 +735,53 @@ mod tests {
 
     #[test]
     fn setext_underlines_never_form_headings() {
+        // Raw classification is unchanged: `===` is inert, `---` is Hr, and no
+        // AtxHeading is ever produced from an underline.
         let k = kinds("Title\n===\nBody\n---");
         assert_eq!(k[0], BlockKind::Paragraph);
-        assert_eq!(k[1], BlockKind::Paragraph); // `===` never underlines a heading
-        assert_eq!(k[3], BlockKind::Hr); // `---` is a thematic break, not setext
+        assert_eq!(k[1], BlockKind::Paragraph); // `===` never classifies specially
+        assert_eq!(k[3], BlockKind::Hr);
+        assert!(k.iter().all(|kind| !matches!(kind, BlockKind::AtxHeading { .. })));
+    }
+
+    #[test]
+    fn dashes_under_paragraph_are_setext_underlines_not_hrs() {
+        // Divergence D1: `---` directly under paragraph text is a setext
+        // underline (rendered raw), NOT a thematic break. The raw `kind`
+        // stays `Hr`; `is_setext_underline` is the render-time suppression.
+        let buf = Buffer::new("Body\n---");
+        let map = BlockMap::build(&buf);
+        assert_eq!(map.line(1).kind, BlockKind::Hr);
+        assert!(map.is_setext_underline(&buf, 1));
+
+        // Blank-separated `---` stays an HR.
+        let buf = Buffer::new("Body\n\n---");
+        assert!(!BlockMap::build(&buf).is_setext_underline(&buf, 2));
+
+        // A leading `---` (line 0) is an HR.
+        let buf = Buffer::new("---\nBody");
+        assert!(!BlockMap::build(&buf).is_setext_underline(&buf, 0));
+
+        // `*`/`_` breaks and `- - -` (internal spaces) are never setext.
+        for hr in ["***", "___", "- - -"] {
+            let buf = Buffer::new(&format!("Body\n{hr}"));
+            let map = BlockMap::build(&buf);
+            assert_eq!(map.line(1).kind, BlockKind::Hr, "{hr} should classify as Hr");
+            assert!(!map.is_setext_underline(&buf, 1), "{hr} is not a setext underline");
+        }
+
+        // `---` under a heading / list item is an HR, not setext.
+        let buf = Buffer::new("# Heading\n---");
+        assert!(!BlockMap::build(&buf).is_setext_underline(&buf, 1));
+        let buf = Buffer::new("- item\n---");
+        assert!(!BlockMap::build(&buf).is_setext_underline(&buf, 1));
+
+        // A `---` under a table BODY row (a paragraph, but part of a table
+        // region) stays an HR.
+        let buf = Buffer::new("| a |\n|---|\n| r |\n---");
+        let map = BlockMap::build(&buf);
+        assert!(map.table_region_at(2).is_some());
+        assert!(!map.is_setext_underline(&buf, 3));
     }
 
     #[test]

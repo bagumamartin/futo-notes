@@ -48,6 +48,9 @@ pub enum StyleKind {
     Wikilink { broken: bool },
     /// Inline `[text](url)` link text.
     Link,
+    /// A bare/`<...>` autolink (`https://…`, `http://…`, `www.…`). Styled and
+    /// clickable but NOT concealed — the URL stays its own visible text.
+    Autolink,
     /// A generic revealed syntax marker (`cm-md-inline-marker`) — the dimmed
     /// raw source shown when the caret sits on a list marker.
     InlineMarker,
@@ -317,8 +320,10 @@ pub fn line_decorations(
 
     // Horizontal rule: an atomic block widget; a caret/selection touching the
     // line dissolves it to the raw `---` with NO styling (the TS skips all
-    // processing for reveal-touched block-sensitive nodes).
-    if info.kind == BlockKind::Hr {
+    // processing for reveal-touched block-sensitive nodes). A dashes-only
+    // `---` directly under paragraph text is a setext underline, not an HR
+    // (divergence D1) — it falls through to plain paragraph rendering.
+    if info.kind == BlockKind::Hr && !blocks.is_setext_underline(buffer, line) {
         if selection_touches_range(reveal, line_start, line_end) {
             return LineDecor::default();
         }
@@ -414,6 +419,39 @@ pub fn line_decorations(
                 } else {
                     conceals.push(range.clone());
                 }
+            }
+            // ATX heading nested inside the quote (`> # Heading`): conceal the
+            // `#` marker and style the heading text (cm-md-h*), while keeping
+            // the quote line styling (divergence D2). The `#` reveals dimmed
+            // alongside the `>` markers when the caret is on the line. Inline
+            // content is then parsed over the heading text only.
+            if let Some((level, marker)) =
+                crate::parse::block::atx_heading(&text[q.content_start..])
+            {
+                let m_start = q.content_start + marker.start;
+                let m_end = q.content_start + marker.end;
+                if revealed {
+                    marks.push(Mark {
+                        range: m_start..m_end,
+                        style: StyleKind::HeadingMarker(level),
+                        attrs: vec![],
+                    });
+                    marks.push(Mark {
+                        range: m_start..m_end,
+                        style: StyleKind::HeadingText(level),
+                        attrs: vec![],
+                    });
+                } else {
+                    conceals.push(m_start..m_end);
+                }
+                if m_end < text.len() {
+                    marks.push(Mark {
+                        range: m_end..text.len(),
+                        style: StyleKind::HeadingText(level),
+                        attrs: vec![("data-heading-level".into(), level.to_string())],
+                    });
+                }
+                content_start = m_end;
             }
         }
         BlockKind::ListItem { marker, .. } => {
@@ -1006,6 +1044,29 @@ fn process_inline_content(
             attrs: vec![],
         });
     }
+
+    // ── Autolinks: bare / `<…>` URLs (`https://…`, `http://…`, `www.…`) ──
+    // Styled cm-md-link cm-md-autolink and clickable (the URL rides along as a
+    // `data-url` attr, `www.`-normalized, so the element emits OpenUrl exactly
+    // as it does for `[text](url)`). NOT concealed — the URL is its own visible
+    // text. Skipped inside code spans, markdown-link URLs, images, and
+    // wikilinks (fenced code is already excluded — those lines never reach
+    // here). Port of the desktop `autoLinkHighlight` view plugin (divergence
+    // D3).
+    for al in crate::parse::inline::find_autolinks(content) {
+        let range = shift(&al.range);
+        let in_link = links
+            .iter()
+            .any(|lk| lk.range.start <= range.start && range.end <= lk.range.end);
+        if in_code(range.start) || inside_wikilink(&range) || inside_image(&range) || in_link {
+            continue;
+        }
+        marks.push(Mark {
+            range,
+            style: StyleKind::Autolink,
+            attrs: vec![("data-url".into(), al.url)],
+        });
+    }
 }
 
 /// Split `range` around every intersecting range in `replaced`. Returns the
@@ -1173,6 +1234,47 @@ mod tests {
     }
 
     #[test]
+    fn autolinks_styled_clickable_and_masked() {
+        // Divergence D3. Bare URL: styled cm-md-link cm-md-autolink, carries a
+        // data-url attr, and is NOT concealed (the URL is its own visible text).
+        let md = "Visit https://example.com now";
+        let d = decor(md, RevealState::blurred(), 0);
+        assert_eq!(has_style(&d, &StyleKind::Autolink), 1);
+        assert!(d.conceals.is_empty(), "autolink is styled, never concealed");
+        let span = d
+            .spans
+            .iter()
+            .find(|s| s.styles.contains(&StyleKind::Autolink))
+            .unwrap();
+        assert_eq!(&md[span.range.clone()], "https://example.com");
+        assert_eq!(
+            span.attrs.iter().find(|(k, _)| k == "data-url").map(|(_, v)| v.as_str()),
+            Some("https://example.com")
+        );
+
+        // `www.` normalizes to `https://…` in the click target.
+        let d = decor("try www.example.com", RevealState::blurred(), 0);
+        let span = d
+            .spans
+            .iter()
+            .find(|s| s.styles.contains(&StyleKind::Autolink))
+            .unwrap();
+        assert_eq!(
+            span.attrs.iter().find(|(k, _)| k == "data-url").map(|(_, v)| v.as_str()),
+            Some("https://www.example.com")
+        );
+
+        // A URL inside inline code is NOT an autolink.
+        let d = decor("code `https://example.com` here", RevealState::blurred(), 0);
+        assert_eq!(has_style(&d, &StyleKind::Autolink), 0);
+
+        // A `[text](url)` link's URL is not double-styled as an autolink.
+        let d = decor("[home](https://example.com)", RevealState::blurred(), 0);
+        assert_eq!(has_style(&d, &StyleKind::Autolink), 0);
+        assert_eq!(has_style(&d, &StyleKind::Link), 1);
+    }
+
+    #[test]
     fn image_hidden_as_widget_when_blurred() {
         let d = decor("![alt](https://example.com/x.png)", RevealState::blurred(), 0);
         let image = WidgetKind::Image {
@@ -1211,6 +1313,40 @@ mod tests {
         let l1 = line_decorations(&buf, &blocks, 1, &RevealState::blurred(), &[]);
         assert_eq!(l0.line_style, Some(LineStyle::Quote { depth: 1 }));
         assert_eq!(l1.line_style, Some(LineStyle::Quote { depth: 2 }));
+    }
+
+    #[test]
+    fn atx_heading_nested_in_blockquote() {
+        // `> # Quoted heading` (divergence D2): the `>` and `#` conceal, the
+        // heading text gets cm-md-h*, and the line keeps its quote styling.
+        let md = "> # Quoted heading";
+        let d = decor(md, RevealState::blurred(), 0);
+        assert_eq!(d.line_style, Some(LineStyle::Quote { depth: 1 }));
+        // Both the `> ` and the `# ` markers are concealed.
+        assert!(d.conceals.contains(&(0..2)), "quote marker concealed");
+        assert!(d.conceals.contains(&(2..4)), "heading `# ` concealed");
+        // The heading text is styled as an H1.
+        assert_eq!(has_style(&d, &StyleKind::HeadingText(1)), 1);
+        let h = d
+            .spans
+            .iter()
+            .find(|s| s.styles.contains(&StyleKind::HeadingText(1)))
+            .unwrap();
+        assert_eq!(&md[h.range.clone()], "Quoted heading");
+
+        // Levels beyond H1 work too.
+        let d = decor("> ### Deep", RevealState::blurred(), 0);
+        assert_eq!(has_style(&d, &StyleKind::HeadingText(3)), 1);
+
+        // Caret on the line reveals both markers dimmed (no conceal).
+        let d = decor(md, RevealState::caret(6), 0);
+        assert!(d.conceals.is_empty(), "revealed line keeps its markers");
+        assert_eq!(has_style(&d, &StyleKind::HeadingMarker(1)), 1);
+        assert_eq!(has_style(&d, &StyleKind::QuoteMarker { level: 1 }), 1);
+
+        // A non-heading quote is unaffected (no false ATX match).
+        let d = decor("> just text", RevealState::blurred(), 0);
+        assert_eq!(has_style(&d, &StyleKind::HeadingText(1)), 0);
     }
 
     #[test]

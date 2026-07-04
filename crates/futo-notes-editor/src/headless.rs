@@ -246,6 +246,7 @@ pub fn style_classes(kind: &StyleKind) -> String {
             "cm-md-link cm-md-wikilink cm-md-wikilink-broken".into()
         }
         StyleKind::Link => "cm-md-link".into(),
+        StyleKind::Autolink => "cm-md-link cm-md-autolink".into(),
         StyleKind::InlineMarker => "cm-md-inline-marker".into(),
         StyleKind::Tag => "cm-md-tag".into(),
         StyleKind::QuoteMarker { level } => {
@@ -398,25 +399,29 @@ mod tests {
 
     #[test]
     fn hr_renders_as_widget_and_reveals_on_caret() {
-        let mut ed = HeadlessEditor::new("above\n---\nbelow");
+        // Blank-separated so the `---` is a real thematic break (a `---`
+        // directly under paragraph text is a setext underline — divergence D1).
+        let mut ed = HeadlessEditor::new("above\n\n---\n\nbelow");
         ed.blur();
         let decos = ed.decorations();
         assert_eq!(decos.iter().filter(|d| d.class == "cm-md-hr-widget").count(), 1);
         assert!(!ed.visible_text().contains("---"));
-        // Caret on the HR line dissolves it to raw markdown.
-        ed.set_cursor(1, 1);
+        // Caret on the HR line (line 2) dissolves it to raw markdown.
+        ed.set_cursor(2, 1);
         assert!(ed.visible_text().contains("---"));
         assert_eq!(ed.decorations().iter().filter(|d| d.class == "cm-md-hr-widget").count(), 0);
     }
 
     #[test]
     fn vertical_motion_skips_hr_widget() {
-        let mut ed = HeadlessEditor::new("above\n---\nbelow");
-        ed.set_cursor(0, 2);
+        // Real HR at line 2 (blank-separated per D1). Motion from the blank
+        // lines flanking it skips the widget line.
+        let mut ed = HeadlessEditor::new("above\n\n---\n\nbelow");
+        ed.set_cursor(1, 0);
         ed.apply_move(Move::Down);
-        assert_eq!(ed.cursor_line_ch().0, 2, "Down skips the HR line");
+        assert_eq!(ed.cursor_line_ch().0, 3, "Down skips the HR line");
         ed.apply_move(Move::Up);
-        assert_eq!(ed.cursor_line_ch().0, 0, "Up skips the HR line");
+        assert_eq!(ed.cursor_line_ch().0, 1, "Up skips the HR line");
     }
 
     #[test]
@@ -443,11 +448,13 @@ mod tests {
     fn arrow_right_crosses_into_widget_line_and_reveals_it() {
         // Horizontal (char) motion is NOT widget-skipping: stepping into the
         // HR's source range reveals it, matching the hr-cursor-reveal fixture
-        // semantics (a caret ON the line shows raw `---`).
-        let mut ed = HeadlessEditor::new("ab\n---");
-        ed.set_cursor(0, 2);
+        // semantics (a caret ON the line shows raw `---`). The HR is
+        // blank-separated so it's a real thematic break, not a setext
+        // underline (divergence D1).
+        let mut ed = HeadlessEditor::new("ab\n\n---");
+        ed.set_cursor(1, 0);
         ed.apply_move(Move::Right);
-        assert_eq!(ed.cursor_line_ch(), (1, 0));
+        assert_eq!(ed.cursor_line_ch(), (2, 0));
         assert!(ed.visible_text().contains("---"));
     }
 
@@ -536,6 +543,46 @@ mod tests {
         assert_eq!(
             link.attrs.get("data-wikilink").unwrap(),
             "Projects/Roadmap|the plan"
+        );
+    }
+
+    #[test]
+    fn autolink_cross_render() {
+        // Divergence D3: bare URL is styled cm-md-link cm-md-autolink, stays
+        // visible, and carries the click target as a data-url attr.
+        let mut ed = HeadlessEditor::new("Visit https://example.com now");
+        ed.blur();
+        assert!(
+            ed.visible_text().contains("https://example.com"),
+            "the URL is its own visible text"
+        );
+        let decos = ed.decorations();
+        let al = decos
+            .iter()
+            .find(|d| d.class == "cm-md-link cm-md-autolink")
+            .expect("autolink element");
+        assert_eq!(al.text, "https://example.com");
+        assert_eq!(al.attrs.get("data-url").map(String::as_str), Some("https://example.com"));
+    }
+
+    #[test]
+    fn atx_heading_inside_blockquote_cross_render() {
+        // Divergence D2: `> # Quoted heading` conceals both `>` and `#`,
+        // styles the heading text cm-md-h1, and keeps the quote line class.
+        let mut ed = HeadlessEditor::new("> # Quoted heading");
+        ed.blur();
+        assert_eq!(ed.visible_text(), "Quoted heading");
+        let decos = ed.decorations();
+        let h1 = decos
+            .iter()
+            .find(|d| d.class == "cm-md-h1")
+            .expect("heading text element");
+        assert_eq!(h1.text, "Quoted heading");
+        assert!(
+            decos
+                .iter()
+                .any(|d| d.class.split_whitespace().any(|c| c == "cm-md-quote")),
+            "quote line class retained"
         );
     }
 

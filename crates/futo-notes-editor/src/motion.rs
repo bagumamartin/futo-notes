@@ -144,6 +144,30 @@ pub fn move_end(map: &DisplayMap, cursor: CursorState) -> CursorState {
     CursorState::at(map.buffer.line_end_byte(line))
 }
 
+/// `scrollIntoView` with `block: "nearest"` semantics (CM6 keeps the caret
+/// visible on every edit/motion). Given the caret's vertical band
+/// `[band_top, band_bottom]` and the current viewport `[current, current +
+/// viewport]` — all in the SAME content coordinates/units — return the new
+/// scroll offset that brings the band into view with the least movement:
+///
+/// - band above the viewport → align the band top (scroll up);
+/// - band below the viewport → scroll down just enough to reveal the bottom,
+///   but never past the band top (a band taller than the viewport top-aligns);
+/// - already fully visible → unchanged.
+///
+/// Pure and gpui-free (plain `f32`). The caller clamps the result to the
+/// scrollable range.
+pub fn nearest_scroll(band_top: f32, band_bottom: f32, viewport: f32, current: f32) -> f32 {
+    if band_top < current {
+        band_top
+    } else if band_bottom > current + viewport {
+        (band_bottom - viewport).min(band_top)
+    } else {
+        current
+    }
+    .max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -229,5 +253,46 @@ mod tests {
         let down = move_vertical(&m, start, VerticalDir::Down);
         let up = move_vertical(&m, down, VerticalDir::Up);
         assert_eq!(up.offset, 10);
+    }
+
+    // ── block:"nearest" scroll math ──
+
+    #[test]
+    fn nearest_scroll_leaves_visible_caret_untouched() {
+        // Caret band [150,174] sits inside viewport [0,300] → no scroll.
+        assert_eq!(nearest_scroll(150.0, 174.0, 300.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn nearest_scroll_follows_caret_below_the_fold() {
+        // Typing/Enter pushes the caret to y=[500,524] while viewport is
+        // [0,300]: scroll down just enough to reveal the bottom (524-300).
+        assert_eq!(nearest_scroll(500.0, 524.0, 300.0, 0.0), 224.0);
+    }
+
+    #[test]
+    fn nearest_scroll_reveals_caret_above_the_fold() {
+        // Arrow-up above the viewport top → align the band top.
+        assert_eq!(nearest_scroll(100.0, 124.0, 300.0, 200.0), 100.0);
+    }
+
+    #[test]
+    fn nearest_scroll_minimal_movement_not_recenter() {
+        // Caret one line below the fold: scroll by exactly the overflow, not
+        // to the middle. Viewport [100,400] (h=300), band [410,434] → 134.
+        assert_eq!(nearest_scroll(410.0, 434.0, 300.0, 100.0), 134.0);
+    }
+
+    #[test]
+    fn nearest_scroll_top_aligns_a_band_taller_than_viewport() {
+        // A wrapped caret line taller than the viewport top-aligns rather
+        // than oscillating between its edges.
+        assert_eq!(nearest_scroll(0.0, 400.0, 300.0, 0.0), 0.0);
+        assert_eq!(nearest_scroll(0.0, 400.0, 300.0, 50.0), 0.0);
+    }
+
+    #[test]
+    fn nearest_scroll_never_returns_negative() {
+        assert_eq!(nearest_scroll(0.0, 24.0, 300.0, 0.0), 0.0);
     }
 }

@@ -42,6 +42,96 @@ impl InlineSpan {
     }
 }
 
+/// A bare/`<...>`-wrapped URL autolink located by [`find_autolinks`]. `range`
+/// is the visible URL text (byte offsets into the input line); `url` is the
+/// click target with `www.` normalized to `https://…`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Autolink {
+    pub range: Range<usize>,
+    pub url: String,
+}
+
+fn is_word_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_'
+}
+
+/// A char that ends the URL body: whitespace or `<>()` (matches the
+/// `[^\s<>()]` class in the desktop `PLAIN_URL_REGEX`).
+fn is_url_stop(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\r' | b'\n' | b'<' | b'>' | b'(' | b')')
+}
+
+/// Trailing punctuation that cannot be the LAST char of an autolink
+/// (`[^\s<>().,!?;:]` final class): a `.`/`,`/`!`/`?`/`;`/`:` at the end is
+/// sentence punctuation, not part of the URL.
+fn is_trailing_punct(c: u8) -> bool {
+    matches!(c, b'.' | b',' | b'!' | b'?' | b';' | b':')
+}
+
+/// The URL scheme prefix length at `bytes[i..]` (`https://`, `http://`, or
+/// `www.`), or `None`. Byte comparison (never slices `str`, so it's safe at
+/// any offset, including mid-UTF-8); case-sensitive, matching the desktop
+/// regex. Prefixes are ASCII, so a hit only lands on a char boundary.
+fn url_prefix_len(bytes: &[u8], i: usize) -> Option<usize> {
+    for p in [b"https://".as_slice(), b"http://", b"www."] {
+        if bytes[i..].starts_with(p) {
+            return Some(p.len());
+        }
+    }
+    None
+}
+
+/// Bare and `<…>`-wrapped autolinks (`https://…`, `http://…`, `www.…`), a
+/// faithful port of the desktop `PLAIN_URL_REGEX`
+/// (`\b(?:https?://|www\.)[^\s<>()]+[^\s<>().,!?;:]`). Angle brackets are not
+/// part of the match — `<https://x>` yields the inner URL — and a bare email
+/// is not an autolink (the desktop plugin only styles scheme/`www.` URLs).
+/// Code masking is the CALLER's job (like the other inline rules).
+pub fn find_autolinks(text: &str) -> Vec<Autolink> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let Some(plen) = url_prefix_len(b, i) else {
+            i += 1;
+            continue;
+        };
+        // `\b`: a word char must not precede the prefix's first char.
+        if i > 0 && is_word_byte(b[i - 1]) {
+            i += 1;
+            continue;
+        }
+        let body_start = i + plen;
+        let mut j = body_start;
+        while j < n && !is_url_stop(b[j]) {
+            j += 1;
+        }
+        // Strip trailing sentence punctuation; require ≥1 body char plus a
+        // non-punct final char (the `[^\s<>()]+[^\s<>().,!?;:]` tail).
+        let mut end = j;
+        while end > body_start && is_trailing_punct(b[end - 1]) {
+            end -= 1;
+        }
+        if end < body_start + 2 {
+            i = (i + plen).max(i + 1);
+            continue;
+        }
+        let matched = &text[i..end];
+        let url = if matched.starts_with("www.") {
+            format!("https://{matched}")
+        } else {
+            matched.to_string()
+        };
+        out.push(Autolink {
+            range: i..end,
+            url,
+        });
+        i = end;
+    }
+    out
+}
+
 #[derive(Debug)]
 struct Delim {
     ch: u8,
@@ -390,6 +480,66 @@ mod tests {
     fn tilde_runs_other_than_two_are_literal() {
         assert_eq!(kinds_and_contents("~x~"), vec![]);
         assert_eq!(kinds_and_contents("~~~x~~~"), vec![]);
+    }
+
+    // ── Autolinks (divergence D3) ──
+
+    fn autolinks(text: &str) -> Vec<(String, String)> {
+        find_autolinks(text)
+            .into_iter()
+            .map(|a| (text[a.range].to_string(), a.url))
+            .collect()
+    }
+
+    #[test]
+    fn autolink_bare_http_and_https() {
+        assert_eq!(
+            autolinks("Visit https://example.com directly."),
+            vec![("https://example.com".into(), "https://example.com".into())]
+        );
+        assert_eq!(
+            autolinks("see http://a.co here"),
+            vec![("http://a.co".into(), "http://a.co".into())]
+        );
+    }
+
+    #[test]
+    fn autolink_www_is_normalized_to_https() {
+        assert_eq!(
+            autolinks("Try www.example.com today."),
+            vec![("www.example.com".into(), "https://www.example.com".into())]
+        );
+    }
+
+    #[test]
+    fn autolink_angle_wrapped_url_excludes_brackets() {
+        // `<https://x>`: the match is the inner URL; angle brackets stop it.
+        assert_eq!(
+            autolinks("Visit <https://example.com> please."),
+            vec![("https://example.com".into(), "https://example.com".into())]
+        );
+    }
+
+    #[test]
+    fn autolink_strips_trailing_sentence_punctuation() {
+        assert_eq!(autolinks("end https://x.com.")[0].0, "https://x.com");
+        assert_eq!(autolinks("q https://x.com?")[0].0, "https://x.com");
+        assert_eq!(autolinks("(https://x.com)")[0].0, "https://x.com"); // paren stops it
+    }
+
+    #[test]
+    fn autolink_multiple_on_one_line() {
+        let a = autolinks("See https://a.com and https://b.com both.");
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[0].0, "https://a.com");
+        assert_eq!(a[1].0, "https://b.com");
+    }
+
+    #[test]
+    fn autolink_word_boundary_and_email_rejected() {
+        // No word boundary before the scheme, and bare emails are not autolinks.
+        assert_eq!(autolinks("xhttps://nope.com"), vec![]);
+        assert_eq!(autolinks("mail user@example.com now"), vec![]);
     }
 
     // ── pulldown-cmark oracle ──
