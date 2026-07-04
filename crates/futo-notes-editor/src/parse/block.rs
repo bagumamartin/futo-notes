@@ -23,7 +23,7 @@
 //! [`BlockMap::update`] rebuild the region list from those flags (an O(lines)
 //! pass over two booleans, no text access).
 
-use crate::buffer::Buffer;
+use crate::buffer::{Bias, Buffer, ChangeSet};
 use crate::parse::table;
 use std::ops::Range;
 
@@ -613,28 +613,31 @@ impl BlockMap {
     /// carry state converges with the stored carry-in — O(damage) in the
     /// common case. Falls back to a full rebuild on inconsistent inputs.
     pub fn update(&mut self, buffer: &Buffer, old_lines: Range<usize>, new_lines: Range<usize>) {
-        let old = std::mem::take(&mut self.lines);
         let total_new = buffer.len_lines();
+        let old_len = self.lines.len();
         let consistent = old_lines.start == new_lines.start
-            && old_lines.start < old.len()
-            && old_lines.end <= old.len()
+            && old_lines.start < old_len
+            && old_lines.end <= old_len
             && old_lines.end >= old_lines.start
             && new_lines.end <= total_new
             && new_lines.end >= new_lines.start
-            && old.len() - old_lines.end == total_new - new_lines.end;
+            && old_len - old_lines.end == total_new - new_lines.end;
         if !consistent {
             *self = BlockMap::build(buffer);
             return;
         }
 
-        let mut lines = Vec::with_capacity(total_new);
-        lines.extend_from_slice(&old[..old_lines.start]);
-        let mut carry = old[old_lines.start].carry_in.clone();
+        // Reclassify the damaged span, then ripple down until the running carry
+        // reconverges with a stored line's carry-in. Collect ONLY the changed
+        // lines into `repl`; the prefix and the tail are left untouched (they
+        // are spliced around, never cloned).
+        let mut repl: Vec<LineInfo> = Vec::new();
+        let mut carry = self.lines[old_lines.start].carry_in.clone();
         for l in new_lines.clone() {
             let text = buffer.line_text(l);
             let (kind, fence_role, out) = classify(&text, &carry);
             let table = table_flags(&kind, &text);
-            lines.push(LineInfo {
+            repl.push(LineInfo {
                 kind,
                 fence_role,
                 carry_in: carry,
@@ -644,15 +647,14 @@ impl BlockMap {
         }
         let mut old_ix = old_lines.end;
         let mut new_ix = new_lines.end;
-        while old_ix < old.len() {
-            if carry == old[old_ix].carry_in {
-                lines.extend_from_slice(&old[old_ix..]);
+        while old_ix < old_len {
+            if carry == self.lines[old_ix].carry_in {
                 break;
             }
             let text = buffer.line_text(new_ix);
             let (kind, fence_role, out) = classify(&text, &carry);
             let table = table_flags(&kind, &text);
-            lines.push(LineInfo {
+            repl.push(LineInfo {
                 kind,
                 fence_role,
                 carry_in: carry,
@@ -662,10 +664,22 @@ impl BlockMap {
             old_ix += 1;
             new_ix += 1;
         }
-        self.lines = lines;
-        // Table grouping needs lookahead, so the region overlay is rebuilt
-        // from the (updated) per-line flags — O(lines) over two booleans.
-        self.tables = compute_tables(&self.lines);
+        // Reclassified new-doc line span: `[new_lines.start, changed_hi)`. Only
+        // these lines can carry NEW table flags; the prefix and the tail are
+        // byte-identical LineInfos (the tail merely shifted by `delta` lines),
+        // so table regions outside this span are structurally unchanged and
+        // only their absolute indices move.
+        let changed_hi = new_ix;
+        let delta = total_new as isize - old_len as isize;
+
+        // In-place splice: the untouched prefix and tail are never cloned; the
+        // tail is memmoved once (no per-line String allocations). This is what
+        // keeps a keystroke O(damage) in allocations rather than O(doc) — the
+        // whole-`Vec` clone was the real O(doc) residual, not the block scan.
+        self.lines.splice(old_lines.start..old_ix, repl);
+
+        let old_tables = std::mem::take(&mut self.tables);
+        self.tables = self.rescan_tables(&old_tables, new_lines.start, changed_hi, delta);
 
         // The header tag block is a prefix construct: an edit strictly below
         // the line after it cannot change it.
@@ -674,6 +688,112 @@ impl BlockMap {
             self.header_tag_end =
                 futo_notes_model::extract_header_tag_block(&buffer.text()).end_offset;
         }
+    }
+
+    /// Incrementally repair the table-region overlay after `self.lines` was
+    /// reclassified over the new-doc span `[changed_lo, changed_hi)`, given
+    /// the pre-edit regions `old_tables` and the line-count `delta`.
+    ///
+    /// Table grouping needs one line of lookahead (a header row is a header
+    /// only because the NEXT line is a separator), so it can't ride the carry.
+    /// But regions are still a pure function of the per-line pipe/separator
+    /// flags, and those flags changed ONLY inside `[changed_lo, changed_hi)`
+    /// (the prefix and the shifted tail are verbatim). Every line of a table
+    /// (header, separator, body) carries `pipe` (separators contain unescaped
+    /// pipes), so a `!pipe && !separator` line is a hard region boundary. We
+    /// widen `[changed_lo, changed_hi)` outward to the nearest such boundaries
+    /// (`[lo, hi)`) — no region can straddle those — then: keep pre-edit
+    /// regions that end before `lo` verbatim, freshly scan the bounded
+    /// `[lo, hi)` window, and shift pre-edit regions that start at/after the
+    /// window's old position by `delta`. O(window + regions), never O(doc).
+    fn rescan_tables(
+        &self,
+        old_tables: &[TableRegion],
+        changed_lo: usize,
+        changed_hi: usize,
+        delta: isize,
+    ) -> Vec<TableRegion> {
+        let lines = &self.lines;
+        let member = |i: usize| lines[i].table.pipe || lines[i].table.separator;
+
+        // Widen to clean boundaries: `lines[lo-1]` and `lines[hi]` are not
+        // table-participating, so no region crosses `lo` or `hi`.
+        let mut lo = changed_lo.min(lines.len());
+        while lo > 0 && member(lo - 1) {
+            lo -= 1;
+        }
+        let mut hi = changed_hi.min(lines.len());
+        while hi < lines.len() && member(hi) {
+            hi += 1;
+        }
+
+        let mut out = Vec::new();
+        // Head: pre-edit regions fully above the window (in the untouched
+        // prefix, so their indices are unchanged). Sorted by header_line with
+        // strictly increasing last_line, so this prefix is contiguous.
+        let head_end = old_tables.partition_point(|r| r.last_line < lo);
+        out.extend_from_slice(&old_tables[..head_end]);
+
+        // Window: rescan `[lo, hi)` from scratch (bounded by the region span).
+        let mut i = lo;
+        while i + 1 < hi {
+            if lines[i].table.pipe && lines[i + 1].table.separator {
+                let mut last = i + 1;
+                while last + 1 < hi && lines[last + 1].table.pipe {
+                    last += 1;
+                }
+                out.push(TableRegion {
+                    header_line: i,
+                    last_line: last,
+                });
+                i = last + 1;
+            } else {
+                i += 1;
+            }
+        }
+
+        // Tail: pre-edit regions fully below the window, shifted by `delta`.
+        // `hi` is a clean boundary in new coords; its pre-edit line is
+        // `hi - delta`, an equally-clean boundary (the tail is verbatim), so
+        // no old region straddles it.
+        let old_hi = (hi as isize - delta) as usize;
+        let tail_start = old_tables.partition_point(|r| r.header_line < old_hi);
+        for r in &old_tables[tail_start..] {
+            out.push(TableRegion {
+                header_line: (r.header_line as isize + delta) as usize,
+                last_line: (r.last_line as isize + delta) as usize,
+            });
+        }
+        out
+    }
+
+    /// The pre-edit line span `changes` will damage, read from the buffer
+    /// state that this map currently classifies (i.e. BEFORE `buffer.apply`).
+    /// `None` for an empty change set (nothing to repair). Capture this, apply
+    /// the change to the buffer, then pass the span to [`BlockMap::update_after`].
+    ///
+    /// This is the single definition of the edit→damage mapping — the editor
+    /// wiring and the equivalence fuzz test both go through this pair so the
+    /// line math can never drift between the shipped path and its oracle.
+    pub fn pre_edit_span(buffer: &Buffer, changes: &ChangeSet) -> Option<Range<usize>> {
+        let first = changes.edits().first()?;
+        let last = changes.edits().last()?;
+        Some(buffer.byte_to_line(first.range.start)..buffer.byte_to_line(last.range.end) + 1)
+    }
+
+    /// Incrementally repair the map after `changes` were applied to `buffer`,
+    /// given the pre-edit span from [`BlockMap::pre_edit_span`] (captured on
+    /// the pre-edit buffer). Derives the post-edit span from the change set —
+    /// the bounding end maps forward through the edit — and reclassifies from
+    /// the damaged prefix down to carry convergence. O(damage) in the common
+    /// case; falls back to a full rebuild only on inconsistent inputs (via
+    /// [`BlockMap::update`]).
+    pub fn update_after(&mut self, buffer: &Buffer, changes: &ChangeSet, pre: Range<usize>) {
+        let Some(last) = changes.edits().last() else {
+            return;
+        };
+        let new_end = buffer.byte_to_line(changes.map_offset(last.range.end, Bias::After));
+        self.update(buffer, pre.clone(), pre.start..new_end + 1);
     }
 
     /// The fenced code block containing `line`, if any.
@@ -1007,6 +1127,51 @@ mod tests {
     }
 
     #[test]
+    fn update_shifts_table_region_below_a_line_inserting_edit() {
+        // A table below the edit is structurally unchanged but its absolute
+        // line indices must move by the inserted line count (scoped rescan's
+        // tail-shift path — the region is NOT rescanned, only re-indexed).
+        let mut buf = Buffer::new("top\n\n| A |\n|---|\n| 1 |\n");
+        let mut map = BlockMap::build(&buf);
+        assert_eq!(
+            map.table_region_at(2),
+            Some(TableRegion { header_line: 2, last_line: 4 })
+        );
+        // Insert two whole lines at the very top.
+        let cs = crate::buffer::ChangeSet::single(0..0, "", "x\ny\n");
+        let pre = BlockMap::pre_edit_span(&buf, &cs).unwrap();
+        buf.apply(&cs);
+        map.update_after(&buf, &cs, pre);
+        assert_matches_full_build(&map, &buf);
+        assert_eq!(
+            map.table_region_at(4),
+            Some(TableRegion { header_line: 4, last_line: 6 })
+        );
+    }
+
+    #[test]
+    fn update_keeps_table_above_an_edit_and_rescans_only_the_local_one() {
+        // Two tables; edit dissolves the SECOND (delete its separator). The
+        // first table (head, above the window) must survive untouched.
+        let mut buf =
+            Buffer::new("| A |\n|---|\n| 1 |\n\nmid\n\n| C |\n|---|\n| 3 |\n");
+        let mut map = BlockMap::build(&buf);
+        assert!(map.table_region_at(0).is_some());
+        assert!(map.table_region_at(6).is_some());
+        // Break the second separator (line 7: "|---|" → "xxx").
+        let start = buf.line_start_byte(7);
+        let end = buf.line_end_byte(7);
+        let old = buf.slice(start..end);
+        let cs = crate::buffer::ChangeSet::single(start..end, old, "xxx");
+        let pre = BlockMap::pre_edit_span(&buf, &cs).unwrap();
+        buf.apply(&cs);
+        map.update_after(&buf, &cs, pre);
+        assert_matches_full_build(&map, &buf);
+        assert!(map.table_region_at(0).is_some(), "first table survives");
+        assert!(map.table_region_at(6).is_none(), "second table dissolved");
+    }
+
+    #[test]
     fn update_converges_immediately_for_paragraph_edit() {
         let mut buf = Buffer::new("aaa\nbbb\nccc\nddd");
         let mut map = BlockMap::build(&buf);
@@ -1057,5 +1222,98 @@ mod tests {
         buf.apply(&cs);
         map.update(&buf, 0..9, 0..9); // bogus ranges
         assert_matches_full_build(&map, &buf);
+    }
+
+    /// Load-bearing equivalence oracle: a batch of random edits applied
+    /// through the shipped incremental path (`pre_edit_span` + `update_after`
+    /// — the exact mapping `MarkdownEditor::apply_to_buffer` uses) must, after
+    /// EVERY edit, produce a block map byte-identical to a from-scratch
+    /// `BlockMap::build` of the same buffer. Convergence bugs corrupt
+    /// rendering silently, so this asserts on lines, table regions, and the
+    /// header-tag prefix together. Deterministic (seeded xorshift), so a
+    /// failure reproduces exactly.
+    #[test]
+    fn update_equals_full_build_under_random_edits() {
+        struct Rng(u64);
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                let mut x = self.0;
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                self.0 = x;
+                x
+            }
+            fn below(&mut self, n: usize) -> usize {
+                if n == 0 {
+                    0
+                } else {
+                    (self.next() % n as u64) as usize
+                }
+            }
+        }
+
+        // Structurally loaded, all-ASCII alphabet: newlines (weighted) plus the
+        // chars that flip block kinds — fences, table pipes/separators,
+        // headings, lists, tasks, quotes, HRs — so edits ripple across carry
+        // boundaries. All-ASCII keeps every byte offset a char boundary.
+        const ALPHABET: &[u8] = b"\n\n #`~|-*_>0.[]x abcXY";
+
+        let seeds = [
+            "#work #todo\n\n# Heading\n\npara one\npara two\n",
+            "| A | B |\n| --- | --- |\n| 1 | 2 |\n| 3 | 4 |\n\ntail\n",
+            "```rust\nlet x = 1;\nlet y = 2;\n```\nafter fence\n",
+            "- a\n- b\n  - c\n1. one\n2. two\n> quote\n> > nested\n\n---\nBody\n---\n",
+            "plain paragraph text\nanother line\nyet another line here\n",
+            // Two tables sandwiching prose — stresses the scoped table rescan's
+            // head / window / tail partitioning as edits shift regions around.
+            "| A | B |\n| --- | --- |\n| 1 | 2 |\n\nmiddle prose line\n\n| C | D |\n| --- | --- |\n| 3 | 4 |\n| 5 | 6 |\n\nfooter\n",
+        ];
+
+        for (si, seed) in seeds.iter().enumerate() {
+            let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (si as u64).wrapping_mul(0x1_0000_0100_01B3));
+            let mut buf = Buffer::new(seed);
+            let mut map = BlockMap::build(&buf);
+            for step in 0..300 {
+                let len = buf.len_bytes();
+                let start = rng.below(len + 1);
+                let kind = rng.below(3); // 0 insert, 1 delete, 2 replace
+                let range = if kind == 0 {
+                    start..start
+                } else {
+                    start..(start + 1 + rng.below(8)).min(len)
+                };
+                let mut insert = String::new();
+                if kind != 1 {
+                    for _ in 0..1 + rng.below(6) {
+                        insert.push(ALPHABET[rng.below(ALPHABET.len())] as char);
+                    }
+                }
+                let old = buf.slice(range.clone());
+                let cs = ChangeSet::single(range.clone(), old, insert);
+
+                // Exactly the editor's edit→damage mapping.
+                let pre = BlockMap::pre_edit_span(&buf, &cs).unwrap();
+                buf.apply(&cs);
+                map.update_after(&buf, &cs, pre);
+
+                let full = BlockMap::build(&buf);
+                assert_eq!(
+                    map.lines, full.lines,
+                    "seed {si} step {step}: incremental lines diverged for doc {:?}",
+                    buf.text()
+                );
+                assert_eq!(
+                    map.tables, full.tables,
+                    "seed {si} step {step}: table regions diverged for doc {:?}",
+                    buf.text()
+                );
+                assert_eq!(
+                    map.header_tag_end, full.header_tag_end,
+                    "seed {si} step {step}: header_tag_end diverged for doc {:?}",
+                    buf.text()
+                );
+            }
+        }
     }
 }

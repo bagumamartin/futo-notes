@@ -468,6 +468,11 @@ pub(crate) enum LinkHit {
 
 pub struct MarkdownEditor {
     pub(crate) buffer: Buffer,
+    /// Cached block classification, kept in lockstep with `buffer`: every
+    /// buffer mutation routes through `apply_to_buffer`, which repairs this
+    /// map incrementally (O(damage)) instead of rebuilding the whole doc.
+    /// Wholesale swaps (`new` / `set_content`) full-build it.
+    pub(crate) blocks: BlockMap,
     history: History,
     /// Selection as byte offsets; `anchor == head` is a caret.
     pub(crate) anchor: usize,
@@ -513,8 +518,11 @@ impl EventEmitter<EditorEvent> for MarkdownEditor {}
 
 impl MarkdownEditor {
     pub fn new(content: &str, style: EditorStyle, cx: &mut Context<Self>) -> Self {
+        let buffer = Buffer::new(content);
+        let blocks = BlockMap::build(&buffer);
         MarkdownEditor {
-            buffer: Buffer::new(content),
+            buffer,
+            blocks,
             history: History::new(),
             anchor: 0,
             head: 0,
@@ -576,6 +584,7 @@ impl MarkdownEditor {
     /// Programmatic replacement: clears history, emits NO ContentChanged.
     pub fn set_content(&mut self, text: &str, cx: &mut Context<Self>) {
         self.buffer = Buffer::new(text);
+        self.blocks = BlockMap::build(&self.buffer);
         self.history.clear();
         self.anchor = 0;
         self.head = 0;
@@ -658,7 +667,7 @@ impl MarkdownEditor {
             EditSource::User => self.is_typing_run(&changes),
             _ => false,
         };
-        self.buffer.apply(&changes);
+        self.apply_to_buffer(&changes);
         self.history
             .record(&changes, sel_before, sel_after, source, join);
         self.anchor = sel_after.0;
@@ -679,6 +688,21 @@ impl MarkdownEditor {
         }
         self.after_transaction(&changes, source, cx);
         cx.notify();
+    }
+
+    /// The single choke point for mutating `self.buffer`. Applies `changes`
+    /// and repairs the cached [`BlockMap`] incrementally in O(damage): a normal
+    /// keystroke reclassifies only the damaged prefix plus the ripple down to
+    /// carry convergence, never the whole document. EVERY buffer mutation MUST
+    /// route through here (edits, undo, redo) so `self.blocks` can never drift
+    /// from the buffer — wholesale swaps go through `new` / `set_content`,
+    /// which full-build the map instead.
+    fn apply_to_buffer(&mut self, changes: &ChangeSet) {
+        let Some(pre) = BlockMap::pre_edit_span(&self.buffer, changes) else {
+            return;
+        };
+        self.buffer.apply(changes);
+        self.blocks.update_after(&self.buffer, changes, pre);
     }
 
     /// Post-transaction hooks: keep popup anchors mapped, run the popup
@@ -1080,8 +1104,7 @@ impl MarkdownEditor {
     /// Byte range `[from, to)` of the table region whose header is
     /// `header_line`, or `None` if no such region exists (dissolved).
     pub(crate) fn table_region_bytes(&self, header_line: usize) -> Option<(usize, usize)> {
-        let blocks = BlockMap::build(&self.buffer);
-        let region = blocks.table_region_at(header_line)?;
+        let region = self.blocks.table_region_at(header_line)?;
         if region.header_line != header_line {
             return None;
         }
@@ -1602,10 +1625,10 @@ impl MarkdownEditor {
             .wrap_width
             .map(f32::from)
             .unwrap_or(f32::INFINITY);
-        let blocks = BlockMap::build(&self.buffer);
         let reveal = self.reveal_state(self.focus_handle.is_focused(window));
         let note_ids = self.notes.all_note_ids();
-        let map = DisplayMap::decorated(&self.buffer, &layout, wrap, &blocks, reveal, &note_ids);
+        let map =
+            DisplayMap::decorated(&self.buffer, &layout, wrap, &self.blocks, reveal, &note_ids);
         f(&map)
     }
 
@@ -1817,9 +1840,8 @@ impl MarkdownEditor {
         // List continuation runs before the plain newline (listContinuation.ts
         // handleEnter): continue list/quote items, clear empty items, escape
         // hatch past a closing fence, strip stray leading spaces.
-        let blocks = BlockMap::build(&self.buffer);
         if let Some(edit) =
-            list_continuation::handle_enter(&self.buffer, &blocks, (self.anchor, self.head))
+            list_continuation::handle_enter(&self.buffer, &self.blocks, (self.anchor, self.head))
         {
             self.apply_edit(edit.changes, edit.sel_after, EditSource::User, cx);
             return;
@@ -1836,7 +1858,7 @@ impl MarkdownEditor {
         }
         if let Some((steps, sel)) = self.history.undo() {
             for cs in &steps {
-                self.buffer.apply(cs);
+                self.apply_to_buffer(cs);
             }
             self.anchor = sel.0.min(self.buffer.len_bytes());
             self.head = sel.1.min(self.buffer.len_bytes());
@@ -1854,7 +1876,7 @@ impl MarkdownEditor {
         }
         if let Some((steps, sel)) = self.history.redo() {
             for cs in &steps {
-                self.buffer.apply(cs);
+                self.apply_to_buffer(cs);
             }
             self.anchor = sel.0.min(self.buffer.len_bytes());
             self.head = sel.1.min(self.buffer.len_bytes());
@@ -2365,8 +2387,7 @@ impl MarkdownEditor {
         if !self.focus_handle.is_focused(window) {
             return None;
         }
-        let blocks = BlockMap::build(&self.buffer);
-        if !toolbar_should_show(&self.buffer, &blocks, (self.anchor, self.head)) {
+        if !toolbar_should_show(&self.buffer, &self.blocks, (self.anchor, self.head)) {
             return None;
         }
         let (start, _) = self.ordered_selection();

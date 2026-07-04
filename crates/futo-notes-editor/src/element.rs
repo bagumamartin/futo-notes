@@ -25,7 +25,6 @@ use crate::display::map::{compose_display, compose_display_with};
 use crate::display::wrap::TextLayout;
 use crate::display::{DisplayLine, MapBias};
 use crate::editor::{EditorStyle, FrameLayout, FrameLine, LinkHit, MarkdownEditor, TableCellBox, TableEdit};
-use crate::parse::block::BlockMap;
 use crate::parse::inline::{parse_inline, InlineKind};
 use crate::parse::table::{Align, ParsedTable};
 
@@ -719,7 +718,7 @@ impl Element for EditorElement {
         let (sel_start, sel_end) = editor.ordered_selection();
         let focused = editor.focus_handle.is_focused(window);
 
-        let blocks = BlockMap::build(&editor.buffer);
+        let blocks = &editor.blocks;
         let reveal: RevealState = editor.reveal_state(focused);
         let note_ids = editor.notes.all_note_ids();
 
@@ -741,7 +740,7 @@ impl Element for EditorElement {
 
             let visible = y + est_height > scroll_top && y < scroll_top + viewport;
             if visible {
-                let decor = line_decorations(&editor.buffer, &blocks, doc_line, &reveal, &note_ids);
+                let decor = line_decorations(&editor.buffer, blocks, doc_line, &reveal, &note_ids);
 
                 // ── Block widget lines (HR / table / block image) ──
                 if let Some(role) = decor.block {

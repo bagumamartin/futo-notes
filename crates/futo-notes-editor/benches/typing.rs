@@ -4,9 +4,11 @@
 //! This is the headless path (no gpui shaping — `MonoLayout` stands in for the
 //! real text system; the `gpui_smoke` tier validates the fake against real
 //! shaping). Per keystroke it does the work the entity does on every input:
-//! a rope edit, a whole-doc block reclassify, then decorate + wrap the visible
-//! window around the caret. The `#[test]` guard for CI lives in
-//! `tests/typing_bench.rs`; this harness PRINTS p50/p95 and asserts nothing.
+//! a rope edit, an INCREMENTAL block reclassify (`BlockMap::update_after` —
+//! the same O(damage) path `MarkdownEditor::apply_to_buffer` runs), then
+//! decorate + wrap the visible window around the caret. The `#[test]` guard
+//! for CI lives in `tests/typing_bench.rs`; this harness PRINTS p50/p95 and
+//! asserts nothing.
 
 use std::time::{Duration, Instant};
 
@@ -64,16 +66,20 @@ Another padding paragraph so each repeated block spans many lines of realistic c
     doc
 }
 
-/// One keystroke's full latency: insert a char, rebuild the block map
-/// (whole-doc damage-recompute), then decorate + wrap the visible window.
-fn keystroke_step(buffer: &mut Buffer, at: usize) {
-    buffer.apply(&ChangeSet::single(at..at, "", "x"));
-    let blocks = BlockMap::build(buffer);
+/// One keystroke's full latency: insert a char, repair the block map
+/// INCREMENTALLY (O(damage), not a whole-doc rebuild), then decorate + wrap
+/// the visible window. `blocks` persists across keystrokes exactly as it does
+/// on the editor entity.
+fn keystroke_step(buffer: &mut Buffer, blocks: &mut BlockMap, at: usize) {
+    let cs = ChangeSet::single(at..at, "", "x");
+    let pre = BlockMap::pre_edit_span(buffer, &cs).unwrap();
+    buffer.apply(&cs);
+    blocks.update_after(buffer, &cs, pre);
     let caret_line = buffer.byte_to_line(at);
     let reveal = RevealState::caret(at);
     let note_ids: Vec<String> = Vec::new();
     let layout = MonoLayout;
-    let map = DisplayMap::decorated(buffer, &layout, 80.0, &blocks, reveal, &note_ids);
+    let map = DisplayMap::decorated(buffer, &layout, 80.0, blocks, reveal, &note_ids);
     let last_line = map.line_count().saturating_sub(1);
     let first = caret_line.saturating_sub(VIEWPORT_MARGIN);
     let last = (caret_line + VIEWPORT_MARGIN).min(last_line);
@@ -95,11 +101,12 @@ fn bench_typing(c: &mut Criterion) {
 
     // p50/p95 print (assert nothing) — the deliverable's headline numbers.
     let mut buffer = Buffer::new(&doc);
+    let mut blocks = BlockMap::build(&buffer);
     let mut samples: Vec<Duration> = Vec::with_capacity(KEYSTROKES);
     for i in 0..KEYSTROKES {
         let at = varied_offset(&buffer, i);
         let start = Instant::now();
-        keystroke_step(&mut buffer, at);
+        keystroke_step(&mut buffer, &mut blocks, at);
         samples.push(start.elapsed());
     }
     samples.sort_unstable();
@@ -115,10 +122,11 @@ fn bench_typing(c: &mut Criterion) {
 
     c.bench_function("keystroke_edit_decorate_500kb", |b| {
         let mut buffer = Buffer::new(&doc);
+        let mut blocks = BlockMap::build(&buffer);
         let mut i = 0usize;
         b.iter(|| {
             let at = varied_offset(&buffer, i);
-            keystroke_step(black_box(&mut buffer), at);
+            keystroke_step(black_box(&mut buffer), &mut blocks, at);
             i += 1;
         });
     });
