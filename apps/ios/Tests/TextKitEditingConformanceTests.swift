@@ -94,7 +94,7 @@ private func moveCommand(named name: String) -> MoveCommand? {
 /// every line — the same comparison the render-only suite makes, extracted
 /// so the cursor/movement/property suites reuse it. Any diff = adapter bug.
 @MainActor
-private func expectDumpMatchesOracle(
+func expectDumpMatchesOracle(
     dump: [LineSemantics], oracle: EditorEngine, markdown: String, context: String
 ) {
     let lineCount = Int(oracle.lineCount())
@@ -114,9 +114,10 @@ private func expectDumpMatchesOracle(
     }
 }
 
-/// Build a core with the REAL adapter machinery, off-screen.
+/// Build a core with the REAL adapter machinery, off-screen. Shared with
+/// the P4 command suite (TextKitCommandConformanceTests).
 @MainActor
-private func makeCore(content: String) -> TextKitEditorCore {
+func makeCore(content: String) -> TextKitEditorCore {
     let core = TextKitEditorCore()
     core.textView.frame = CGRect(x: 0, y: 0, width: 390, height: 844)
     core.setContent(content)
@@ -130,7 +131,7 @@ private func makeCore(content: String) -> TextKitEditorCore {
 /// — it is documented idempotent (re-setting the same selection restyles the
 /// same lines to the same values), so a double dispatch is harmless.
 @MainActor
-private func setSelectionThroughRealPath(_ core: TextKitEditorCore, _ range: NSRange) {
+func setSelectionThroughRealPath(_ core: TextKitEditorCore, _ range: NSRange) {
     core.textView.selectedRange = range
     core.handleSelectionChanged()
 }

@@ -55,6 +55,10 @@ extension NSAttributedString.Key {
     static let futoConcealed = NSAttributedString.Key("futo.concealed")
     /// `String` widget kind name at this source range (see `widgetKindName`).
     static let futoWidget = NSAttributedString.Key("futo.widget")
+    /// `String` raw wikilink target (the engine span's `data-wikilink` attr),
+    /// stamped on RESOLVED wikilink text so the tap hit-test can navigate
+    /// (P4). Broken wikilinks are never stamped — they must not navigate.
+    static let futoWikilinkTarget = NSAttributedString.Key("futo.wikilinkTarget")
 }
 
 // ── Semantic naming (shared by the style pass, the dump, and the harness) ──
@@ -297,8 +301,23 @@ final class TextKitEditorCore: NSObject {
     /// (never for programmatic setContent/resync — the guard lives in the
     /// storage delegate, so the shell's data-loss checks are belt only).
     var onChange: ((String) -> Void)?
-    /// P4: resolved-wikilink tap.
+    /// P4: resolved-wikilink tap — receives the RESOLVED note id.
     var onOpenNote: ((String) -> Void)?
+
+    // ── P4 command/toolbar state ──
+
+    /// Reactive inputs for the shared toolbar (EditorActionSink). The image
+    /// items are hidden: image insertion is OUT of the POC scope (plan §4 —
+    /// the EditorImages plumbing stays webview-only).
+    let toolbarState = EditorToolbarState(showsImageItems: false)
+    /// Whether the ENGINE currently holds focus/reveal state (any
+    /// handleSelectionChanged since the last blur/reload). applyPlan echoes
+    /// its post-plan selection into the engine only while focused, so a
+    /// keyboard-down checkbox tap can never focus the engine and leave a
+    /// permanent reveal behind.
+    private var engineFocused = false
+    /// Last note-id universe pushed (dedupe + re-apply on engine rebuild).
+    private var currentNoteIds: [String]?
 
     override init() {
         // TextKit 2 explicitly (plan D5): the designated TextKit 2 UITextView
@@ -315,6 +334,19 @@ final class TextKitEditorCore: NSObject {
         super.init()
         textView.delegate = self
         storage.delegate = self
+        // P4: the shared toolbar (EditorActionSink seam) docks as the text
+        // view's inputAccessoryView — a DIRECT assignment. (The WKWebView
+        // host needed a runtime-subclass swizzle for the same thing;
+        // UITextView exposes the property.)
+        textView.inputAccessoryView = makeToolbarAccessory()
+        // P4: wikilink taps. Recognizes alongside the text view's own
+        // gestures (delegate conformance below) so caret placement is
+        // untouched; the handler only navigates when the tap lands on
+        // concealed, RESOLVED wikilink text.
+        let tap = UITapGestureRecognizer(
+            target: self, action: #selector(handleEditorTap(_:)))
+        tap.delegate = self
+        textView.addGestureRecognizer(tap)
         assert(
             textView.textLayoutManager != nil,
             "TextKit 2 downgraded to TextKit 1 — some code touched a TextKit 1 API (plan D5)")
@@ -353,6 +385,11 @@ final class TextKitEditorCore: NSObject {
         pendingDamage = []
         let engine = EditorEngine(markdown: markdown)
         self.engine = engine
+        engineFocused = false
+        // Fresh engine starts with no note universe — re-inject the current
+        // one so wikilinks resolve broken-vs-live (full damage is fine: the
+        // full initial style pass below covers it).
+        if let ids = currentNoteIds { _ = engine.setNoteIds(ids: ids) }
         isProgrammaticMutation = true
         storage.setAttributedString(NSAttributedString(string: markdown))
         isProgrammaticMutation = false
@@ -441,6 +478,8 @@ final class TextKitEditorCore: NSObject {
         pendingDamage = []
         let fresh = EditorEngine(markdown: snapshot)
         engine = fresh
+        if let ids = currentNoteIds { _ = fresh.setNoteIds(ids: ids) }
+        engineFocused = textView.isFirstResponder
         if textView.isFirstResponder {
             let sel = textView.selectedRange
             _ = fresh.setSelection(
@@ -458,8 +497,16 @@ final class TextKitEditorCore: NSObject {
         let sel = textView.selectedRange
         let damage = engine.setSelection(
             anchor: UInt64(sel.location), head: UInt64(sel.location + sel.length))
+        engineFocused = true
         queueDamage(damage)
         flushPendingDamage()  // no-ops while composing (IME reveal churn guard)
+        // P4: cursorContext → toolbar state (Indent/Outdent visibility on
+        // list lines — same feed the webview host gets over the bridge).
+        // Guarded assignment: @Published would notify on every caret move.
+        let onListLine = engine.cursorContext().onListLine
+        if toolbarState.onListLine != onListLine {
+            toolbarState.onListLine = onListLine
+        }
     }
 
     /// Replay one engine motion (fixture semantics: sticky-goal visual rows
@@ -476,6 +523,211 @@ final class TextKitEditorCore: NSObject {
         suppressSelectionEcho = false
         queueDamage(damage)
         flushPendingDamage()
+    }
+
+    // ══════════════════════════════════════════════════════════════════════
+    //  P4 — commands (plan D1 "commands invert the flow", D2, D6)
+    // ══════════════════════════════════════════════════════════════════════
+
+    /// Push the vault's note ids for wikilink resolution (broken-vs-live
+    /// styling + tap targets). Deduped; survives engine rebuilds
+    /// (setContent/resync re-inject). Full damage is expected — the engine
+    /// reports every line (call on note load / vault change, not per edit).
+    func setNoteIds(_ ids: [String]) {
+        guard ids != currentNoteIds else { return }
+        currentNoteIds = ids
+        guard let engine else { return }
+        queueDamage(engine.setNoteIds(ids: ids))
+        flushPendingDamage()
+    }
+
+    /// The manifest `.exec` id → engine command mapping. One line per
+    /// toolbar id; the semantics live entirely in the engine (commands.rs).
+    static func editorCommand(forExecId id: String) -> EditorCommand? {
+        switch id {
+        case "bold": return .bold
+        case "italic": return .italic
+        case "strikethrough": return .strikethrough
+        case "heading": return .heading
+        case "quote": return .quote
+        case "bullet-list": return .bulletList
+        case "ordered-list": return .orderedList
+        case "task-list": return .taskList
+        case "indent": return .indent
+        case "outdent": return .outdent
+        default: return nil
+        }
+    }
+
+    /// Compute the engine's edit plan for `cmd` and apply it through the
+    /// storage (plan D1: the engine computes, the platform applies).
+    func applyCommand(_ cmd: EditorCommand) {
+        guard let engine else { return }
+        applyPlan(engine.command(cmd: cmd))
+    }
+
+    /// Checkbox widget tap (the gesture handler calls this with the
+    /// overlay's document line): flips the line's first `[ ]`/`[x]`.
+    func toggleCheckbox(line: Int) {
+        applyCommand(.toggleCheckbox(line: UInt32(line)))
+    }
+
+    /// Apply one engine [`EditPlan`]: replacements go through
+    /// `storage.replaceCharacters` WITHOUT the programmatic-mutation flag —
+    /// the storage-delegate echo is exactly how the mirror syncs (and how
+    /// onChange fires), same as any user edit. An inverse plan is registered
+    /// with the text view's UndoManager (plan D2: platform-owned undo;
+    /// direct storage mutations bypass UIKit's own undo recording, so the
+    /// registration is explicit — undo/redo replay through this same path,
+    /// keeping the mirror hash-equal by construction).
+    private func applyPlan(_ plan: EditPlan) {
+        applyEdits(plan.replacements, selection: plan.selection)
+    }
+
+    private func applyEdits(_ replacements: [Replacement], selection: Utf16Range) {
+        guard !replacements.isEmpty else { return }
+        let storage = self.storage
+        let text = storage.string as NSString
+
+        // Inverse plan (for undo): pre-edit replacements are ascending and
+        // non-overlapping, so each lands at (its start + the length delta of
+        // everything before it) post-edit, holding the new text; restoring
+        // means putting the captured original back at that range.
+        let preSelection = textView.selectedRange
+        var inverse: [Replacement] = []
+        var shift = 0
+        for r in replacements {
+            let oldRange = NSRange(
+                location: Int(r.start), length: Int(r.end) - Int(r.start))
+            let newLength = (r.text as NSString).length
+            inverse.append(
+                Replacement(
+                    start: UInt64(Int(r.start) + shift),
+                    end: UInt64(Int(r.start) + shift + newLength),
+                    text: text.substring(with: oldRange)))
+            shift += newLength - oldRange.length
+        }
+        textView.undoManager?.registerUndo(withTarget: self) { core in
+            core.applyEdits(
+                inverse,
+                selection: Utf16Range(
+                    start: UInt64(preSelection.location),
+                    end: UInt64(preSelection.location + preSelection.length)))
+        }
+
+        // Back-to-front so earlier (pre-edit) offsets stay valid. Each
+        // replaceCharacters echoes through the storage delegate → mirror.
+        for r in replacements.reversed() {
+            storage.replaceCharacters(
+                in: NSRange(location: Int(r.start), length: Int(r.end) - Int(r.start)),
+                with: r.text)
+        }
+
+        // Let UIKit's post-edit selection correction run NOW (it is applied
+        // during layout after direct storage mutations — left pending, it
+        // would stomp the plan selection set below on the next layout pass).
+        textView.layoutIfNeeded()
+
+        // Post-plan selection. The delegate echo is suppressed; the engine
+        // is synced explicitly below only while it holds focus, so a
+        // keyboard-down command (checkbox tap) never focuses/reveals.
+        suppressSelectionEcho = true
+        textView.selectedRange = NSRange(
+            location: Int(selection.start),
+            length: Int(selection.end) - Int(selection.start))
+        suppressSelectionEcho = false
+        if textView.isFirstResponder || engineFocused { handleSelectionChanged() }
+        flushPendingDamage()
+    }
+
+    /// Resolved-wikilink activation: resolve `target` through the engine
+    /// (the canonical model rule over the injected note ids) and hand the
+    /// note id to the shell. Broken/ambiguous targets do nothing (spec
+    /// editor.md — on mobile only a RESOLVED link navigates).
+    func openWikilink(target: String) {
+        guard let engine, let id = engine.resolveWikilink(target: target) else { return }
+        onOpenNote?(id)
+    }
+
+    // ── Tap routing (P4) ──
+    // The tap intent is captured at touch-BEGIN (gestureRecognizer(_:
+    // shouldReceive:)) and executed at tap recognition. Two reasons this is
+    // not a plain per-overlay recognizer:
+    //  1. Subview recognizers LOSE to an editable UITextView's own text-
+    //     interaction gesture cluster (observed live in P4: the overlay
+    //     recognizer never fired) — so hit-testing rides the editor-level
+    //     recognizer, which recognizes simultaneously.
+    //  2. The text interaction's caret move triggers a reveal restyle of
+    //     the tapped line (widgets/conceals may vanish) in the SAME touch —
+    //     hit-testing at recognition time would race it, so the decision is
+    //     made against the PRE-tap state.
+
+    /// Intent captured at touch-begin; executed when the tap recognizes.
+    private var pendingTapAction: (() -> Void)?
+
+    @objc private func handleEditorTap(_ recognizer: UITapGestureRecognizer) {
+        guard recognizer.state == .ended else { return }
+        let action = pendingTapAction
+        pendingTapAction = nil
+        action?()
+    }
+
+    /// Resolve what a tap at `point` (text-view coordinates) activates:
+    /// a checkbox/wikilink-display widget overlay, concealed resolved-
+    /// wikilink text, or nothing. Internal so the layer-2 harness can
+    /// exercise the geometry hit-test.
+    func tapAction(at point: CGPoint) -> (() -> Void)? {
+        overlayTapAction(at: point) ?? wikilinkTapAction(at: point)
+    }
+
+    /// Hit-test the widget overlay views (with a small slop — the glyphs
+    /// are ~22pt). `view.tag` indexes into the line's `widgetsByLine` entry
+    /// (stamped in `buildOverlays`).
+    private func overlayTapAction(at point: CGPoint) -> (() -> Void)? {
+        for (line, views) in overlaysByLine {
+            guard let widgets = widgetsByLine[line] else { continue }
+            for view in views {
+                guard view.frame.insetBy(dx: -8, dy: -8).contains(point),
+                    view.tag >= 0, view.tag < widgets.count
+                else { continue }
+                switch widgets[view.tag].kind {
+                case .checkbox:
+                    return { [weak self] in self?.toggleCheckbox(line: line) }
+                case .wikilinkDisplay(_, let target, let broken) where !broken:
+                    return { [weak self] in self?.openWikilink(target: target) }
+                default:
+                    continue
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Concealed resolved-wikilink text (display == title, so no widget —
+    /// just the stamped span). Navigates only when the link is CONCEALED
+    /// (its `[[` marker hidden): a revealed link is being edited, so the
+    /// tap falls through to normal caret placement.
+    private func wikilinkTapAction(at point: CGPoint) -> (() -> Void)? {
+        guard let position = textView.closestPosition(to: point) else { return nil }
+        let offset = textView.offset(from: textView.beginningOfDocument, to: position)
+        let storage = self.storage
+        // The closest position may sit just past the tapped glyph — check
+        // the character on each side of the caret position.
+        for index in [offset, offset - 1] where index >= 0 && index < storage.length {
+            var effective = NSRange(location: 0, length: 0)
+            guard
+                let target = storage.attribute(
+                    .futoWikilinkTarget, at: index, effectiveRange: &effective) as? String
+            else { continue }
+            let markerIndex = effective.location - 1
+            let concealed =
+                markerIndex >= 0
+                && (storage.attribute(.futoConcealed, at: markerIndex, effectiveRange: nil)
+                    as? Bool) == true
+            guard concealed else { continue }
+            return { [weak self] in self?.openWikilink(target: target) }
+        }
+        return nil
     }
 
     // ── Damage queue ──
@@ -711,6 +963,18 @@ final class TextKitEditorCore: NSObject {
             font = EditorFont.applying(traits: traits, to: font)
             attrs[.font] = font
             attrs[.futoStyleKinds] = span.styles.map(styleKindName)
+            // P4: RESOLVED wikilinks carry their raw target (the engine
+            // span's data-wikilink attr) so the tap hit-test can navigate.
+            // Broken ones are never stamped — they must not navigate.
+            let isResolvedWikilink = span.styles.contains {
+                if case .wikilink(let broken) = $0 { return !broken }
+                return false
+            }
+            if isResolvedWikilink,
+                let target = span.attrs.first(where: { $0.key == "data-wikilink" })?.value
+            {
+                attrs[.futoWikilinkTarget] = target
+            }
             storage.addAttributes(attrs, range: range)
         }
 
@@ -798,7 +1062,7 @@ final class TextKitEditorCore: NSObject {
         let inset = textView.textContainerInset
         let lineRange = nsRange(ofLine: line)
         var views: [UIView] = []
-        for widget in widgets {
+        for (index, widget) in widgets.enumerated() {
             let docRange = NSRange(
                 location: lineRange.location + Int(widget.start),
                 length: max(0, Int(widget.end) - Int(widget.start)))
@@ -814,7 +1078,12 @@ final class TextKitEditorCore: NSObject {
             rect.origin.x += inset.left
             rect.origin.y += inset.top
             if let view = overlayView(for: widget.kind, at: rect) {
-                view.isUserInteractionEnabled = false  // taps wire up in P4
+                // NEVER interactive: a subview recognizer loses to the
+                // editable text view's own gesture cluster, so taps are
+                // hit-tested by the editor-level recognizer instead (P4 —
+                // see "Tap routing"). The tag indexes into widgetsByLine.
+                view.isUserInteractionEnabled = false
+                view.tag = index
                 textView.addSubview(view)
                 views.append(view)
             }
@@ -1028,6 +1297,29 @@ extension TextKitEditorCore: @preconcurrency NSTextStorageDelegate {
 }
 
 extension TextKitEditorCore: UITextViewDelegate {
+    /// P4 return-key intercept: a pure "\n" runs the engine's InsertNewline
+    /// plan (list/quote continuation; the engine itself falls back to a
+    /// plain newline). NEVER while marked text is active — IMEs commit
+    /// newlines through the composition, and applying a plan mid-session
+    /// would cancel/mangle it (plan §8). Multi-character replacements
+    /// (paste, autocorrect) pass through untouched.
+    func textView(
+        _ textView: UITextView, shouldChangeTextIn range: NSRange,
+        replacementText text: String
+    ) -> Bool {
+        guard text == "\n", textView.markedTextRange == nil, let engine else {
+            return true
+        }
+        // The plan is computed against the engine selection — sync it to
+        // the range UIKit is about to edit (normally the current selection).
+        queueDamage(
+            engine.setSelection(
+                anchor: UInt64(range.location), head: UInt64(range.location + range.length)))
+        engineFocused = true
+        applyCommand(.insertNewline)
+        return false
+    }
+
     func textViewDidChange(_ textView: UITextView) {
         // Same-turn flush for user edits (didProcessEditing deferred it out
         // of the processEditing window). While composing this is a no-op;
@@ -1046,8 +1338,57 @@ extension TextKitEditorCore: UITextViewDelegate {
 
     func textViewDidEndEditing(_ textView: UITextView) {
         guard let engine else { return }
+        engineFocused = false
         queueDamage(engine.blur())
         flushPendingDamage()
+    }
+}
+
+// ── EditorActionSink (P4, plan D6 / §8 Q3) ──
+// The SAME EditorToolbarView/EditorToolbarAccessory/EditorToolbarState drive
+// both editors; only the sink differs (EditorHost dispatches over the
+// bridge, this dispatches into the engine's edit plans).
+extension TextKitEditorCore: EditorActionSink {
+    func perform(_ item: ToolbarItemSpec) {
+        switch item.action {
+        case .exec:
+            guard let cmd = Self.editorCommand(forExecId: item.id) else {
+                // A new manifest exec id without an engine command = drift
+                // between toolbar.ts and EditorCommand — surface it loudly.
+                assertionFailure("unmapped toolbar exec id '\(item.id)'")
+                return
+            }
+            applyCommand(cmd)
+        case .pickImage:
+            // Image insertion is OUT of the POC scope (plan §4) — the items
+            // are hidden in native mode (showsImageItems=false), so this is
+            // unreachable unless that guard regresses.
+            break
+        case .dismiss:
+            // Drop the keyboard; textViewDidEndEditing runs engine.blur()
+            // → re-conceal restyle, same contract as the webview's blur().
+            textView.resignFirstResponder()
+        }
+    }
+}
+
+// P4 tap routing: recognize alongside the text view's own gestures so caret
+// placement/selection keep working, and capture the tap intent at
+// touch-begin — before the caret-move reveal restyles the tapped line (see
+// "Tap routing" above).
+extension TextKitEditorCore: UIGestureRecognizerDelegate {
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+    ) -> Bool {
+        true
+    }
+
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch
+    ) -> Bool {
+        pendingTapAction = tapAction(at: touch.location(in: textView))
+        return true
     }
 }
 
@@ -1090,11 +1431,15 @@ struct EditorTextKitView: UIViewRepresentable {
     let theme: String
     /// Focus + raise keyboard on open (brand-new note flow).
     var autoFocus: Bool = false
+    /// Note-id universe for wikilink resolution (broken-vs-live styling +
+    /// tap navigation) — the native equivalent of the webview's setNotes
+    /// push. Deduped inside the core.
+    var noteIds: [String] = []
     /// Content-change callback — fired for every user edit (the debounced
     /// save chain lives in NoteEditorView). Programmatic setContent /
     /// external adopts never fire it (guard in the storage delegate).
     let onChange: (String) -> Void
-    /// P4: resolved-wikilink tap. Plumbed but never fired yet.
+    /// P4: resolved-wikilink tap — receives the RESOLVED note id.
     var onOpenNote: ((String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -1104,6 +1449,7 @@ struct EditorTextKitView: UIViewRepresentable {
         core.onChange = onChange
         core.onOpenNote = onOpenNote
         core.setTheme(theme)
+        core.setNoteIds(noteIds)
         core.setContent(content)
         if autoFocus {
             // Raise the keyboard once the view is in the hierarchy.
@@ -1117,6 +1463,7 @@ struct EditorTextKitView: UIViewRepresentable {
         core.onChange = onChange
         core.onOpenNote = onOpenNote
         core.setTheme(theme)
+        core.setNoteIds(noteIds)
         // Full reload ONLY on external content change (initial disk read,
         // live-sync adopt): user edits already flowed through onChange, so
         // `content` round-trips equal to `currentContent` and no reload

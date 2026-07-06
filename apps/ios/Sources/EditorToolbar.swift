@@ -16,12 +16,47 @@ enum ToolbarMetrics {
     static let separatorHeight: CGFloat = 20
 }
 
-/// Reactive inputs the native markdown toolbar renders from. Owned by
-/// EditorHost, which updates it from bridge messages (`cursorContext`).
+/// Reactive inputs the native markdown toolbar renders from. Owned by the
+/// editor host (EditorHost updates it from bridge `cursorContext` messages;
+/// TextKitEditorCore from `engine.cursorContext()` after selection changes).
 @MainActor
 final class EditorToolbarState: ObservableObject {
     /// Cursor is on a list line — shows the Indent/Outdent items.
     @Published var onListLine = false
+    /// Whether the `.pickImage` items (camera/library) render. The webview
+    /// editor supports image insertion; the native TextKit 2 editor hides
+    /// them — image picking is OUT of the POC scope (plan §4, the
+    /// EditorImages plumbing stays webview-only). Fixed per host, so it is
+    /// an init-time constant, not @Published.
+    let showsImageItems: Bool
+
+    init(showsImageItems: Bool = true) {
+        self.showsImageItems = showsImageItems
+    }
+}
+
+/// The shared toolbar action seam (plan D6 / §8 open question 3): BOTH
+/// editor hosts — EditorHost (webview bridge) and TextKitEditorCore (native
+/// TextKit 2) — implement this, so `EditorToolbarView` /
+/// `EditorToolbarAccessory` / `EditorToolbarState` are literally shared with
+/// zero forks. The toolbar renders the generated manifest (ToolbarSpec) and
+/// hands every tap here; it owns NO editing behavior.
+@MainActor
+protocol EditorActionSink: AnyObject {
+    /// Reactive inputs the toolbar renders from (list-line visibility, …).
+    var toolbarState: EditorToolbarState { get }
+    /// Dispatch one tapped toolbar item.
+    func perform(_ item: ToolbarItemSpec)
+}
+
+extension EditorActionSink {
+    /// Build the keyboard accessory bar bound to this sink. Weak capture:
+    /// the accessory is retained by the input system, never the reverse.
+    func makeToolbarAccessory() -> EditorToolbarAccessory {
+        EditorToolbarAccessory(state: toolbarState) { [weak self] item in
+            self?.perform(item)
+        }
+    }
 }
 
 /// Native SwiftUI rendering of the shared toolbar manifest
@@ -94,7 +129,7 @@ struct EditorToolbarView: View {
                         separator
                     }
                     ForEach(group) { item in
-                        if !item.onlyOnListLine || state.onListLine {
+                        if isVisible(item) {
                             button(for: item).background(buttonEdgeReader)
                         }
                     }
@@ -138,6 +173,15 @@ struct EditorToolbarView: View {
             buttonMinXs = xs
             snapInset = Self.computeSnap(xs: xs, slot: slotWidth)
         }
+    }
+
+    /// Manifest-driven visibility: Indent/Outdent only on list lines
+    /// (cursorContext), and the image items only when the host supports
+    /// image insertion (`showsImageItems` — the native TextKit 2 editor
+    /// hides them, plan §4).
+    private func isVisible(_ item: ToolbarItemSpec) -> Bool {
+        if case .pickImage = item.action, !state.showsImageItems { return false }
+        return !item.onlyOnListLine || state.onListLine
     }
 
     /// Reports one button's resting leading-x (content space) into the shared

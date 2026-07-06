@@ -848,6 +848,17 @@ impl EditorEngine {
         }
     }
 
+    /// Resolve a wikilink target (the raw `[[...]]` text the decor's
+    /// `data-wikilink` attr / `WikilinkDisplay.target` carry) against the
+    /// injected note ids, via the canonical model rule
+    /// (`futo_notes_model::resolve_wikilink` — one definition, all apps).
+    /// `None` = broken/ambiguous: the shell must not navigate (P4 wikilink
+    /// tap; spec editor.md — on mobile only a RESOLVED link opens).
+    pub fn resolve_wikilink(&self, target: String) -> Option<String> {
+        let s = self.state.lock().unwrap();
+        futo_notes_model::resolve_wikilink(&target, &s.note_ids)
+    }
+
     /// Retune the motion layer's wrap width (columns of the deterministic
     /// mono layout). Defaults to the fixture width (40.0). Does not affect
     /// styling, so no damage is returned.
@@ -1472,6 +1483,23 @@ mod tests {
                     if display == "Roadmap" && !broken
             )),
             "resolved wikilink substitutes its unique suffix: {lr:?}"
+        );
+    }
+
+    #[test]
+    fn resolve_wikilink_uses_injected_note_ids() {
+        let eng = EditorEngine::new("[[Roadmap]]".to_string());
+        assert_eq!(eng.resolve_wikilink("Roadmap".into()), None, "no ids → broken");
+        eng.set_note_ids(vec!["Projects/Roadmap".into(), "Other/Note".into()]);
+        assert_eq!(
+            eng.resolve_wikilink("Roadmap".into()),
+            Some("Projects/Roadmap".into()),
+            "bare-leaf target resolves via the canonical model rule"
+        );
+        assert_eq!(
+            eng.resolve_wikilink("Missing".into()),
+            None,
+            "unresolvable target stays broken"
         );
     }
 

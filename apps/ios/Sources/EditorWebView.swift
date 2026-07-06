@@ -98,7 +98,9 @@ struct EditorWebView: UIViewRepresentable {
 /// Must be constructed on the main thread (WKWebView requirement). `@MainActor`
 /// because it owns UIKit/WebKit state and the message handler runs on main.
 @MainActor
-final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
+final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
+    EditorActionSink
+{
     static let shared = EditorHost()
     nonisolated static let logger = Logger(subsystem: "com.futo.notes", category: "editor-webview")
 
@@ -122,15 +124,12 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     private var generation = 0
 
     /// Reactive inputs for the NATIVE markdown toolbar (bridge v3
-    /// cursorContext drives Indent/Outdent visibility).
+    /// cursorContext drives Indent/Outdent visibility). EditorActionSink.
     let toolbarState = EditorToolbarState()
     /// The native toolbar, installed as the keyboard's inputAccessoryView via
-    /// futo_overrideInputAccessoryView. Lazy: the closure captures self.
-    private lazy var toolbarAccessory = EditorToolbarAccessory(
-        state: toolbarState
-    ) { [weak self] item in
-        self?.performToolbarAction(item)
-    }
+    /// futo_overrideInputAccessoryView. Built through the shared
+    /// EditorActionSink seam (weak self capture inside). Lazy: needs self.
+    private lazy var toolbarAccessory = makeToolbarAccessory()
 
     let webView: WKWebView
 
@@ -398,12 +397,12 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         }
     }
 
-    /// Native toolbar tap → bridge. `exec` runs the shared markdownToolbar.ts
-    /// command for the item's manifest id; pickImage opens the native picker
-    /// (same path the web toolbar's bridge message takes); dismiss blurs the
-    /// editor through the bridge so the page's focus state stays truthful
-    /// (the resulting keyboard drop hides this accessory too).
-    private func performToolbarAction(_ item: ToolbarItemSpec) {
+    /// Native toolbar tap → bridge (EditorActionSink). `exec` runs the shared
+    /// markdownToolbar.ts command for the item's manifest id; pickImage opens
+    /// the native picker (same path the web toolbar's bridge message takes);
+    /// dismiss blurs the editor through the bridge so the page's focus state
+    /// stays truthful (the resulting keyboard drop hides this accessory too).
+    func perform(_ item: ToolbarItemSpec) {
         switch item.action {
         case .exec:
             let js = "window.FutoEditor && window.FutoEditor.exec(\(jsLiteral(item.id)));"

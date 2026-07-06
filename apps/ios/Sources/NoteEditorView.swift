@@ -63,12 +63,16 @@ struct NoteEditorView: View {
         Group {
             if nativeEditorEnabled {
                 // TextKit 2 native editor POC (plan D6 runtime toggle). Same
-                // closure contract as EditorWebView; read-only in P2, so
-                // onChange/onOpenNote are plumbed but never fire yet.
+                // closure contract as EditorWebView. The note universe rides
+                // a plain prop (the core dedupes): the native editor only
+                // needs ids for wikilink resolution — the webview keeps its
+                // richer setNotes push (titles/tags for autocomplete) via
+                // pushNotesUniverse below.
                 EditorTextKitView(
                     content: content,
                     theme: theme,
                     autoFocus: autoFocus,
+                    noteIds: store.notes.map(\.id),
                     onChange: { newContent in
                         handleEditorChange(newContent)
                     },
