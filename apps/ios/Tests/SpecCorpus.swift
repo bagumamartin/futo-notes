@@ -11,6 +11,41 @@ struct SpecCursor: Decodable, Sendable {
     let ch: Int
 }
 
+/// A mid-sequence cursor assertion (`checkpoints[].after` = 1-based move
+/// index it applies after). `ch` is in CHARS (Unicode scalars — the fixture
+/// convention, `ch: 999` = clamp to line end); `vertical` needs the engine's
+/// visual-row index, which is not exposed over FFI — layer 1 (the cargo
+/// conformance harness) asserts it.
+struct SpecCheckpoint: Decodable, Sendable {
+    let after: Int
+    let line: Int
+    let ch: Int?
+    let vertical: String?
+    let visibleTextContains: String?
+    let visibleTextExcludes: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case after, line, ch, vertical
+        case visibleTextContains = "visible_text_contains"
+        case visibleTextExcludes = "visible_text_excludes"
+    }
+}
+
+/// The `expect_final` cursor assertion of a movement case.
+struct SpecFinalExpectation: Decodable, Sendable {
+    let line: Int
+    let ch: Int?
+    let vertical: String?
+    let visibleTextContains: String?
+    let visibleTextExcludes: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case line, ch, vertical
+        case visibleTextContains = "visible_text_contains"
+        case visibleTextExcludes = "visible_text_excludes"
+    }
+}
+
 struct SpecCase: Decodable, Sendable, CustomTestStringConvertible {
     /// Case directory relative to markdown-spec/cases (e.g. "01-headings").
     let category: String
@@ -19,9 +54,17 @@ struct SpecCase: Decodable, Sendable, CustomTestStringConvertible {
     /// Tri-state (exporter contract): `nil` = key absent, `.some(nil)` =
     /// literal `null` (explicitly blurred), `.some(.some)` = a position.
     let cursor: SpecCursor??
+    /// Movement-case start position (fixture chars, `ch: 999` = line end).
+    let startCursor: SpecCursor?
     /// Move spellings verbatim: "ArrowUp"/"ArrowDown"/"ArrowLeft"/
     /// "ArrowRight"/"Home"/"End".
     let moves: [String]?
+    /// Fixture precondition: the start line must wrap (≥ 2 visual rows) at
+    /// the fixture wrap width. Validated by layer 1 (needs row counts, not
+    /// exposed over FFI) — layer 2 trusts it.
+    let requireWrappedStartLine: Bool?
+    let checkpoints: [SpecCheckpoint]?
+    let expectFinal: SpecFinalExpectation?
 
     var testDescription: String { "\(category)/\(name)" }
 
@@ -32,8 +75,24 @@ struct SpecCase: Decodable, Sendable, CustomTestStringConvertible {
         return (moves ?? []).isEmpty
     }
 
+    /// Positioned-cursor scope (P3): an explicit cursor POSITION, no moves.
+    var positionedCursor: SpecCursor? {
+        guard case .some(.some(let position)) = cursor, (moves ?? []).isEmpty else {
+            return nil
+        }
+        return position
+    }
+
+    /// Movement scope (P3): a start position plus a move script.
+    var isMovementCase: Bool {
+        startCursor != nil && !(moves ?? []).isEmpty
+    }
+
     private enum CodingKeys: String, CodingKey {
-        case category, name, markdown, cursor, moves
+        case category, name, markdown, cursor, moves, checkpoints
+        case startCursor = "start_cursor"
+        case requireWrappedStartLine = "require_wrapped_start_line"
+        case expectFinal = "expect_final"
     }
 
     init(from decoder: Decoder) throws {
@@ -51,7 +110,13 @@ struct SpecCase: Decodable, Sendable, CustomTestStringConvertible {
         } else {
             cursor = nil
         }
+        startCursor = try container.decodeIfPresent(SpecCursor.self, forKey: .startCursor)
         moves = try container.decodeIfPresent([String].self, forKey: .moves)
+        requireWrappedStartLine = try container.decodeIfPresent(
+            Bool.self, forKey: .requireWrappedStartLine)
+        checkpoints = try container.decodeIfPresent([SpecCheckpoint].self, forKey: .checkpoints)
+        expectFinal = try container.decodeIfPresent(
+            SpecFinalExpectation.self, forKey: .expectFinal)
     }
 }
 

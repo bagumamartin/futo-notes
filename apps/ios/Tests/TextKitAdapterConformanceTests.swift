@@ -19,8 +19,9 @@ import UIKit
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// Plan §5 layer-2 categories. 07-tables stays out (the POC renders tables
-/// as monospace source); 12-server and 13-adversarial are out of P2 scope.
-private let renderScopeCategories: Set<String> = [
+/// as monospace source); 12-server and 13-adversarial are out of scope.
+/// Shared with the P3 editing harness (TextKitEditingConformanceTests).
+let renderScopeCategories: Set<String> = [
     "01-headings", "02-emphasis", "03-code", "04-links", "05-blockquotes",
     "06-lists", "08-wikilinks", "09-tags", "10-cursor-reveal",
     "11-interactions", "14-commonmark-extras",
@@ -78,7 +79,8 @@ struct TextKitAdapterConformance {
 /// produces, using the SAME naming/composition helpers the production style
 /// pass uses — so the comparison isolates exactly what the adapter adds:
 /// UTF-16 range→NSRange math, attribute application, and storage readback.
-private func expectedSemantics(render: LineRender, sourceLine: String) -> LineSemantics {
+/// Shared with the P3 editing harness (TextKitEditingConformanceTests).
+func expectedSemantics(render: LineRender, sourceLine: String) -> LineSemantics {
     let lineLength = (sourceLine as NSString).length
     func clamp(_ start: UInt32, _ end: UInt32) -> (Int, Int)? {
         let s = max(0, min(Int(start), lineLength))
