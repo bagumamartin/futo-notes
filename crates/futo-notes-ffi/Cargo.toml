@@ -28,4 +28,7 @@ futo-notes-sync = { path = "../futo-notes-sync" }
 futo-notes-core = { path = "../futo-notes-core" }
 # On-device BM25 search shared by desktop and native shells.
 futo-notes-search = { path = "../futo-notes-search" }
+# The pure editor engine layers (buffer/parse/decor/motion/commands) — gpui
+# stays OFF so this builds for iOS/Android targets (plan D3/D4).
+futo-notes-editor = { path = "../futo-notes-editor", default-features = false }
 thiserror = "1"

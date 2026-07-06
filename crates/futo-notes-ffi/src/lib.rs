@@ -31,6 +31,11 @@ fn no_pre_write(_f: &str) {}
 
 uniffi::setup_scaffolding!();
 
+/// The platform-neutral editor engine surface for the native TextKit 2 /
+/// Compose editors (plan §3 D4). See `editor.rs`.
+pub mod editor;
+pub use editor::EditorEngine;
+
 // ════════════════════════════════════════════════════════════════════════
 //  Note domain
 // ════════════════════════════════════════════════════════════════════════

@@ -612,7 +612,21 @@ impl BlockMap {
     /// damaged region, then continues down the tail only until the running
     /// carry state converges with the stored carry-in — O(damage) in the
     /// common case. Falls back to a full rebuild on inconsistent inputs.
-    pub fn update(&mut self, buffer: &Buffer, old_lines: Range<usize>, new_lines: Range<usize>) {
+    ///
+    /// Returns the NEW-doc line span whose stored per-line state changed
+    /// (reclassified lines ∪ the table-rescan window ∪ the header-tag prefix
+    /// when it moved) — the structural damage a render layer must restyle.
+    /// This is deliberately conservative (over-reporting is fine); note that
+    /// per-line DECOR can additionally depend on adjacent-line state the map
+    /// does not store (setext underlines look one line up; code-block
+    /// First/Middle/Last positions depend on region extent), so damage-based
+    /// consumers should widen by enclosing region + one line below.
+    pub fn update(
+        &mut self,
+        buffer: &Buffer,
+        old_lines: Range<usize>,
+        new_lines: Range<usize>,
+    ) -> Range<usize> {
         let total_new = buffer.len_lines();
         let old_len = self.lines.len();
         let consistent = old_lines.start == new_lines.start
@@ -624,7 +638,7 @@ impl BlockMap {
             && old_len - old_lines.end == total_new - new_lines.end;
         if !consistent {
             *self = BlockMap::build(buffer);
-            return;
+            return 0..total_new;
         }
 
         // Reclassify the damaged span, then ripple down until the running carry
@@ -679,15 +693,28 @@ impl BlockMap {
         self.lines.splice(old_lines.start..old_ix, repl);
 
         let old_tables = std::mem::take(&mut self.tables);
-        self.tables = self.rescan_tables(&old_tables, new_lines.start, changed_hi, delta);
+        let (tables, window) = self.rescan_tables(&old_tables, new_lines.start, changed_hi, delta);
+        self.tables = tables;
+
+        let mut damage_start = new_lines.start.min(window.start);
+        let mut damage_end = changed_hi.max(window.end);
 
         // The header tag block is a prefix construct: an edit strictly below
         // the line after it cannot change it.
         let guard_line = buffer.byte_to_line(self.header_tag_end.min(buffer.len_bytes()));
         if new_lines.start <= guard_line + 1 {
+            let old_end = self.header_tag_end;
             self.header_tag_end =
                 futo_notes_model::extract_header_tag_block(&buffer.text()).end_offset;
+            if self.header_tag_end != old_end {
+                // The whole (old ∪ new) prefix block re-renders.
+                let hi = buffer
+                    .byte_to_line(self.header_tag_end.max(old_end).min(buffer.len_bytes()));
+                damage_start = 0;
+                damage_end = damage_end.max(hi + 1);
+            }
         }
+        damage_start..damage_end.min(total_new)
     }
 
     /// Incrementally repair the table-region overlay after `self.lines` was
@@ -706,13 +733,16 @@ impl BlockMap {
     /// regions that end before `lo` verbatim, freshly scan the bounded
     /// `[lo, hi)` window, and shift pre-edit regions that start at/after the
     /// window's old position by `delta`. O(window + regions), never O(doc).
+    ///
+    /// Also returns the widened `[lo, hi)` window: the line span whose table
+    /// membership may have changed (feeds [`BlockMap::update`]'s damage).
     fn rescan_tables(
         &self,
         old_tables: &[TableRegion],
         changed_lo: usize,
         changed_hi: usize,
         delta: isize,
-    ) -> Vec<TableRegion> {
+    ) -> (Vec<TableRegion>, Range<usize>) {
         let lines = &self.lines;
         let member = |i: usize| lines[i].table.pipe || lines[i].table.separator;
 
@@ -764,7 +794,7 @@ impl BlockMap {
                 last_line: (r.last_line as isize + delta) as usize,
             });
         }
-        out
+        (out, lo..hi)
     }
 
     /// The pre-edit line span `changes` will damage, read from the buffer
@@ -787,13 +817,19 @@ impl BlockMap {
     /// the bounding end maps forward through the edit — and reclassifies from
     /// the damaged prefix down to carry convergence. O(damage) in the common
     /// case; falls back to a full rebuild only on inconsistent inputs (via
-    /// [`BlockMap::update`]).
-    pub fn update_after(&mut self, buffer: &Buffer, changes: &ChangeSet, pre: Range<usize>) {
+    /// [`BlockMap::update`]). Returns [`BlockMap::update`]'s structural
+    /// damage span (new-doc lines).
+    pub fn update_after(
+        &mut self,
+        buffer: &Buffer,
+        changes: &ChangeSet,
+        pre: Range<usize>,
+    ) -> Range<usize> {
         let Some(last) = changes.edits().last() else {
-            return;
+            return pre.start..pre.start;
         };
         let new_end = buffer.byte_to_line(changes.map_offset(last.range.end, Bias::After));
-        self.update(buffer, pre.clone(), pre.start..new_end + 1);
+        self.update(buffer, pre.clone(), pre.start..new_end + 1)
     }
 
     /// The fenced code block containing `line`, if any.
