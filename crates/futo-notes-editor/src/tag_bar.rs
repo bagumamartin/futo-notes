@@ -15,7 +15,9 @@
 use futo_notes_model::{extract_header_tag_block, is_valid_tag_name, normalize_tag_name};
 
 use crate::buffer::{Bias, Buffer, ChangeSet};
-use crate::commands::{Command, CommandEdit};
+#[cfg(feature = "gpui")]
+use crate::commands::Command;
+use crate::commands::CommandEdit;
 
 // ── Pure edit planning ──
 
@@ -185,16 +187,19 @@ pub fn is_creatable(all_tags: &[String], current_tags: &[String], input: &str) -
     true
 }
 
-// ── The gpui component ──
+// ── The gpui component (gpui feature only; the fns above stay pure) ──
 
+#[cfg(feature = "gpui")]
 use gpui::{
     div, prelude::*, px, App, Context, FocusHandle, Focusable, KeyDownEvent, MouseButton, Window,
 };
 
+#[cfg(feature = "gpui")]
 use crate::editor::MarkdownEditor;
 
 /// The tag bar entity. The shell mounts it above the editor:
 /// `cx.new(|cx| TagBar::new(editor.clone(), cx))`.
+#[cfg(feature = "gpui")]
 pub struct TagBar {
     editor: gpui::Entity<MarkdownEditor>,
     adding: bool,
@@ -205,8 +210,10 @@ pub struct TagBar {
     focus_handle: FocusHandle,
 }
 
+#[cfg(feature = "gpui")]
 const MAX_TAG_INPUT: usize = 50;
 
+#[cfg(feature = "gpui")]
 impl TagBar {
     pub fn new(editor: gpui::Entity<MarkdownEditor>, cx: &mut Context<Self>) -> Self {
         TagBar {
@@ -321,12 +328,14 @@ impl TagBar {
     }
 }
 
+#[cfg(feature = "gpui")]
 impl Focusable for TagBar {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
 
+#[cfg(feature = "gpui")]
 impl Render for TagBar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let style = self.editor.read(cx).style.clone();

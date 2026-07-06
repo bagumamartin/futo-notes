@@ -14,12 +14,19 @@ name = "futo_notes_editor"
 # headlessly; gpui appears only in the element/input/popup layers.
 [dependencies]
 # runtime_shaders: see apps/gpui/Cargo.toml — avoids the build-time Metal CLI.
-gpui = { version = "0.2.2", features = ["runtime_shaders"] }
+# Optional: the pure layers (buffer/parse/decor/motion/commands/headless/…)
+# compile without gpui so the engine builds for iOS targets
+# (`--no-default-features`); only the desktop render/input layers need it.
+gpui = { version = "0.2.2", features = ["runtime_shaders"], optional = true }
 ropey = "1.6"
 smallvec = "1"
 serde = { version = "1", features = ["derive"] }
 futo-notes-model = { path = "../futo-notes-model" }
 futo-notes-core = { path = "../futo-notes-core" }
+
+[features]
+default = ["gpui"]
+gpui = ["dep:gpui"]
 
 [dev-dependencies]
 serde_yaml = "0.9"
@@ -34,6 +41,12 @@ gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }
 # guard is a plain #[test] (tests/typing_bench.rs), so criterion only gates
 # `cargo bench`, never `cargo test`.
 criterion = "0.5"
+
+# Drives the real MarkdownEditor entity, which only exists with the gpui
+# feature (on by default; `--no-default-features` skips this test target).
+[[test]]
+name = "gpui_smoke"
+required-features = ["gpui"]
 
 [[bench]]
 name = "typing"
