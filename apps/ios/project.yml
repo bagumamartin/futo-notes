@@ -12,6 +12,10 @@ settings:
     CODE_SIGN_IDENTITY: ""
     SWIFT_VERSION: "5.0"
     SWIFT_STRICT_CONCURRENCY: minimal
+    # FutoNotesFfi.xcframework ships arm64-only slices (build-rust-ios.sh:
+    # aarch64-apple-ios + aarch64-apple-ios-sim), so a generic simulator
+    # destination must not try to link an x86_64 slice that doesn't exist.
+    "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
 
 targets:
   FutoNotesNative:
@@ -101,3 +105,48 @@ targets:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG FUTO_DEBUG_BUILD"
         Release:
           PRODUCT_BUNDLE_IDENTIFIER: com.futo.notes
+
+  # Swift Testing unit tests, hosted in the app so UIKit views instantiate
+  # (MODERNIZATION_PLAN.md workstream D; the layer-2 TextKit 2 adapter
+  # conformance harness lives here — docs/plan/ios-textkit2-editor-poc.md §6).
+  # The bundled spec corpus (Tests/Resources/spec-cases.json) is generated —
+  # regenerate with `just ios-spec-cases` when markdown-spec/cases/** change.
+  FutoNotesNativeTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Tests
+        excludes:
+          - "Resources/**"
+      - path: Tests/Resources
+        buildPhase: resources
+    dependencies:
+      - target: FutoNotesNative
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.futo.notes.dev.tests
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/FutoNotesNative.app/FutoNotesNative"
+        BUNDLE_LOADER: "$(TEST_HOST)"
+
+# Explicit scheme so `xcodebuild test -scheme FutoNotesNative` runs the unit
+# tests (xcodegen's auto-scheme for the app target has no test action).
+schemes:
+  FutoNotesNative:
+    build:
+      targets:
+        FutoNotesNative: all
+        FutoNotesNativeTests: [test]
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - FutoNotesNativeTests
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

@@ -1,0 +1,4108 @@
+{
+  "cases": [
+    {
+      "category": "01-headings",
+      "name": "all-heading-levels",
+      "complexity": 30,
+      "markdown": "# H1\n## H2\n### H3\n#### H4\n##### H5\n###### H6",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h1",
+            "count": 1
+          },
+          {
+            "class": "cm-md-h2",
+            "count": 1
+          },
+          {
+            "class": "cm-md-h3",
+            "count": 1
+          },
+          {
+            "class": "cm-md-h4",
+            "count": 1
+          },
+          {
+            "class": "cm-md-h5",
+            "count": 1
+          },
+          {
+            "class": "cm-md-h6",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "01-headings",
+      "name": "h1-basic",
+      "complexity": 10,
+      "markdown": "# Hello World",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h1",
+            "text": "Hello World",
+            "attrs": {
+              "data-heading-level": "1"
+            }
+          }
+        ],
+        "visible_text": "Hello World"
+      }
+    },
+    {
+      "category": "01-headings",
+      "name": "h1-cursor-reveal",
+      "complexity": 20,
+      "markdown": "# Heading One",
+      "cursor": {
+        "line": 0,
+        "ch": 5
+      },
+      "expect": {
+        "visible_text_contains": "# Heading One"
+      }
+    },
+    {
+      "category": "01-headings",
+      "name": "h2-basic",
+      "complexity": 10,
+      "markdown": "## Second Level",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h2",
+            "text": "Second Level"
+          }
+        ],
+        "visible_text": "Second Level"
+      }
+    },
+    {
+      "category": "01-headings",
+      "name": "h3-basic",
+      "complexity": 10,
+      "markdown": "### Third Level",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h3",
+            "text": "Third Level"
+          }
+        ],
+        "visible_text": "Third Level"
+      }
+    },
+    {
+      "category": "01-headings",
+      "name": "h4-basic",
+      "complexity": 10,
+      "markdown": "#### Fourth Level",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h4",
+            "text": "Fourth Level"
+          }
+        ]
+      }
+    },
+    {
+      "category": "01-headings",
+      "name": "h5-basic",
+      "complexity": 10,
+      "markdown": "##### Fifth Level",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h5",
+            "text": "Fifth Level"
+          }
+        ]
+      }
+    },
+    {
+      "category": "01-headings",
+      "name": "h6-basic",
+      "complexity": 10,
+      "markdown": "###### Sixth Level",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h6",
+            "text": "Sixth Level"
+          }
+        ]
+      }
+    },
+    {
+      "category": "01-headings",
+      "name": "heading-multiple-on-cursor-line",
+      "complexity": 40,
+      "markdown": "# First\n## Second\n### Third",
+      "cursor": {
+        "line": 1,
+        "ch": 3
+      },
+      "expect": {
+        "visible_text_contains": "## Second",
+        "visible_text_excludes": "# First"
+      }
+    },
+    {
+      "category": "01-headings",
+      "name": "heading-no-space",
+      "complexity": 40,
+      "markdown": "#NoSpace",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h1",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "01-headings",
+      "name": "heading-with-emphasis",
+      "complexity": 60,
+      "markdown": "## Heading with **bold** inside",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h2"
+          },
+          {
+            "class": "cm-md-strong",
+            "text": "bold"
+          }
+        ],
+        "visible_text": "Heading with bold inside"
+      }
+    },
+    {
+      "category": "01-headings",
+      "name": "heading-with-inline-code",
+      "complexity": 60,
+      "markdown": "### Heading with `code` inside",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h3"
+          },
+          {
+            "class": "cm-md-code"
+          }
+        ]
+      }
+    },
+    {
+      "category": "01-headings",
+      "name": "heading-with-wikilink",
+      "complexity": 70,
+      "markdown": "## See [[my note]] for details",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h2"
+          },
+          {
+            "class": "cm-md-wikilink",
+            "text": "my note"
+          }
+        ],
+        "visible_text": "See my note for details"
+      }
+    },
+    {
+      "category": "02-emphasis",
+      "name": "adjacent-emphasis",
+      "complexity": 50,
+      "markdown": "*first* and *second*",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-emphasis",
+            "count": 2
+          }
+        ],
+        "visible_text": "first and second"
+      }
+    },
+    {
+      "category": "02-emphasis",
+      "name": "bold-basic",
+      "complexity": 10,
+      "markdown": "This is **bold text** here.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-strong",
+            "text": "bold text"
+          }
+        ],
+        "visible_text": "This is bold text here."
+      }
+    },
+    {
+      "category": "02-emphasis",
+      "name": "bold-cursor-reveal",
+      "complexity": 20,
+      "markdown": "This is **bold text** here.",
+      "cursor": {
+        "line": 0,
+        "ch": 14
+      },
+      "expect": {
+        "visible_text_contains": "**bold text**"
+      }
+    },
+    {
+      "category": "02-emphasis",
+      "name": "bold-inside-italic",
+      "complexity": 40,
+      "markdown": "*italic **bold-italic** italic*",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-emphasis"
+          },
+          {
+            "class": "cm-md-strong"
+          }
+        ]
+      }
+    },
+    {
+      "category": "02-emphasis",
+      "name": "bold-italic-basic",
+      "complexity": 20,
+      "markdown": "This is ***bold italic*** here.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-emphasis"
+          },
+          {
+            "class": "cm-md-strong"
+          }
+        ],
+        "visible_text": "This is bold italic here."
+      }
+    },
+    {
+      "category": "02-emphasis",
+      "name": "emphasis-with-punctuation",
+      "complexity": 50,
+      "markdown": "A *word*, another **word**.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-emphasis",
+            "text": "word"
+          },
+          {
+            "class": "cm-md-strong",
+            "text": "word"
+          }
+        ]
+      }
+    },
+    {
+      "category": "02-emphasis",
+      "name": "italic-basic",
+      "complexity": 10,
+      "markdown": "This is *italic text* here.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-emphasis",
+            "text": "italic text"
+          }
+        ],
+        "visible_text": "This is italic text here."
+      }
+    },
+    {
+      "category": "02-emphasis",
+      "name": "italic-cursor-reveal",
+      "complexity": 20,
+      "markdown": "This is *italic text* here.",
+      "cursor": {
+        "line": 0,
+        "ch": 12
+      },
+      "expect": {
+        "visible_text_contains": "*italic text*"
+      }
+    },
+    {
+      "category": "02-emphasis",
+      "name": "italic-inside-bold",
+      "complexity": 40,
+      "markdown": "**bold *bold-italic* bold**",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-strong"
+          },
+          {
+            "class": "cm-md-emphasis"
+          }
+        ]
+      }
+    },
+    {
+      "category": "02-emphasis",
+      "name": "strikethrough-basic",
+      "complexity": 10,
+      "markdown": "This is ~~strikethrough~~ text.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-strikethrough",
+            "text": "strikethrough"
+          }
+        ],
+        "visible_text": "This is strikethrough text."
+      }
+    },
+    {
+      "category": "02-emphasis",
+      "name": "strikethrough-cursor-reveal",
+      "complexity": 20,
+      "markdown": "This is ~~struck~~ text.",
+      "cursor": {
+        "line": 0,
+        "ch": 12
+      },
+      "expect": {
+        "visible_text_contains": "~~struck~~"
+      }
+    },
+    {
+      "category": "02-emphasis",
+      "name": "strikethrough-with-bold",
+      "complexity": 60,
+      "markdown": "~~strikethrough with **bold** inside~~",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-strikethrough"
+          },
+          {
+            "class": "cm-md-strong",
+            "text": "bold"
+          }
+        ]
+      }
+    },
+    {
+      "category": "03-code",
+      "name": "fenced-code-basic",
+      "complexity": 15,
+      "markdown": "```\nhello world\n```",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-code-block",
+            "count": 3
+          },
+          {
+            "class": "cm-md-code-block-single",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "03-code",
+      "name": "fenced-code-ruby",
+      "complexity": 20,
+      "markdown": "```ruby\nrequire 'redcarpet'\nmarkdown = Redcarpet.new(\"Hello World!\")\nputs markdown.to_html\n```",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-code-block",
+            "count": 5
+          }
+        ],
+        "visible_text": "Ruby\nrequire 'redcarpet'\nmarkdown = Redcarpet.new(\"Hello World!\")\nputs markdown.to_html\n"
+      }
+    },
+    {
+      "category": "03-code",
+      "name": "fenced-code-tag-not-decorated",
+      "complexity": 70,
+      "markdown": "```\nThis #should not be styled as a tag\n```",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-tag",
+            "count": 0
+          }
+        ],
+        "tags": []
+      }
+    },
+    {
+      "category": "03-code",
+      "name": "fenced-code-tilde",
+      "complexity": 30,
+      "markdown": "~~~python\nprint(\"hello\")\n~~~",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-code-block",
+            "count": 3
+          }
+        ]
+      }
+    },
+    {
+      "category": "03-code",
+      "name": "fenced-code-wikilink-not-decorated",
+      "complexity": 70,
+      "markdown": "```\nThis [[should not]] be a wikilink\n```",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-wikilink",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "03-code",
+      "name": "fenced-code-with-language",
+      "complexity": 15,
+      "markdown": "```javascript\nfunction hello() {\n  console.log(\"world\");\n}\n```",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-code-block",
+            "count": 5
+          },
+          {
+            "class": "cm-md-code-block-first",
+            "count": 1
+          },
+          {
+            "class": "cm-md-code-block-last",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "03-code",
+      "name": "inline-code-adjacent",
+      "complexity": 50,
+      "markdown": "`one` and `two` and `three`",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-code",
+            "count": 3
+          }
+        ],
+        "visible_text": "one and two and three"
+      }
+    },
+    {
+      "category": "03-code",
+      "name": "inline-code-basic",
+      "complexity": 10,
+      "markdown": "Use `inline code` for snippets.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-code"
+          }
+        ],
+        "visible_text": "Use inline code for snippets."
+      }
+    },
+    {
+      "category": "03-code",
+      "name": "inline-code-cursor-reveal",
+      "complexity": 20,
+      "markdown": "Use `code` here.",
+      "cursor": {
+        "line": 0,
+        "ch": 6
+      },
+      "expect": {
+        "visible_text_contains": "`code`"
+      }
+    },
+    {
+      "category": "03-code",
+      "name": "inline-code-double-backtick",
+      "complexity": 40,
+      "markdown": "Use ``backticks ` inside code`` here.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-code"
+          }
+        ],
+        "visible_text": "Use backticks ` inside code here."
+      }
+    },
+    {
+      "category": "04-links",
+      "name": "link-adjacent",
+      "complexity": 50,
+      "markdown": "[one](https://a.com) and [two](https://b.com)",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-link",
+            "text": "one"
+          }
+        ],
+        "visible_text_contains": "one"
+      }
+    },
+    {
+      "category": "04-links",
+      "name": "link-basic",
+      "complexity": 10,
+      "markdown": "Check out [example](https://example.com) here.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-link",
+            "text": "example"
+          }
+        ],
+        "visible_text": "Check out example here."
+      }
+    },
+    {
+      "category": "04-links",
+      "name": "link-cursor-reveal",
+      "complexity": 20,
+      "markdown": "Click [here](https://example.com) now.",
+      "cursor": {
+        "line": 0,
+        "ch": 9
+      },
+      "expect": {
+        "visible_text_contains": "[here](https://example.com)"
+      }
+    },
+    {
+      "category": "04-links",
+      "name": "link-with-emphasis",
+      "complexity": 60,
+      "markdown": "[**bold link**](https://example.com)",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-link"
+          },
+          {
+            "class": "cm-md-strong"
+          }
+        ]
+      }
+    },
+    {
+      "category": "04-links",
+      "name": "link-with-parens-in-url",
+      "complexity": 45,
+      "markdown": "[notebook](https://colab.research.google.com/github/unslothai/notebooks/blob/main/nb/Qwen3_5_(4B)_Vision_GRPO.ipynb)",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-link",
+            "text": "notebook"
+          }
+        ],
+        "visible_text": "notebook"
+      }
+    },
+    {
+      "category": "05-blockquotes",
+      "name": "blockquote-cursor-dimmed-marker",
+      "complexity": 30,
+      "markdown": "> First line.\n> Second line.",
+      "cursor": {
+        "line": 0,
+        "ch": 5
+      },
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-quote-marker",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "05-blockquotes",
+      "name": "blockquote-multiline",
+      "complexity": 20,
+      "markdown": "> First line.\n> Second line.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-quote",
+            "count": 2
+          }
+        ]
+      }
+    },
+    {
+      "category": "05-blockquotes",
+      "name": "blockquote-nested-level-2",
+      "complexity": 40,
+      "markdown": "> Outer quote\n> > Inner quote",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-quote-level-1",
+            "count": 1
+          },
+          {
+            "class": "cm-md-quote-level-2",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "05-blockquotes",
+      "name": "blockquote-nested-level-3",
+      "complexity": 50,
+      "markdown": "> Level 1\n> > Level 2\n> > > Level 3",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-quote-level-1",
+            "count": 1
+          },
+          {
+            "class": "cm-md-quote-level-2",
+            "count": 1
+          },
+          {
+            "class": "cm-md-quote-level-3",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "05-blockquotes",
+      "name": "blockquote-with-emphasis",
+      "complexity": 60,
+      "markdown": "> This is **bold** in a quote",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-quote"
+          },
+          {
+            "class": "cm-md-strong",
+            "text": "bold"
+          }
+        ]
+      }
+    },
+    {
+      "category": "05-blockquotes",
+      "name": "blockquote-with-inline-code",
+      "complexity": 60,
+      "markdown": "> Use `code` in a quote",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-quote"
+          },
+          {
+            "class": "cm-md-code"
+          }
+        ]
+      }
+    },
+    {
+      "category": "05-blockquotes",
+      "name": "blockquote-with-link",
+      "complexity": 60,
+      "markdown": "> Check [this](https://example.com) out",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-quote"
+          },
+          {
+            "class": "cm-md-link",
+            "text": "this"
+          }
+        ]
+      }
+    },
+    {
+      "category": "05-blockquotes",
+      "name": "blockquote-with-tag",
+      "complexity": 65,
+      "markdown": "> Important note #review",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-quote"
+          },
+          {
+            "class": "cm-md-tag"
+          }
+        ],
+        "tags": [
+          "#review"
+        ]
+      }
+    },
+    {
+      "category": "06-lists",
+      "name": "ol-basic",
+      "complexity": 10,
+      "markdown": "1. First ordered\n2. Second ordered\n3. Third ordered",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-ol-item",
+            "count": 3
+          }
+        ],
+        "widgets": [
+          {
+            "class": "cm-md-number",
+            "count": 3
+          }
+        ]
+      }
+    },
+    {
+      "category": "06-lists",
+      "name": "ol-nested",
+      "complexity": 35,
+      "markdown": "1. Outer item\n   1. Nested item\n   2. Another nested",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "cm-md-number",
+            "count": 3
+          }
+        ]
+      }
+    },
+    {
+      "category": "06-lists",
+      "name": "ordered-task",
+      "complexity": 30,
+      "markdown": "1. [x] First task done\n2. [ ] Second task pending",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-task",
+            "count": 2
+          }
+        ],
+        "widgets": [
+          {
+            "class": "cm-md-task-checkbox",
+            "count": 2
+          },
+          {
+            "class": "cm-md-number",
+            "count": 2
+          }
+        ]
+      }
+    },
+    {
+      "category": "06-lists",
+      "name": "task-checked",
+      "complexity": 15,
+      "markdown": "- [x] Completed task",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-task",
+            "text": "Completed task"
+          }
+        ],
+        "widgets": [
+          {
+            "class": "cm-md-task-checkbox",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "06-lists",
+      "name": "task-mixed",
+      "complexity": 25,
+      "markdown": "- [x] Done\n- [ ] Not done\n- [x] Also done",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-task",
+            "count": 3
+          }
+        ],
+        "widgets": [
+          {
+            "class": "cm-md-task-checkbox",
+            "count": 3
+          }
+        ]
+      }
+    },
+    {
+      "category": "06-lists",
+      "name": "task-unchecked",
+      "complexity": 15,
+      "markdown": "- [ ] Incomplete task",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-task",
+            "text": "Incomplete task"
+          }
+        ],
+        "widgets": [
+          {
+            "class": "cm-md-task-checkbox",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "06-lists",
+      "name": "task-uppercase-x",
+      "complexity": 30,
+      "markdown": "- [X] Task with uppercase X",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-task"
+          }
+        ],
+        "widgets": [
+          {
+            "class": "cm-md-task-checkbox",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "06-lists",
+      "name": "task-with-tag",
+      "complexity": 70,
+      "markdown": "- [ ] Fix bug #urgent",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-task"
+          },
+          {
+            "class": "cm-md-tag"
+          }
+        ],
+        "tags": [
+          "#urgent"
+        ]
+      }
+    },
+    {
+      "category": "06-lists",
+      "name": "task-with-wikilink",
+      "complexity": 70,
+      "markdown": "- [ ] Review [[design doc]]",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-task"
+          },
+          {
+            "class": "cm-md-wikilink",
+            "text": "design doc"
+          }
+        ],
+        "widgets": [
+          {
+            "class": "cm-md-task-checkbox",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "06-lists",
+      "name": "ul-basic",
+      "complexity": 10,
+      "markdown": "- First item\n- Second item\n- Third item",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-ul-item",
+            "count": 3
+          }
+        ],
+        "widgets": [
+          {
+            "class": "cm-md-bullet",
+            "count": 3
+          }
+        ]
+      }
+    },
+    {
+      "category": "06-lists",
+      "name": "ul-nested",
+      "complexity": 30,
+      "markdown": "- Outer item\n  - Nested item\n    - Deep nested",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "cm-md-bullet",
+            "count": 3
+          }
+        ]
+      }
+    },
+    {
+      "category": "06-lists",
+      "name": "ul-with-emphasis",
+      "complexity": 60,
+      "markdown": "- Item with **bold** text",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-ul-item"
+          },
+          {
+            "class": "cm-md-strong",
+            "text": "bold"
+          }
+        ]
+      }
+    },
+    {
+      "category": "06-lists",
+      "name": "ul-with-inline-code",
+      "complexity": 60,
+      "markdown": "- Item with `code` text",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-ul-item"
+          },
+          {
+            "class": "cm-md-code"
+          }
+        ]
+      }
+    },
+    {
+      "category": "06-lists",
+      "name": "ul-with-tag",
+      "complexity": 65,
+      "markdown": "- Important item #todo",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-ul-item"
+          },
+          {
+            "class": "cm-md-tag"
+          }
+        ],
+        "tags": [
+          "#todo"
+        ]
+      }
+    },
+    {
+      "category": "06-lists",
+      "name": "ul-with-wikilink",
+      "complexity": 65,
+      "markdown": "- Check [[my note]]",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-ul-item"
+          },
+          {
+            "class": "cm-md-wikilink",
+            "text": "my note"
+          }
+        ]
+      }
+    },
+    {
+      "category": "07-tables",
+      "name": "table-basic",
+      "complexity": 15,
+      "markdown": "| Header 1 | Header 2 |\n|----------|----------|\n| Cell 1   | Cell 2   |",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "sf-table",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "07-tables",
+      "name": "table-escaped-pipe",
+      "complexity": 80,
+      "markdown": "| Expression | Result |\n|------------|--------|\n| `a \\| b` | a \\| b |",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "sf-table",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "07-tables",
+      "name": "table-many-columns",
+      "complexity": 90,
+      "markdown": "| A | B | C | D | E | F | G |\n|---|---|---|---|---|---|---|\n| 1 | 2 | 3 | 4 | 5 | 6 | 7 |",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "sf-table",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "07-tables",
+      "name": "table-with-alignment",
+      "complexity": 35,
+      "markdown": "| Left | Center | Right |\n|:-----|:------:|------:|\n| L1   |   C1   |    R1 |",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "sf-table",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "07-tables",
+      "name": "table-with-bold",
+      "complexity": 65,
+      "markdown": "| Feature | Status |\n|---------|--------|\n| **Bold** | Yes |",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "sf-table",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "07-tables",
+      "name": "table-with-code",
+      "complexity": 65,
+      "markdown": "| Command | Description |\n|---------|-------------|\n| `ls` | List files |",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "sf-table",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "07-tables",
+      "name": "table-with-link",
+      "complexity": 70,
+      "markdown": "| Name | Link |\n|------|------|\n| Example | [Click](https://example.com) |",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "sf-table",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "07-tables",
+      "name": "table-with-strikethrough",
+      "complexity": 65,
+      "markdown": "| Item | Status |\n|------|--------|\n| Old | ~~removed~~ |",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "sf-table",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-adjacent-to-text",
+      "complexity": 50,
+      "markdown": "before[[note]]after",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-wikilink",
+            "text": "note"
+          }
+        ]
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-basic",
+      "complexity": 10,
+      "markdown": "Check [[my note]] here.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-wikilink",
+            "text": "my note",
+            "attrs": {
+              "data-wikilink": "my note"
+            }
+          }
+        ],
+        "visible_text": "Check my note here."
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-cursor-reveal",
+      "complexity": 20,
+      "markdown": "Check [[my note]] here.",
+      "cursor": {
+        "line": 0,
+        "ch": 10
+      },
+      "expect": {
+        "visible_text_contains": "[[my note]]"
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-in-blockquote",
+      "complexity": 60,
+      "markdown": "> See [[design doc]] for details",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-quote"
+          },
+          {
+            "class": "cm-md-wikilink",
+            "text": "design doc"
+          }
+        ]
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-in-heading",
+      "complexity": 65,
+      "markdown": "## See [[my note]]",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h2"
+          },
+          {
+            "class": "cm-md-wikilink",
+            "text": "my note"
+          }
+        ]
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-in-list",
+      "complexity": 60,
+      "markdown": "- Check [[my note]]",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-ul-item"
+          },
+          {
+            "class": "cm-md-wikilink",
+            "text": "my note"
+          }
+        ]
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-in-task",
+      "complexity": 70,
+      "markdown": "- [ ] Review [[design doc]]",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-task"
+          },
+          {
+            "class": "cm-md-wikilink",
+            "text": "design doc"
+          }
+        ]
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-long-title",
+      "complexity": 60,
+      "markdown": "[[this is a very long note title that contains many words and characters]]",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-wikilink",
+            "text": "this is a very long note title that contains many words and characters"
+          }
+        ]
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-multiple-on-line",
+      "complexity": 35,
+      "markdown": "See [[note one]] and [[note two]].",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-wikilink",
+            "count": 2
+          }
+        ],
+        "visible_text": "See note one and note two."
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-not-in-code-block",
+      "complexity": 50,
+      "markdown": "```\n[[not a wikilink]]\n```",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-wikilink",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-not-in-inline-code",
+      "complexity": 50,
+      "markdown": "Use `[[not a wikilink]]` syntax",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-code"
+          },
+          {
+            "class": "cm-md-wikilink",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-single-bracket",
+      "complexity": 130,
+      "markdown": "[not a wikilink]",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-wikilink",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-special-chars",
+      "complexity": 40,
+      "markdown": "[[note with (parens) and spaces]]",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-wikilink",
+            "text": "note with (parens) and spaces",
+            "attrs": {
+              "data-wikilink": "note with (parens) and spaces"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-styling-dashed",
+      "complexity": 15,
+      "markdown": "See [[my note]] here.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-link",
+            "count": 1
+          },
+          {
+            "class": "cm-md-wikilink",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-with-emphasis-adjacent",
+      "complexity": 80,
+      "markdown": "Read *about* [[my note]] and **review** it",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-emphasis",
+            "text": "about"
+          },
+          {
+            "class": "cm-md-wikilink",
+            "text": "my note"
+          },
+          {
+            "class": "cm-md-strong",
+            "text": "review"
+          }
+        ]
+      }
+    },
+    {
+      "category": "08-wikilinks",
+      "name": "wikilink-with-spaces",
+      "complexity": 30,
+      "markdown": "[[grocery list]]",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-wikilink",
+            "text": "grocery list",
+            "attrs": {
+              "data-wikilink": "grocery list"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "header-tag-cursor-reveal",
+      "complexity": 30,
+      "markdown": "#project #important\n\n# Heading Here",
+      "cursor": {
+        "line": 0,
+        "ch": 3
+      },
+      "expect": {
+        "visible_text_contains": "#project"
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "header-tag-dedup-case",
+      "complexity": 40,
+      "markdown": "#Project #project\n\nContent here",
+      "cursor": null,
+      "expect": {
+        "header_tag_block": {
+          "tags": [
+            "#project"
+          ],
+          "hidden": true
+        }
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "header-tag-multi-line",
+      "complexity": 25,
+      "markdown": "#project #important\n#status-active\n\n# Heading Here",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#project",
+          "#important",
+          "#status-active"
+        ],
+        "header_tag_block": {
+          "tags": [
+            "#project",
+            "#important",
+            "#status-active"
+          ],
+          "hidden": true
+        }
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "header-tag-none",
+      "complexity": 15,
+      "markdown": "# Just a heading",
+      "cursor": null,
+      "expect": {
+        "tags": [],
+        "header_tag_block": {
+          "tags": [],
+          "hidden": false
+        }
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "header-tag-single-line",
+      "complexity": 15,
+      "markdown": "#project #important\n\n# Actual Heading",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#project",
+          "#important"
+        ],
+        "header_tag_block": {
+          "tags": [
+            "#project",
+            "#important"
+          ],
+          "hidden": true
+        }
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-after-code-block",
+      "complexity": 70,
+      "markdown": "```\ncode here\n```\nReal #tag after code",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#tag"
+        ]
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-at-line-end",
+      "complexity": 20,
+      "markdown": "end of line #goodbye",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#goodbye"
+        ]
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-at-line-start",
+      "complexity": 20,
+      "markdown": "#hello at start",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#hello"
+        ]
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-bare-hash",
+      "complexity": 30,
+      "markdown": "Just a # alone.",
+      "cursor": null,
+      "expect": {
+        "tags": []
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-case-dedup",
+      "complexity": 45,
+      "markdown": "Both #Project and #project are here.",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#project"
+        ]
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-cursor-reveal",
+      "complexity": 20,
+      "markdown": "This is #important text.",
+      "cursor": {
+        "line": 0,
+        "ch": 10
+      },
+      "expect": {
+        "visible_text_contains": "#important"
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-followed-by-punctuation",
+      "complexity": 35,
+      "markdown": "Check #tag1, and #tag2. Also #tag3!",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#tag1",
+          "#tag2",
+          "#tag3"
+        ]
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-in-tilde-fence",
+      "complexity": 50,
+      "markdown": "~~~\n#notATag\n~~~",
+      "cursor": null,
+      "expect": {
+        "tags": []
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-max-length",
+      "complexity": 40,
+      "markdown": "Tag #abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwx here.",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwx"
+        ]
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-mixed-code-and-text",
+      "complexity": 60,
+      "markdown": "Real #tag and `#fake` tag",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#tag"
+        ]
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-not-in-fenced-code",
+      "complexity": 40,
+      "markdown": "```\n#notATag inside code block\n```",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-tag",
+            "count": 0
+          }
+        ],
+        "tags": []
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-not-in-inline-code",
+      "complexity": 40,
+      "markdown": "Use `#notATag` in code.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-tag",
+            "count": 0
+          }
+        ],
+        "tags": []
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-not-midword",
+      "complexity": 30,
+      "markdown": "example#section is not a tag.",
+      "cursor": null,
+      "expect": {
+        "tags": []
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-not-starting-with-number",
+      "complexity": 30,
+      "markdown": "This #123 is not a tag.",
+      "cursor": null,
+      "expect": {
+        "tags": []
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-over-max-length",
+      "complexity": 50,
+      "markdown": "Tag #abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxy too long",
+      "cursor": null,
+      "expect": {
+        "tags": []
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-with-dashes",
+      "complexity": 25,
+      "markdown": "Tag #status-in-progress here.",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#status-in-progress"
+        ]
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-with-numbers",
+      "complexity": 25,
+      "markdown": "Tag #version2 here.",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#version2"
+        ]
+      }
+    },
+    {
+      "category": "09-tags",
+      "name": "tag-with-underscore",
+      "complexity": 25,
+      "markdown": "Tag #my_tag here.",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#my_tag"
+        ]
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "bullet-arrowleft-into-marker-reveals",
+      "complexity": 50,
+      "markdown": "- Hello world\nsecond line",
+      "start_cursor": {
+        "line": 0,
+        "ch": 4
+      },
+      "moves": [
+        "ArrowLeft",
+        "ArrowLeft",
+        "ArrowLeft",
+        "ArrowLeft"
+      ],
+      "checkpoints": [
+        {
+          "after": 1,
+          "line": 0,
+          "visible_text_contains": "•"
+        },
+        {
+          "after": 4,
+          "line": 0,
+          "visible_text_contains": "- Hello"
+        }
+      ],
+      "expect_final": {
+        "line": 0,
+        "ch": 0
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "bullet-marker-rendered-caret-in-content",
+      "complexity": 40,
+      "markdown": "- Hello world\nsecond line",
+      "cursor": {
+        "line": 0,
+        "ch": 7
+      },
+      "expect": {
+        "visible_text_contains": "•",
+        "visible_text_excludes": "- Hello",
+        "widgets": [
+          {
+            "class": "cm-md-bullet",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "bullet-marker-rendered-when-unfocused",
+      "complexity": 30,
+      "markdown": "- Hello world",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "cm-md-bullet",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "bullet-marker-revealed-caret-on-marker",
+      "complexity": 40,
+      "markdown": "- Hello world\nsecond line",
+      "cursor": {
+        "line": 0,
+        "ch": 0
+      },
+      "expect": {
+        "visible_text_contains": "- Hello",
+        "visible_text_excludes": "•",
+        "widgets": [
+          {
+            "class": "cm-md-bullet",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "descend-through-blank-lines-lands-at-wikilink-line-start",
+      "complexity": 40,
+      "markdown": "see not rendering? I have to add an extra space. hm is that standard?\n\n\ncontinued in [[fix tomorrow]]",
+      "start_cursor": {
+        "line": 0,
+        "ch": 999
+      },
+      "moves": [
+        "ArrowDown",
+        "ArrowDown",
+        "ArrowDown"
+      ],
+      "checkpoints": [
+        {
+          "after": 1,
+          "line": 1,
+          "ch": 0
+        },
+        {
+          "after": 2,
+          "line": 2,
+          "ch": 0
+        },
+        {
+          "after": 3,
+          "line": 3,
+          "ch": 0,
+          "visible_text_excludes": "[[fix tomorrow]]"
+        }
+      ],
+      "expect_final": {
+        "line": 3,
+        "ch": 0,
+        "visible_text_excludes": "[[fix tomorrow]]"
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "down-onto-wikilink-line-does-not-reveal-early",
+      "complexity": 35,
+      "markdown": "see not rendering? I have to add an extra space. hm is that standard?\n\n\ncontinued in [[fix tomorrow]]",
+      "start_cursor": {
+        "line": 2,
+        "ch": 0
+      },
+      "moves": [
+        "ArrowDown"
+      ],
+      "checkpoints": [
+        {
+          "after": 1,
+          "line": 3
+        }
+      ],
+      "expect_final": {
+        "line": 3
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "hr-leading-italic-wrap-arrow-up-stays-in-paragraph",
+      "complexity": 45,
+      "markdown": "---\n\n*I* wrote a long sentence that should wrap inside the pinned editor width so ArrowUp from the visual end of this paragraph stays inside the same logical line instead of jumping to the horizontal rule above it.",
+      "start_cursor": {
+        "line": 2,
+        "ch": 999
+      },
+      "moves": [
+        "ArrowUp"
+      ],
+      "require_wrapped_start_line": true,
+      "checkpoints": [
+        {
+          "after": 1,
+          "line": 2,
+          "vertical": "up"
+        }
+      ],
+      "expect_final": {
+        "line": 2
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "hr-plain-wrap-arrow-up-stays-in-paragraph",
+      "complexity": 40,
+      "markdown": "---\n\nI wrote a long sentence that should wrap inside the pinned editor width so ArrowUp from the visual end of this paragraph stays inside the same logical line instead of jumping to the horizontal rule above it.",
+      "start_cursor": {
+        "line": 2,
+        "ch": 999
+      },
+      "moves": [
+        "ArrowUp"
+      ],
+      "require_wrapped_start_line": true,
+      "checkpoints": [
+        {
+          "after": 1,
+          "line": 2,
+          "vertical": "up"
+        }
+      ],
+      "expect_final": {
+        "line": 2
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "leading-italic-hides-after-moving-below-element",
+      "complexity": 45,
+      "markdown": "---\n\n*I* wrote a long sentence that should wrap inside the pinned editor width so moving down from the first visual row leaves the italic span and should hide the markdown markers again.",
+      "start_cursor": {
+        "line": 2,
+        "ch": 1
+      },
+      "moves": [
+        "ArrowDown"
+      ],
+      "require_wrapped_start_line": true,
+      "checkpoints": [
+        {
+          "after": 1,
+          "line": 2,
+          "visible_text_excludes": "*I*"
+        }
+      ],
+      "expect_final": {
+        "line": 2,
+        "visible_text_excludes": "*I*"
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "no-reveal-other-lines",
+      "complexity": 35,
+      "markdown": "# Heading One\n# Heading Two",
+      "cursor": {
+        "line": 0,
+        "ch": 5
+      },
+      "expect": {
+        "visible_text_contains": "# Heading One",
+        "visible_text_excludes": "# Heading Two"
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "no-reveal-when-blurred",
+      "complexity": 15,
+      "markdown": "# Hidden Heading",
+      "cursor": null,
+      "expect": {
+        "visible_text": "Hidden Heading",
+        "visible_text_excludes": "#"
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "plain-wrap-arrow-up-stays-in-same-line",
+      "complexity": 35,
+      "markdown": "This control paragraph should also wrap inside the pinned editor width so ArrowUp from its visual end moves to the previous wrapped row while staying in the same logical line.",
+      "start_cursor": {
+        "line": 0,
+        "ch": 999
+      },
+      "moves": [
+        "ArrowUp"
+      ],
+      "require_wrapped_start_line": true,
+      "checkpoints": [
+        {
+          "after": 1,
+          "line": 0,
+          "vertical": "up"
+        }
+      ],
+      "expect_final": {
+        "line": 0
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "reveal-blockquote-dimmed",
+      "complexity": 30,
+      "markdown": "> Quote text",
+      "cursor": {
+        "line": 0,
+        "ch": 5
+      },
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-quote-marker",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "reveal-fenced-code-on-cursor",
+      "complexity": 25,
+      "markdown": "```\ncode here\n```",
+      "cursor": {
+        "line": 0,
+        "ch": 1
+      },
+      "expect": {
+        "visible_text_contains": "```"
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "task-arrowleft-into-marker-reveals",
+      "complexity": 55,
+      "markdown": "- [ ] Buy milk\nsecond line",
+      "start_cursor": {
+        "line": 0,
+        "ch": 9
+      },
+      "moves": [
+        "ArrowLeft",
+        "ArrowLeft",
+        "ArrowLeft",
+        "ArrowLeft"
+      ],
+      "checkpoints": [
+        {
+          "after": 1,
+          "line": 0,
+          "visible_text_excludes": "[ ]"
+        },
+        {
+          "after": 4,
+          "line": 0,
+          "visible_text_contains": "[ ]"
+        }
+      ],
+      "expect_final": {
+        "line": 0,
+        "ch": 5
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "task-marker-boundary-renders-at-content-start",
+      "complexity": 50,
+      "markdown": "- [ ] Buy milk\nsecond line",
+      "cursor": {
+        "line": 0,
+        "ch": 6
+      },
+      "expect": {
+        "visible_text_excludes": "[ ]",
+        "widgets": [
+          {
+            "class": "cm-md-task-checkbox",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "task-marker-rendered-caret-in-content",
+      "complexity": 45,
+      "markdown": "- [ ] Buy milk\nsecond line",
+      "cursor": {
+        "line": 0,
+        "ch": 9
+      },
+      "expect": {
+        "visible_text_excludes": "[ ]",
+        "widgets": [
+          {
+            "class": "cm-md-task-checkbox",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "task-marker-revealed-caret-in-marker",
+      "complexity": 45,
+      "markdown": "- [ ] Buy milk\nsecond line",
+      "cursor": {
+        "line": 0,
+        "ch": 2
+      },
+      "expect": {
+        "visible_text_contains": "[ ]",
+        "widgets": [
+          {
+            "class": "cm-md-task-checkbox",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "10-cursor-reveal",
+      "name": "wikilink-hides-after-moving-to-line-start",
+      "complexity": 35,
+      "markdown": "continued in [[fix tomorrow]]",
+      "start_cursor": {
+        "line": 0,
+        "ch": 18
+      },
+      "moves": [
+        "Home"
+      ],
+      "checkpoints": [
+        {
+          "after": 1,
+          "line": 0,
+          "ch": 0,
+          "visible_text_excludes": "[[fix tomorrow]]"
+        }
+      ],
+      "expect_final": {
+        "line": 0,
+        "ch": 0,
+        "visible_text_excludes": "[[fix tomorrow]]"
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "all-inline-formatting",
+      "complexity": 80,
+      "markdown": "Here is *italic*, **bold**, ~~struck~~, `code`, and [link](https://a.com)",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-emphasis"
+          },
+          {
+            "class": "cm-md-strong"
+          },
+          {
+            "class": "cm-md-strikethrough"
+          },
+          {
+            "class": "cm-md-code"
+          },
+          {
+            "class": "cm-md-link"
+          }
+        ],
+        "visible_text": "Here is italic, bold, struck, code, and link"
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "bold-and-link",
+      "complexity": 65,
+      "markdown": "Click **[important link](https://example.com)** now",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-strong"
+          },
+          {
+            "class": "cm-md-link"
+          }
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "bold-in-blockquote",
+      "complexity": 60,
+      "markdown": "> This is **important** text",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-quote"
+          },
+          {
+            "class": "cm-md-strong",
+            "text": "important"
+          }
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "code-block-in-document",
+      "complexity": 55,
+      "markdown": "Some text before.\n\n```javascript\nconst x = 1;\n```\n\nSome text after.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-code-block",
+            "count": 3
+          }
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "code-blocks-preserve-content",
+      "complexity": 90,
+      "markdown": "```\n# This is not a heading\n**not bold**\n- not a list\n[[not a wikilink]]\n#notATag\n```",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h1",
+            "count": 0
+          },
+          {
+            "class": "cm-md-strong",
+            "count": 0
+          },
+          {
+            "class": "cm-md-wikilink",
+            "count": 0
+          },
+          {
+            "class": "cm-md-tag",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "code-in-list",
+      "complexity": 60,
+      "markdown": "- Use `command` here",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-ul-item"
+          },
+          {
+            "class": "cm-md-code"
+          }
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "deeply-nested-list",
+      "complexity": 120,
+      "markdown": "- Level 0\n  - Level 1\n    - Level 2\n      - Level 3\n        - Level 4\n          - Level 5",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "cm-md-bullet",
+            "count": 6
+          }
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "emphasis-and-wikilink",
+      "complexity": 70,
+      "markdown": "Read *about* the [[design doc]]",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-emphasis",
+            "text": "about"
+          },
+          {
+            "class": "cm-md-wikilink",
+            "text": "design doc"
+          }
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "heading-then-list",
+      "complexity": 50,
+      "markdown": "## Shopping List\n- Milk\n- Eggs",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h2"
+          },
+          {
+            "class": "cm-md-ul-item",
+            "count": 2
+          }
+        ],
+        "widgets": [
+          {
+            "class": "cm-md-bullet",
+            "count": 2
+          }
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "hr-basic",
+      "complexity": 10,
+      "markdown": "---",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "cm-md-hr-widget",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "hr-cursor-reveal",
+      "complexity": 20,
+      "markdown": "---",
+      "cursor": {
+        "line": 0,
+        "ch": 1
+      },
+      "expect": {
+        "visible_text_contains": "---",
+        "widgets": [
+          {
+            "class": "cm-md-hr-widget",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "italic-in-list",
+      "complexity": 60,
+      "markdown": "- An *italic* item",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-ul-item"
+          },
+          {
+            "class": "cm-md-emphasis",
+            "text": "italic"
+          }
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "link-in-list",
+      "complexity": 65,
+      "markdown": "- Visit [site](https://example.com)",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-ul-item"
+          },
+          {
+            "class": "cm-md-link",
+            "text": "site"
+          }
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "multi-feature-document",
+      "complexity": 100,
+      "markdown": "#project #design\n\n# Design Document\n\n## Overview\n\nThis document describes the **new architecture** for [[project alpha]].\n\n> The key insight is that *simplicity* wins.\n> See [[design principles]] for more.\n\n## Tasks\n\n- [x] Write spec #done\n- [ ] Review with team #pending\n- [ ] Deploy to staging\n\n## Notes\n\n| Component | Status |\n|-----------|--------|\n| Frontend  | **Done** |\n| Backend   | `WIP` |\n\n---\n\nFor questions, contact the team.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h1",
+            "count": 1
+          },
+          {
+            "class": "cm-md-h2",
+            "count": 3
+          },
+          {
+            "class": "cm-md-strong"
+          },
+          {
+            "class": "cm-md-emphasis"
+          },
+          {
+            "class": "cm-md-wikilink",
+            "count": 2
+          },
+          {
+            "class": "cm-md-quote"
+          },
+          {
+            "class": "cm-md-task",
+            "count": 3
+          }
+        ],
+        "widgets": [
+          {
+            "class": "cm-md-task-checkbox",
+            "count": 3
+          },
+          {
+            "class": "sf-table",
+            "count": 1
+          },
+          {
+            "class": "cm-md-hr-widget",
+            "count": 1
+          }
+        ],
+        "tags": [
+          "#project",
+          "#design",
+          "#done",
+          "#pending"
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "nested-blockquote-with-list-and-emphasis",
+      "complexity": 110,
+      "markdown": "> Outer quote with **bold**\n> > Inner quote with *italic*\n> > - A list in a nested quote\n> > - With [[a wikilink]]",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-quote"
+          },
+          {
+            "class": "cm-md-strong"
+          },
+          {
+            "class": "cm-md-emphasis"
+          },
+          {
+            "class": "cm-md-wikilink",
+            "text": "a wikilink"
+          }
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "strikethrough-in-blockquote",
+      "complexity": 65,
+      "markdown": "> ~~removed text~~ stays",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-quote"
+          },
+          {
+            "class": "cm-md-strikethrough"
+          }
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "tag-in-ordered-list",
+      "complexity": 65,
+      "markdown": "1. First task #priority",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-ol-item"
+          },
+          {
+            "class": "cm-md-tag"
+          }
+        ],
+        "tags": [
+          "#priority"
+        ]
+      }
+    },
+    {
+      "category": "11-interactions",
+      "name": "wikilink-and-tag-on-same-line",
+      "complexity": 65,
+      "markdown": "See [[my note]] and #review",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-wikilink",
+            "text": "my note"
+          },
+          {
+            "class": "cm-md-tag"
+          }
+        ],
+        "tags": [
+          "#review"
+        ]
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-chunk-empty",
+      "complexity": 10,
+      "markdown": "",
+      "cursor": null,
+      "expect": {
+        "chunk_count": 0
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-chunk-heading-split",
+      "complexity": 50,
+      "markdown": "# Section One\n\nThis is the first section with enough content to be meaningful. It has multiple sentences and covers a reasonable amount of ground. We need to make sure there is enough text here to be worth chunking into its own section. Adding more words to reach a reasonable length for testing the chunking algorithm. More text to ensure we have a good amount of content. This section discusses the architecture and design decisions that were made during the planning phase. We considered several alternatives before settling on the current approach. The key factors in our decision were simplicity, maintainability, and performance. Furthermore we explored additional options including serverless deployment, edge computing, and hybrid approaches. Each option was evaluated against our core requirements of offline-first operation, data sovereignty, and minimal operational overhead. The analysis revealed that a self-hosted Docker-based approach best met our needs while keeping the operational burden manageable for individual users and small teams. We also considered the long-term maintenance implications of each approach and concluded that simplicity in the deployment model would pay dividends over time. The architecture document captures all of these deliberations and the rationale behind each decision. We recommend revisiting these decisions quarterly as the landscape evolves and new technologies become available. In particular the emergence of WebAssembly-based runtimes could change the calculus significantly. For now though the current approach serves us well and has proven reliable in production use across multiple deployment environments including home servers, VPS instances, and corporate intranets. Additional testing confirmed that the sync protocol handles network partitions gracefully and recovers automatically when connectivity is restored.\n\n# Section Two\n\nThis is the second section which also has substantial content. We want to verify that the chunker splits on heading boundaries correctly. This section covers the implementation details and the technical decisions that were made. More text to make this section long enough to matter for the chunking algorithm. The implementation was done in TypeScript with a focus on type safety and clear abstractions. Each module has well-defined responsibilities and interfaces. We also added comprehensive tests to ensure correctness. The frontend uses Svelte 5 with its new runes-based reactivity system which provides excellent performance characteristics. The editor component is built on CodeMirror 6 which gives us full control over the editing experience while maintaining excellent performance even with large documents. The sync client implements a hash-based protocol that minimizes bandwidth usage by only transmitting content that has actually changed. On the server side we use Hono as the HTTP framework paired with better-sqlite3 for persistent storage. This combination provides excellent request throughput while keeping the deployment footprint minimal. Docker packaging ensures consistent behavior across different host environments. The CLI tool built with Rust provides a streamlined setup experience that handles Docker Compose orchestration automatically. Authentication uses Argon2 for password hashing with configurable work factors.",
+      "cursor": null,
+      "expect": {
+        "chunk_count": 1
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-chunk-short-note",
+      "complexity": 15,
+      "markdown": "This is a short note with just a few words.",
+      "cursor": null,
+      "expect": {
+        "chunk_count": 1
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-chunk-very-short-note",
+      "complexity": 15,
+      "markdown": "Too few.",
+      "cursor": null,
+      "expect": {
+        "chunk_count": 1
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-chunk-whitespace-only",
+      "complexity": 10,
+      "markdown": "   \n  \n  ",
+      "cursor": null,
+      "expect": {
+        "chunk_count": 0
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-chunk-with-tags-and-headings",
+      "complexity": 70,
+      "markdown": "#project #design\n\n# Design Document\n\n## Overview\n\nThis is a long document that should be chunked into multiple sections. The overview section provides context about the project and its goals. We are building a notes application that supports offline-first operation with optional self-hosted sync. The application should be fast, reliable, and easy to use. Additional context about the project scope and timeline goes here to ensure we have enough content. The project aims to provide a seamless note-taking experience that works entirely offline while optionally syncing with a self-hosted server. Users should be able to write, organize, and search their notes without any internet connection. When connectivity is available, changes sync automatically in the background without interrupting the user's workflow. The design prioritizes simplicity and reliability over feature count. We believe that a focused tool that does a few things exceptionally well is more valuable than a bloated application that tries to do everything. This philosophy informs every design decision from the sync protocol to the editor behavior. We have conducted extensive user research with early adopters and the feedback has been overwhelmingly positive. Users appreciate the speed, the clean interface, and the peace of mind that comes from self-hosting their data. Several users have migrated from commercial note-taking applications and report improved productivity due to the reduced friction in their writing workflow. The project roadmap includes mobile support via Tauri's cross-platform capabilities.\n\n## Implementation\n\nThe implementation section covers the technical details. We use Svelte 5 for the frontend and Tauri v2 for the desktop shell. The server is built with Hono and uses better-sqlite3 for storage. Sync uses a hash-based protocol for efficiency. More details about the implementation follow here to ensure adequate content length for chunk boundaries. The sync protocol is designed to be simple and efficient using content hashes to minimize data transfer. The client maintains a local copy of all note metadata including content hashes and modification timestamps. During sync the client sends its current state to the server which compares hashes to determine which notes need updating in each direction. This approach means that sync completes in a single round trip regardless of how many notes have changed. The server responds with all the information the client needs to bring itself up to date. Error handling is built into every layer of the stack. Network failures are retried with exponential backoff. Conflicts are detected via hash comparison and presented to the user for resolution. The database uses WAL mode for improved concurrent access performance. All API endpoints are authenticated using bearer tokens issued during the login flow.",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#project",
+          "#design"
+        ],
+        "chunk_count": 1
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-filename-basic",
+      "complexity": 10,
+      "markdown": "grocery list",
+      "cursor": null,
+      "expect": {
+        "tags": []
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-filename-with-tags",
+      "complexity": 25,
+      "markdown": "#shopping\n\nBuy milk and eggs.",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#shopping"
+        ],
+        "header_tag_block": {
+          "tags": [
+            "#shopping"
+          ],
+          "hidden": true
+        }
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-tag-basic",
+      "complexity": 10,
+      "markdown": "Simple note with #tag here.",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#tag"
+        ]
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-tag-case-dedup",
+      "complexity": 45,
+      "markdown": "Both #Project and #project should dedup.",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#project"
+        ]
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-tag-double-backtick-inline",
+      "complexity": 55,
+      "markdown": "Real #tag and ``#fake in double backtick`` code",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#tag"
+        ]
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-tag-header-block",
+      "complexity": 25,
+      "markdown": "#project #important\n\nContent with #inline tag",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#project",
+          "#important",
+          "#inline"
+        ],
+        "header_tag_block": {
+          "tags": [
+            "#project",
+            "#important"
+          ],
+          "hidden": true
+        }
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-tag-in-code-excluded",
+      "complexity": 40,
+      "markdown": "Real #tag and `#fake` in code.",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#tag"
+        ]
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-tag-in-fenced-code-excluded",
+      "complexity": 40,
+      "markdown": "Real #tag before code.\n\n```\n#notATag in code block\n```",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#tag"
+        ]
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-tag-multiple",
+      "complexity": 20,
+      "markdown": "Note with #first and #second tags.",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#first",
+          "#second"
+        ]
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-tag-not-midword",
+      "complexity": 30,
+      "markdown": "foo#bar is not a tag.",
+      "cursor": null,
+      "expect": {
+        "tags": []
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-tag-not-number-start",
+      "complexity": 30,
+      "markdown": "This #123 is not a tag but #abc is.",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#abc"
+        ]
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-tag-tilde-fence-excluded",
+      "complexity": 50,
+      "markdown": "~~~\n#notATag\n~~~\n\nReal #tag",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#tag"
+        ]
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-tag-unclosed-fence",
+      "complexity": 80,
+      "markdown": "```\n#inside unclosed fence\neverything after is code\n#alsoInside",
+      "cursor": null,
+      "expect": {
+        "tags": []
+      }
+    },
+    {
+      "category": "12-server",
+      "name": "server-tag-with-special-trailing",
+      "complexity": 35,
+      "markdown": "A #tag, then #another. And #third!",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#tag",
+          "#another",
+          "#third"
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "all-markers-on-one-line",
+      "complexity": 180,
+      "markdown": "# **bold** *italic* ~~struck~~ `code` [link](url) [[wiki]] #tag",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "bold",
+        "tags": [
+          "#tag"
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "backtick-in-bold",
+      "complexity": 140,
+      "markdown": "**bold `code` bold**",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-strong"
+          },
+          {
+            "class": "cm-md-code"
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "bold-at-line-boundary",
+      "complexity": 140,
+      "markdown": "**bold\nacross lines**",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "bold"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "bold-with-space-after-marker",
+      "complexity": 140,
+      "markdown": "** not bold ** really",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-strong",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "deeply-nested-blockquotes",
+      "complexity": 150,
+      "markdown": "> > > > > five levels deep",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-quote"
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "deeply-nested-lists",
+      "complexity": 150,
+      "markdown": "- L0\n  - L1\n    - L2\n      - L3\n        - L4\n          - L5\n            - L6\n              - L7",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "cm-md-bullet",
+            "count": 8
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "emphasis-at-line-boundary",
+      "complexity": 140,
+      "markdown": "*italic\nacross lines*",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "italic"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "empty-bold",
+      "complexity": 130,
+      "markdown": "****",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-strong",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "empty-fenced-code",
+      "complexity": 110,
+      "markdown": "```\n```",
+      "cursor": null,
+      "expect": {}
+    },
+    {
+      "category": "13-adversarial",
+      "name": "empty-inline-code",
+      "complexity": 130,
+      "markdown": "``",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "``"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "empty-italic",
+      "complexity": 130,
+      "markdown": "**",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "**"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "empty-link",
+      "complexity": 130,
+      "markdown": "[](https://example.com)",
+      "cursor": null,
+      "expect": {
+        "visible_text": ""
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "empty-wikilink",
+      "complexity": 130,
+      "markdown": "[[]]",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-wikilink",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "escaped-backtick",
+      "complexity": 130,
+      "markdown": "\\`not code\\`",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-code",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "escaped-bold",
+      "complexity": 130,
+      "markdown": "\\*\\*not bold\\*\\*",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-strong",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "escaped-heading",
+      "complexity": 130,
+      "markdown": "\\# not a heading",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h1",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "escaped-wikilink-open",
+      "complexity": 140,
+      "markdown": "\\[\\[not a wikilink]]",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-wikilink",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "extremely-long-line",
+      "complexity": 160,
+      "markdown": "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h1",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "five-stars",
+      "complexity": 170,
+      "markdown": "*****five stars*****",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "five stars"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "four-stars",
+      "complexity": 170,
+      "markdown": "****what happens here****",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "what happens here"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "heading-after-text",
+      "complexity": 110,
+      "markdown": "some text # not a heading",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h1",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "heading-seven-levels",
+      "complexity": 120,
+      "markdown": "####### not a valid heading",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h1",
+            "count": 0
+          },
+          {
+            "class": "cm-md-h2",
+            "count": 0
+          },
+          {
+            "class": "cm-md-h3",
+            "count": 0
+          },
+          {
+            "class": "cm-md-h4",
+            "count": 0
+          },
+          {
+            "class": "cm-md-h5",
+            "count": 0
+          },
+          {
+            "class": "cm-md-h6",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "heading-that-looks-like-tag",
+      "complexity": 140,
+      "markdown": "#heading",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#heading"
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "heading-with-only-hashes",
+      "complexity": 120,
+      "markdown": "######",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h6"
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "italic-with-space-after-marker",
+      "complexity": 140,
+      "markdown": "* not italic * really",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-emphasis",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "link-empty-url",
+      "complexity": 130,
+      "markdown": "[text]()",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "text"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "link-inside-wikilink",
+      "complexity": 170,
+      "markdown": "[[note [with](url) inside]]",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "note"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "markdown-injection-attempt",
+      "complexity": 180,
+      "markdown": "```\n</div><script>alert(1)</script>\n```",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-code-block"
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "mismatched-bold-italic-overlap",
+      "complexity": 160,
+      "markdown": "*italic **and bold* hmm**",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "italic"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "mismatched-emphasis-nesting",
+      "complexity": 160,
+      "markdown": "**bold *italic** not italic*",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "bold"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "nested-code-fences",
+      "complexity": 170,
+      "markdown": "````\n```\ninner fence\n```\n````",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-code-block"
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "only-whitespace",
+      "complexity": 100,
+      "markdown": "   \n  \n   ",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-h1",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "rapid-formatting-alternation",
+      "complexity": 170,
+      "markdown": "*a* **b** *c* **d** *e* **f** *g* **h** *i* **j**",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-emphasis",
+            "count": 5
+          },
+          {
+            "class": "cm-md-strong",
+            "count": 5
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "server-header-block-empty-first-line",
+      "complexity": 130,
+      "markdown": "\n#tag1\nContent",
+      "cursor": null,
+      "expect": {
+        "header_tag_block": {
+          "tags": [],
+          "hidden": false
+        }
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "server-header-block-with-non-tag-line",
+      "complexity": 140,
+      "markdown": "#tag1\nNot a tag line\n#tag2",
+      "cursor": null,
+      "expect": {
+        "header_tag_block": {
+          "tags": [
+            "#tag1"
+          ],
+          "hidden": true
+        }
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "server-many-tags",
+      "complexity": 120,
+      "markdown": "#a #b #c #d #e #f #g #h #i #j #k #l #m #n #o #p",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#a",
+          "#b",
+          "#c",
+          "#d",
+          "#e",
+          "#f",
+          "#g",
+          "#h",
+          "#i",
+          "#j",
+          "#k",
+          "#l",
+          "#m",
+          "#n",
+          "#o",
+          "#p"
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "server-tag-adjacent-to-punctuation",
+      "complexity": 130,
+      "markdown": "(#tag) [#tag2] {#tag3}",
+      "cursor": null,
+      "expect": {
+        "tags": []
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "server-tag-after-unclosed-inline-code",
+      "complexity": 150,
+      "markdown": "`unclosed code #tag",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#tag"
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "server-tag-between-fences",
+      "complexity": 140,
+      "markdown": "```\ncode\n```\n#real\n```\nmore code\n```",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#real"
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "server-tag-in-unclosed-fence",
+      "complexity": 160,
+      "markdown": "```\n#inside unclosed fence\nstill in fence #alsoInside",
+      "cursor": null,
+      "expect": {
+        "tags": []
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "server-tag-mismatched-fence-type",
+      "complexity": 160,
+      "markdown": "```\n#inside\n~~~",
+      "cursor": null,
+      "expect": {
+        "tags": []
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "server-tag-nested-fences",
+      "complexity": 170,
+      "markdown": "````\n```\n#insideInner\n```\n````\n#outside",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#outside"
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "server-tag-unicode-after-hash",
+      "complexity": 140,
+      "markdown": "#café is not a tag because of é",
+      "cursor": null,
+      "expect": {
+        "tags": []
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "server-tag-with-emoji-before",
+      "complexity": 130,
+      "markdown": "text #valid and no​tag",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#valid"
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "table-empty-cells",
+      "complexity": 140,
+      "markdown": "| A | B |\n|---|---|\n| | |",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "sf-table",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "table-no-separator",
+      "complexity": 150,
+      "markdown": "| A | B |\n| 1 | 2 |",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "sf-table",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "table-single-column",
+      "complexity": 140,
+      "markdown": "| A |\n|---|\n| 1 |",
+      "cursor": null,
+      "expect": {
+        "widgets": [
+          {
+            "class": "sf-table",
+            "count": 1
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "tag-that-looks-like-heading",
+      "complexity": 140,
+      "markdown": " #tag at start with space",
+      "cursor": null,
+      "expect": {
+        "tags": [
+          "#tag"
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "triple-star-asymmetric",
+      "complexity": 160,
+      "markdown": "***bold-italic** only bold ends*",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "bold-italic"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "unclosed-bold",
+      "complexity": 150,
+      "markdown": "**bold without closing",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-strong",
+            "count": 0
+          }
+        ],
+        "visible_text_contains": "**bold without closing"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "unclosed-fenced-code",
+      "complexity": 160,
+      "markdown": "```\ncode but no closing fence\nmore code",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-code-block"
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "unclosed-inline-code",
+      "complexity": 150,
+      "markdown": "`code without closing",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "`code without closing"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "unclosed-italic",
+      "complexity": 150,
+      "markdown": "*italic without closing",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-emphasis",
+            "count": 0
+          }
+        ],
+        "visible_text_contains": "*italic without closing"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "unclosed-link-bracket",
+      "complexity": 150,
+      "markdown": "[link text without closing",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-link",
+            "count": 0
+          }
+        ],
+        "visible_text_contains": "[link text without closing"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "unclosed-link-url",
+      "complexity": 150,
+      "markdown": "[text](https://example.com",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "text"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "unclosed-strikethrough",
+      "complexity": 150,
+      "markdown": "~~strikethrough without closing",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-strikethrough",
+            "count": 0
+          }
+        ],
+        "visible_text_contains": "~~strikethrough without closing"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "unclosed-wikilink",
+      "complexity": 130,
+      "markdown": "[[unclosed wikilink",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-wikilink",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "wikilink-inside-link-syntax",
+      "complexity": 170,
+      "markdown": "[[[nested]] link](https://example.com)",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "nested"
+      }
+    },
+    {
+      "category": "13-adversarial",
+      "name": "wikilink-with-newline",
+      "complexity": 130,
+      "markdown": "[[note\nwith newline]]",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-wikilink",
+            "count": 0
+          }
+        ]
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "autolink-angle-email",
+      "complexity": 25,
+      "markdown": "Mail <user@example.com> for help.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "user@example.com"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "autolink-angle-url",
+      "complexity": 20,
+      "markdown": "Visit <https://example.com> please.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "https://example.com"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "autolink-bare-url-gfm",
+      "complexity": 25,
+      "markdown": "Visit https://example.com directly.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "https://example.com"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "autolink-bare-www-gfm",
+      "complexity": 25,
+      "markdown": "Try www.example.com today.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "www.example.com"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "autolink-multiple-urls",
+      "complexity": 30,
+      "markdown": "See https://a.com and https://b.com both.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "https://a.com"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "autolink-not-in-code",
+      "complexity": 35,
+      "markdown": "Source: `https://example.com` should not autolink.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "https://example.com"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "bold-italic-underscore-basic",
+      "complexity": 20,
+      "markdown": "This is ___bold italic___ here.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-emphasis"
+          },
+          {
+            "class": "cm-md-strong"
+          }
+        ],
+        "visible_text": "This is bold italic here."
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "bold-underscore-basic",
+      "complexity": 10,
+      "markdown": "This is __bold text__ here.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-strong",
+            "text": "bold text"
+          }
+        ],
+        "visible_text": "This is bold text here."
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "emphasis-mixed-marker-types",
+      "complexity": 25,
+      "markdown": "Mix _italic_ and *italic* and **bold** and __bold__.",
+      "cursor": null,
+      "expect": {
+        "visible_text": "Mix italic and italic and bold and bold."
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "entity-named",
+      "complexity": 20,
+      "markdown": "AT&amp;T has &lt;markup&gt; in it.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "AT"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "entity-numeric-decimal",
+      "complexity": 20,
+      "markdown": "&#65;&#66;&#67; spells ABC.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "spells ABC"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "entity-numeric-hex",
+      "complexity": 25,
+      "markdown": "Snowman: &#x2603; appears.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "Snowman"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "gfm-disallowed-html-iframe",
+      "complexity": 35,
+      "markdown": "Frame: <iframe src='evil.com'></iframe> here.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "Frame"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "gfm-disallowed-html-script",
+      "complexity": 35,
+      "markdown": "Try this: <script>alert('xss')</script> here.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "Try this"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "gfm-disallowed-html-style",
+      "complexity": 35,
+      "markdown": "Look: <style>body{display:none}</style> styled.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "Look"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "gfm-strikethrough-in-list",
+      "complexity": 25,
+      "markdown": "- ~~old item~~\n- new item",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "new item"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "gfm-table-with-alignment",
+      "complexity": 35,
+      "markdown": "| Left | Center | Right |\n|:-----|:------:|------:|\n| 1    | 2      | 3     |",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "Left"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "gfm-task-with-strikethrough",
+      "complexity": 30,
+      "markdown": "- [x] ~~done old~~ replaced",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "replaced"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "hard-break-backslash",
+      "complexity": 25,
+      "markdown": "First line.\\\nSecond line.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "First line"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "hard-break-trailing-spaces",
+      "complexity": 25,
+      "markdown": "First line.  \nSecond line.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "First line"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "html-block-div",
+      "complexity": 35,
+      "markdown": "Before block.\n\n<div class=\"callout\">\n  Block-level html\n</div>\n\nAfter block.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "Before block"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "image-alongside-text",
+      "complexity": 30,
+      "markdown": "Here is ![cat](https://example.com/cat.png) inline.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "Here is"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "image-basic",
+      "complexity": 20,
+      "markdown": "![alt text](https://example.com/cat.png)",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-image-widget"
+          }
+        ]
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "image-empty-alt",
+      "complexity": 20,
+      "markdown": "![](https://example.com/cat.png)",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-image-widget"
+          }
+        ]
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "image-relative-path",
+      "complexity": 25,
+      "markdown": "![diagram](./images/diagram.png)",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-image-widget"
+          }
+        ]
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "image-with-title",
+      "complexity": 25,
+      "markdown": "![alt](https://example.com/x.png \"A title\")",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-image-widget"
+          }
+        ]
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "indented-code-basic",
+      "complexity": 25,
+      "markdown": "A paragraph.\n\n    const x = 1;\n    const y = 2;\n\nBack to prose.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "const x = 1"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "indented-code-mixed-with-list",
+      "complexity": 35,
+      "markdown": "- First item\n\n      code under list\n\n- Second item",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "code under list"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "inline-html-comment",
+      "complexity": 30,
+      "markdown": "Visible <!-- hidden comment --> text.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "Visible"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "inline-html-self-closing",
+      "complexity": 30,
+      "markdown": "A line break<br>here.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "here"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "inline-html-span",
+      "complexity": 30,
+      "markdown": "Plain text with <span>inline html</span> in it.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "inline html"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "italic-underscore-basic",
+      "complexity": 10,
+      "markdown": "This is _italic text_ here.",
+      "cursor": null,
+      "expect": {
+        "decorations": [
+          {
+            "class": "cm-md-emphasis",
+            "text": "italic text"
+          }
+        ],
+        "visible_text": "This is italic text here."
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "list-with-nested-blockquote",
+      "complexity": 35,
+      "markdown": "- List item\n\n  > A quote inside a list.\n\n- Another list item",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "A quote inside a list"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "list-with-paragraph-continuation",
+      "complexity": 30,
+      "markdown": "- First item\n\n  Second paragraph of first item.\n\n- Second item",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "Second paragraph"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "ol-loose-with-blank-lines",
+      "complexity": 25,
+      "markdown": "1. First\n\n2. Second\n\n3. Third",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "First"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "reference-link-basic",
+      "complexity": 30,
+      "markdown": "See [Anthropic][anth] for more.\n\n[anth]: https://anthropic.com",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "Anthropic"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "reference-link-collapsed",
+      "complexity": 30,
+      "markdown": "Look at [Claude][].\n\n[Claude]: https://claude.ai",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "Claude"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "reference-link-shortcut",
+      "complexity": 30,
+      "markdown": "Visit [example].\n\n[example]: https://example.com \"Example title\"",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "example"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "reference-link-undefined",
+      "complexity": 25,
+      "markdown": "Look at [undefined-ref][nope] please.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "undefined-ref"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "soft-break-no-marker",
+      "complexity": 20,
+      "markdown": "First line.\nSecond line.",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "Second line"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "ul-loose-with-blank-lines",
+      "complexity": 25,
+      "markdown": "- First item\n\n- Second item\n\n- Third item",
+      "cursor": null,
+      "expect": {
+        "visible_text_contains": "Second item"
+      }
+    },
+    {
+      "category": "14-commonmark-extras",
+      "name": "underscore-in-word-not-italic",
+      "complexity": 30,
+      "markdown": "snake_case_variable should not italicize.",
+      "cursor": null,
+      "expect": {
+        "visible_text": "snake_case_variable should not italicize."
+      }
+    }
+  ],
+  "count": 268
+}

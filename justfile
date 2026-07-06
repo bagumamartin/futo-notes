@@ -116,11 +116,18 @@ build-android-native: build-rust-android
   cd apps/android
   ./gradlew :app:assembleDebug
 
+# Regenerate the layer-2 harness corpus (apps/ios/Tests/Resources/spec-cases.json)
+# from the markdown-spec YAML cases via the Rust exporter. The JSON is COMMITTED
+# (the Swift test bundle consumes it as a resource) — re-run this and commit the
+# result whenever markdown-spec/cases/** change.
+ios-spec-cases:
+  cargo run -p futo-notes-editor --bin export-spec -- --out apps/ios/Tests/Resources/spec-cases.json
+
 # ── Native unit tests ──
 
-# Swift Testing for the native iOS app — needs the FutoNotesNativeTests target
-# (apps/ios/MODERNIZATION_PLAN.md, workstream D), not added yet, so until then
-# xcodebuild reports "no test action".
+# Swift Testing for the native iOS app (FutoNotesNativeTests, app-hosted) —
+# includes the TextKit 2 layer-2 adapter conformance harness
+# (docs/plan/ios-textkit2-editor-poc.md §6). Needs a booted simulator.
 test-ios-native: build-rust-ios
   #!/usr/bin/env bash
   set -euo pipefail
@@ -129,8 +136,9 @@ test-ios-native: build-rust-ios
   xcodegen generate
   xcodebuild test -project FutoNotesNative.xcodeproj \
     -scheme FutoNotesNative \
-    -destination 'generic/platform=iOS Simulator' \
-    -derivedDataPath .build
+    -destination "id=$(cd ../.. && just sim-udid)" \
+    -derivedDataPath .build \
+    CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="-"
 
 # JVM unit tests for the native Android app (e.g. SyncManagerDefaultsTest).
 # Depends on build-rust-android so the UniFFI Kotlin bindings (gitignored)

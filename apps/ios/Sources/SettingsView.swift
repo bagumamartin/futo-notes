@@ -17,6 +17,11 @@ struct SettingsView: View {
     /// desktop prefs.crashReporting.{enabled,alwaysSend} pair.
     @AppStorage("futo.crashReporting.enabled") private var crashEnabled = true
     @AppStorage("futo.crashReporting.alwaysSend") private var crashAlwaysSend = false
+    #if DEBUG
+        /// TextKit 2 native-editor POC toggle (docs/plan/ios-textkit2-editor-poc.md
+        /// D6). Read by NoteEditorView; debug builds only.
+        @AppStorage("futo.nativeEditorEnabled") private var nativeEditorEnabled = false
+    #endif
 
     @State private var showSync = false
     /// Full reset is guarded by a modal confirmation dialog: tapping the row
@@ -91,6 +96,14 @@ struct SettingsView: View {
                         Text(appVersion).foregroundStyle(.secondary)
                     }
                 }
+
+                #if DEBUG
+                    // Debug-only developer switches (same precedent as the
+                    // Test-crash button below).
+                    Section("Developer") {
+                        Toggle("Native editor (TextKit 2)", isOn: $nativeEditorEnabled)
+                    }
+                #endif
 
                 Section("Danger zone") {
                     Button(role: .destructive) {

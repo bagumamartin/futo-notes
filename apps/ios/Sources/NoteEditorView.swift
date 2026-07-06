@@ -30,6 +30,9 @@ struct NoteEditorView: View {
     @State private var showMove = false
     /// Destructive delete is always confirmed (list.md parity).
     @State private var showDeleteConfirm = false
+    /// TextKit 2 native-editor POC toggle (plan D6, settable from the DEBUG
+    /// Developer section in Settings). Off = the shipping EditorWebView.
+    @AppStorage("futo.nativeEditorEnabled") private var nativeEditorEnabled = false
 
     /// Path of the enclosing NavigationStack. A resolved-wikilink tap REPLACES
     /// the current editor entry (Back returns to the list, not a chain of
@@ -57,28 +60,36 @@ struct NoteEditorView: View {
         // Full-screen editor: no native title header / tag bar / divider — the
         // note's heading and #tags already render inside the editor. Only the
         // standard (inline) nav bar remains for Back + the Rename menu.
-        EditorWebView(
-            content: content,
-            theme: theme,
-            autoFocus: autoFocus,
-            onChange: { newContent in
-                // Data-loss guard: ignore editor change events until the off-main
-                // initial read has landed (`loaded`). The reused WebView mounts
-                // with the new note's content via setContent and can emit an echo
-                // before the disk read returns; saving that echo could clobber the
-                // note on disk. Once loaded, all edits flow through.
-                guard loaded else { return }
-                content = newContent
-                // Publish the live draft so the scenePhase background handler can
-                // flush it before jetsam, even mid-debounce (F8).
-                store.setPendingDraft(
-                    newContent != savedContent ? (id: noteId, content: newContent) : nil)
-                scheduleSave(newContent)
-            },
-            onOpenNote: { id in
-                openLinkedNote(id)
+        Group {
+            if nativeEditorEnabled {
+                // TextKit 2 native editor POC (plan D6 runtime toggle). Same
+                // closure contract as EditorWebView; read-only in P2, so
+                // onChange/onOpenNote are plumbed but never fire yet.
+                EditorTextKitView(
+                    content: content,
+                    theme: theme,
+                    autoFocus: autoFocus,
+                    onChange: { newContent in
+                        handleEditorChange(newContent)
+                    },
+                    onOpenNote: { id in
+                        openLinkedNote(id)
+                    }
+                )
+            } else {
+                EditorWebView(
+                    content: content,
+                    theme: theme,
+                    autoFocus: autoFocus,
+                    onChange: { newContent in
+                        handleEditorChange(newContent)
+                    },
+                    onOpenNote: { id in
+                        openLinkedNote(id)
+                    }
+                )
             }
-        )
+        }
         .ignoresSafeArea(.container, edges: .bottom)
         .background(Theme.background)
         .navigationTitle(titleField)
@@ -178,6 +189,22 @@ struct NoteEditorView: View {
                 savedContent = content
             }
         }
+    }
+
+    /// Shared change path for both editors (web + native TextKit 2).
+    private func handleEditorChange(_ newContent: String) {
+        // Data-loss guard: ignore editor change events until the off-main
+        // initial read has landed (`loaded`). The reused WebView mounts
+        // with the new note's content via setContent and can emit an echo
+        // before the disk read returns; saving that echo could clobber the
+        // note on disk. Once loaded, all edits flow through.
+        guard loaded else { return }
+        content = newContent
+        // Publish the live draft so the scenePhase background handler can
+        // flush it before jetsam, even mid-debounce (F8).
+        store.setPendingDraft(
+            newContent != savedContent ? (id: noteId, content: newContent) : nil)
+        scheduleSave(newContent)
     }
 
     private func scheduleSave(_ newContent: String) {
