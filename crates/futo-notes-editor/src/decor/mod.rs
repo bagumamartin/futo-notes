@@ -22,6 +22,7 @@
 //!   via a substitution widget when it differs from the on-disk title.
 
 pub mod reveal;
+pub mod syntax;
 
 use std::ops::Range;
 
@@ -228,6 +229,12 @@ pub struct LineDecor {
     pub elements: Vec<StyleSpan>,
     /// Set when the whole line renders as an atomic block widget.
     pub block: Option<BlockRole>,
+    /// For an INTERIOR fenced-code content line: the fence language (empty
+    /// string ⇒ default lexer). `None` for every non-code line and for the
+    /// opening/closing fence marker lines. Drives paint-time syntax coloring
+    /// in the element layer only — it never enters `spans`/`elements`, so the
+    /// decoration-model fixtures are unaffected.
+    pub code_lang: Option<String>,
 }
 
 /// A style mark before clipping/splitting (may overlap other marks).
@@ -559,6 +566,7 @@ pub fn line_decorations(
         spans,
         elements,
         block,
+        code_lang: None,
     }
 }
 
@@ -660,10 +668,19 @@ fn fence_line_decorations(
         }
     };
 
+    // Interior content lines carry the fence language for paint-time syntax
+    // highlighting; the opener/closer marker lines do not (None => no coloring).
+    let code_lang = if line == region.open_line || is_closing {
+        None
+    } else {
+        Some(region.lang.clone().unwrap_or_default())
+    };
+
     LineDecor {
         line_style: Some(LineStyle::CodeBlock(pos)),
         conceals,
         widgets,
+        code_lang,
         ..Default::default()
     }
 }

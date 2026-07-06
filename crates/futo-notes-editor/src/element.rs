@@ -13,14 +13,14 @@
 use std::ops::Range;
 
 use gpui::{
-    fill, point, prelude::*, px, relative, size, App, Bounds, CursorStyle, Element, ElementId,
-    ElementInputHandler, Entity, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
-    LayoutId, PaintQuad, Pixels, ShapedLine, SharedString, StrikethroughStyle, Style, TextAlign,
-    TextRun, Window, WrappedLine,
+    fill, point, prelude::*, px, quad, relative, size, App, BorderStyle, Bounds, CursorStyle,
+    Element, ElementId, ElementInputHandler, Entity, FontStyle, FontWeight, GlobalElementId, Hitbox,
+    HitboxBehavior, LayoutId, PaintQuad, Pixels, ShapedLine, SharedString, StrikethroughStyle,
+    Style, TextAlign, TextRun, Window, WrappedLine,
 };
 
 use crate::decor::reveal::RevealState;
-use crate::decor::{line_decorations, BlockRole, LineDecor, LineStyle, StyleKind, WidgetKind};
+use crate::decor::{line_decorations, syntax, BlockRole, LineDecor, LineStyle, StyleKind, WidgetKind};
 use crate::display::map::{compose_display, compose_display_with};
 use crate::display::wrap::TextLayout;
 use crate::display::{DisplayLine, MapBias};
@@ -36,6 +36,14 @@ const IMAGE_ESTIMATED_HEIGHT: f32 = 200.;
 const MAX_IMAGE_HEIGHT: f32 = 300.;
 const TABLE_CELL_PAD_X: f32 = 8.;
 const TABLE_ROW_PAD_Y: f32 = 4.;
+
+/// Blockquote layout: each nesting level indents the line's text by
+/// `QUOTE_STEP`; that level's gutter bar (`QUOTE_BAR_WIDTH` wide) sits
+/// `QUOTE_BAR_LEFT` into its column, leaving a clear gap before the text so
+/// the bar never intersects a glyph (the old bug) and nested levels separate.
+const QUOTE_STEP: f32 = 22.;
+const QUOTE_BAR_LEFT: f32 = 4.;
+const QUOTE_BAR_WIDTH: f32 = 3.;
 
 /// Production text layout: wraps gpui shaping. Units are pixels.
 pub(crate) struct GpuiLayout<'a> {
@@ -157,10 +165,29 @@ fn style_runs(
             runs.push(base(start - pos));
         }
         let mut run = base(end - start);
+        // Heading text drives per-level weight + color (the shaped line already
+        // carries the per-level font size). A Strong mark on the SAME run —
+        // `**bold**` inside a heading — goes heavier than the heading itself.
+        let heading_level = styles.iter().find_map(|k| match k {
+            StyleKind::HeadingText(l) => Some(*l),
+            _ => None,
+        });
+        if let Some(level) = heading_level {
+            run.color = style.heading_color(level);
+            run.font.weight = if styles.iter().any(|k| matches!(k, StyleKind::Strong)) {
+                FontWeight::BLACK
+            } else {
+                EditorStyle::heading_weight(level)
+            };
+        }
         for kind in styles {
             match kind {
-                StyleKind::HeadingText(_) | StyleKind::Strong => {
-                    run.font.weight = FontWeight::BOLD;
+                // Heading weight/color handled in the pre-scan above.
+                StyleKind::HeadingText(_) => {}
+                StyleKind::Strong => {
+                    if heading_level.is_none() {
+                        run.font.weight = FontWeight::BOLD;
+                    }
                 }
                 StyleKind::Emphasis => run.font.style = FontStyle::Italic,
                 StyleKind::Strikethrough => {
@@ -191,6 +218,46 @@ fn style_runs(
     }
     if runs.is_empty() {
         runs.push(base(0));
+    }
+    runs
+}
+
+/// TextRuns for a fenced-code CONTENT line: `code_font` throughout, with each
+/// tokenizer span recolored by its [`syntax::SyntaxClass`]. Gaps (plain
+/// identifiers, punctuation, whitespace) fall back to the base code color.
+/// Tokens are line-local display offsets (display == source for code lines).
+fn code_syntax_runs(
+    style: &EditorStyle,
+    display_len: usize,
+    tokens: &[(Range<usize>, syntax::SyntaxClass)],
+) -> Vec<TextRun> {
+    let font = style.code_font();
+    let run = |len: usize, color: gpui::Hsla| TextRun {
+        len,
+        font: font.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let mut runs: Vec<TextRun> = Vec::new();
+    let mut pos = 0usize;
+    for (range, class) in tokens {
+        let (s, e) = (range.start.min(display_len), range.end.min(display_len));
+        if s < pos || s >= e {
+            continue;
+        }
+        if s > pos {
+            runs.push(run(s - pos, style.text_color));
+        }
+        runs.push(run(e - s, style.syntax_color(*class)));
+        pos = e;
+    }
+    if pos < display_len {
+        runs.push(run(display_len - pos, style.text_color));
+    }
+    if runs.is_empty() {
+        runs.push(run(0, style.text_color));
     }
     runs
 }
@@ -439,6 +506,7 @@ impl EditorElement {
             wrapped,
             display,
             line_height: real_height,
+            indent: px(0.),
             checkboxes: Vec::new(),
             links: Vec::new(),
             block: Some(role),
@@ -777,6 +845,13 @@ impl Element for EditorElement {
                 let font_size = style.font_size_for(decor.line_style.as_ref());
                 let line_height = style.line_height_for(decor.line_style.as_ref());
 
+                // Blockquote lines indent their text by nesting depth so the
+                // gutter bars sit to the LEFT of the text (see QUOTE_STEP).
+                let line_indent = match decor.line_style {
+                    Some(LineStyle::Quote { depth }) => px(QUOTE_STEP * depth as f32),
+                    _ => px(0.),
+                };
+
                 // Map styled spans to display coordinates for TextRuns.
                 let mapping = DisplayLine {
                     doc_line,
@@ -795,17 +870,32 @@ impl Element for EditorElement {
                         )
                     })
                     .collect();
-                let runs = style_runs(
-                    &style,
-                    decor.line_style.as_ref(),
-                    display_text.len(),
-                    &display_spans,
-                );
+                // Fenced-code content lines get paint-time syntax highlighting
+                // (code_lang is Some only for interior lines); everything else
+                // uses the standard decoration runs.
+                let runs = match &decor.code_lang {
+                    Some(lang) => {
+                        let tokens = syntax::highlight_line(lang, &display_text);
+                        code_syntax_runs(&style, display_text.len(), &tokens)
+                    }
+                    None => style_runs(
+                        &style,
+                        decor.line_style.as_ref(),
+                        display_text.len(),
+                        &display_spans,
+                    ),
+                };
 
                 let shared: SharedString = display_text.clone().into();
                 let mut shaped = window
                     .text_system()
-                    .shape_text(shared, font_size, &runs, Some(wrap_width), None)
+                    .shape_text(
+                        shared,
+                        font_size,
+                        &runs,
+                        Some((wrap_width - line_indent).max(px(1.))),
+                        None,
+                    )
                     .expect("shape_text on a single line");
                 let wrapped = shaped.remove(0);
                 let rows = row_ranges(&wrapped, display_text.len());
@@ -826,16 +916,19 @@ impl Element for EditorElement {
                     ));
                 }
 
-                // Blockquote lines carry one vertical bar per nesting level.
+                // Blockquote lines carry one vertical bar per nesting level,
+                // each seated in its own indent column (QUOTE_STEP) so the bar
+                // sits left of the text with a gap instead of over the glyphs.
                 if let Some(LineStyle::Quote { depth }) = decor.line_style {
                     for level in 0..depth as usize {
-                        let bar_x = bounds.left() + px(2.) + px(10.) * level as f32;
+                        let bar_x =
+                            bounds.left() + px(QUOTE_STEP * level as f32 + QUOTE_BAR_LEFT);
                         quads.push(fill(
                             Bounds::new(
                                 point(bar_x, bounds.top() + y - scroll_top),
-                                size(px(3.), real_height),
+                                size(px(QUOTE_BAR_WIDTH), real_height),
                             ),
-                            style.marker_color(),
+                            style.quote_bar(),
                         ));
                     }
                 }
@@ -848,21 +941,61 @@ impl Element for EditorElement {
                     if let WidgetKind::Checkbox { checked } = w {
                         let disp = display.display_for_doc(range.start, MapBias::Start);
                         if let Some(pos) = wrapped.position_for_index(disp, line_height) {
-                            let sq = px(13.);
+                            let sq = px(14.);
+                            let radius = px(4.);
                             let origin = point(
-                                bounds.left() + pos.x,
+                                bounds.left() + line_indent + pos.x,
                                 bounds.top() + y + pos.y - scroll_top
                                     + (line_height - sq) / 2.,
                             );
                             let box_bounds = Bounds::new(origin, size(sq, sq));
-                            quads.push(fill(
-                                box_bounds,
-                                if *checked {
-                                    style.caret_color
-                                } else {
-                                    style.code_background()
-                                },
-                            ));
+                            if *checked {
+                                // Accent-filled rounded box (border == fill so the
+                                // footprint doesn't shift on toggle) + a bold ✓.
+                                let accent = style.checkbox_checked_bg();
+                                quads.push(quad(
+                                    box_bounds,
+                                    radius,
+                                    accent,
+                                    px(1.5),
+                                    accent,
+                                    BorderStyle::Solid,
+                                ));
+                                let mut check_font = style.font.clone();
+                                check_font.weight = FontWeight::BOLD;
+                                let check_run = TextRun {
+                                    len: "✓".len(),
+                                    font: check_font,
+                                    color: style.checkbox_check(),
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                };
+                                let shaped_check = window.text_system().shape_line(
+                                    "✓".into(),
+                                    px(11.),
+                                    &[check_run],
+                                    None,
+                                );
+                                let dx = (sq - shaped_check.width).max(px(0.)) / 2.;
+                                // line_height == sq → ShapedLine::paint vertically
+                                // centers the glyph inside the box.
+                                texts.push(ExtraText {
+                                    shaped: shaped_check,
+                                    origin: point(box_bounds.left() + dx, box_bounds.top()),
+                                    line_height: sq,
+                                });
+                            } else {
+                                // Empty rounded box: visible border, subtle fill.
+                                quads.push(quad(
+                                    box_bounds,
+                                    radius,
+                                    style.checkbox_fill(),
+                                    px(1.5),
+                                    style.checkbox_border(),
+                                    BorderStyle::Solid,
+                                ));
+                            }
                             // TS wrapper gives a ~28px tap target.
                             let hit = Bounds::centered_at(
                                 box_bounds.center(),
@@ -929,7 +1062,7 @@ impl Element for EditorElement {
                         let row_origin_x = ux(row.start);
                         let hit = Bounds::new(
                             point(
-                                bounds.left() + ux(s) - row_origin_x,
+                                bounds.left() + line_indent + ux(s) - row_origin_x,
                                 bounds.top() + y + line_height * row_ix as f32 - scroll_top,
                             ),
                             size(ux(e) - ux(s), line_height),
@@ -963,7 +1096,7 @@ impl Element for EditorElement {
                         let row_y = y + line_height * row_ix as f32 - scroll_top;
                         quads.push(fill(
                             Bounds::new(
-                                point(bounds.left() + x0, bounds.top() + row_y),
+                                point(bounds.left() + line_indent + x0, bounds.top() + row_y),
                                 size((x1 - x0).max(px(2.)), line_height),
                             ),
                             style.selection_color,
@@ -980,7 +1113,7 @@ impl Element for EditorElement {
                         caret = Some(fill(
                             Bounds::new(
                                 point(
-                                    bounds.left() + pos.x,
+                                    bounds.left() + line_indent + pos.x,
                                     bounds.top() + y + pos.y - scroll_top,
                                 ),
                                 size(px(1.5), line_height),
@@ -1007,6 +1140,7 @@ impl Element for EditorElement {
                     wrapped,
                     display,
                     line_height,
+                    indent: line_indent,
                     checkboxes,
                     links,
                     block: None,
@@ -1065,7 +1199,7 @@ impl Element for EditorElement {
                 continue;
             }
             let origin = point(
-                bounds.left(),
+                bounds.left() + line.indent,
                 bounds.top() + line.y - prepaint.scroll_top,
             );
             line.wrapped

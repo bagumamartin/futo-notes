@@ -44,15 +44,21 @@ this file states the behaviors a human cares about.
 
 ## Markdown elements (rendered / decorated)
 
-- Headings h1–h6, with inline emphasis / code / wikilinks inside.
+- Headings h1–h6, with a distinct per-level size ramp (h1 largest → h6
+  smallest; h5/h6 muted by alpha) and inline emphasis / code / wikilinks inside.
 - Emphasis: bold, italic, bold-italic, strikethrough — `*` and `_` markers.
 - Code: inline (single and double backtick) and fenced (``` ``` ``` or `~~~`,
-  with optional language).
+  with optional language). Fenced-code content is syntax-highlighted by
+  language (keyword / type / function / string / number / comment classes,
+  Atom One Light/Dark palette; unknown languages still color strings, numbers,
+  and comments).
 - Links: `[text](url)`, autolinks `<url>`, and bare GFM URLs.
-- Blockquotes including nested; the `>` marker is dimmed when the cursor is on
-  the line.
+- Blockquotes including nested; each nesting level indents the line's text and
+  draws a gutter bar to the LEFT of that text (the bar never overlaps a glyph),
+  and the `>` marker is dimmed when the cursor is on the line.
 - Lists: ordered, unordered, nested, and task checkboxes (checked / unchecked /
-  uppercase `X`).
+  uppercase `X`) — rendered as a real control: an outlined rounded box when
+  open, an accent-filled rounded box with a checkmark when done.
 - A list item that wraps does **not** hanging-indent its continuation lines:
   wrapped lines start at the left margin — only the first visual line carries
   the nesting indent + marker. Applies to bullets, ordered items, and task

@@ -339,26 +339,56 @@ impl EditorStyle {
     // literal, so new fields would break it.
 
     pub fn heading_font_size(level: u8) -> Pixels {
+        // Steps 5/4/3/1.5/1.5 px: the top four levels are ≥3px apart so they
+        // read as distinct even on a single-weight font; h5/h6 lean on the
+        // color mute in `heading_color` where size can no longer carry it.
         match level {
             1 => px(28.),
             2 => px(23.),
-            3 => px(20.),
-            4 => px(18.),
-            5 => px(16.),
-            _ => px(14.),
+            3 => px(19.),
+            4 => px(16.),
+            5 => px(14.5),
+            _ => px(13.),
         }
     }
 
     pub fn heading_line_height(level: u8) -> Pixels {
         let ratio = match level {
-            1 => 1.1,
-            2 => 1.15,
-            3 => 1.2,
-            4 => 1.25,
-            5 => 1.3,
+            1 => 1.2,
+            2 => 1.2,
+            3 => 1.25,
+            4 => 1.3,
+            5 => 1.35,
             _ => 1.4,
         };
         Self::heading_font_size(level) * ratio
+    }
+
+    /// Per-level heading weight ramp (h1/h2 heaviest, tapering to h6). Renders
+    /// fully only with a font that ships the whole 100–900 range; a family with
+    /// just Regular/Bold snaps 600/700/800 to Bold — the size + color ramps
+    /// still keep every level distinct there.
+    pub fn heading_weight(level: u8) -> gpui::FontWeight {
+        match level {
+            1 | 2 => gpui::FontWeight::EXTRA_BOLD,
+            3 | 4 => gpui::FontWeight::BOLD,
+            _ => gpui::FontWeight::SEMIBOLD,
+        }
+    }
+
+    /// Per-level heading color: h1–h4 full text color; h5/h6 mute via alpha
+    /// (same blend-toward-bg technique as `marker_color`), so the smallest
+    /// headings read as labels in both themes.
+    pub fn heading_color(&self, level: u8) -> gpui::Hsla {
+        let mute = match level {
+            5 => 0.78,
+            6 => 0.60,
+            _ => return self.text_color,
+        };
+        gpui::Hsla {
+            a: self.text_color.a * mute,
+            ..self.text_color
+        }
     }
 
     pub fn font_size_for(&self, line_style: Option<&LineStyle>) -> Pixels {
@@ -395,6 +425,66 @@ impl EditorStyle {
             a: 0.07,
             ..self.text_color
         }
+    }
+
+    /// Blockquote gutter bar (muted, theme-derived).
+    pub fn quote_bar(&self) -> gpui::Hsla {
+        gpui::Hsla {
+            a: 0.32,
+            ..self.text_color
+        }
+    }
+
+    /// Unchecked task-checkbox border (muted, same weight as dimmed markers).
+    pub fn checkbox_border(&self) -> gpui::Hsla {
+        gpui::Hsla {
+            a: 0.45,
+            ..self.text_color
+        }
+    }
+
+    /// Subtle recessed fill behind an unchecked task box.
+    pub fn checkbox_fill(&self) -> gpui::Hsla {
+        gpui::Hsla {
+            a: 0.04,
+            ..self.text_color
+        }
+    }
+
+    /// Checked task-checkbox fill (the accent).
+    pub fn checkbox_checked_bg(&self) -> gpui::Hsla {
+        self.caret_color
+    }
+
+    /// On-accent checkmark glyph color (white reads on the orange accent).
+    pub fn checkbox_check(&self) -> gpui::Hsla {
+        gpui::white()
+    }
+
+    /// True for a dark theme (light text over a dark background).
+    pub fn is_dark(&self) -> bool {
+        self.text_color.l >= 0.5
+    }
+
+    /// Fenced-code token color (Atom One Light / One Dark), polarity picked
+    /// from the text color like [`Self::popup_background`].
+    pub fn syntax_color(&self, class: crate::decor::syntax::SyntaxClass) -> gpui::Hsla {
+        use crate::decor::syntax::SyntaxClass as S;
+        let hex: u32 = match (class, self.is_dark()) {
+            (S::Keyword, false) => 0xA626A4,
+            (S::Keyword, true) => 0xC678DD,
+            (S::String, false) => 0x50A14F,
+            (S::String, true) => 0x98C379,
+            (S::Comment, false) => 0xA0A1A7,
+            (S::Comment, true) => 0x5C6370,
+            (S::Number, false) => 0x986801,
+            (S::Number, true) => 0xD19A66,
+            (S::Type, false) => 0xC18401,
+            (S::Type, true) => 0xE5C07B,
+            (S::Function, false) => 0x4078F2,
+            (S::Function, true) => 0x61AFEF,
+        };
+        gpui::rgb(hex).into()
     }
 
     /// Opaque surface behind popups (slash menu / autocomplete / selection
@@ -447,6 +537,10 @@ pub(crate) struct FrameLine {
     /// Row height for this line (headings render taller than body text;
     /// block widget lines report the WIDGET height with a single row).
     pub line_height: Pixels,
+    /// Left indent (blockquote gutter) applied to this line's painted text and
+    /// EVERY derived x-coordinate: caret, selection, checkbox, link hitboxes,
+    /// and the reverse mouse hit-testing. `px(0.)` for ordinary lines.
+    pub indent: Pixels,
     /// Checkbox hit targets (window coords at paint time), inflated past
     /// the painted glyph for a comfortable click target.
     pub checkboxes: Vec<Bounds<Pixels>>,
@@ -1992,7 +2086,7 @@ impl MarkdownEditor {
                 if line.block == Some(crate::decor::BlockRole::Image) {
                     return self.buffer.line_end_byte(line.doc_line);
                 }
-                let local = gpui::point(x.max(px(0.)), y - line.y);
+                let local = gpui::point((x - line.indent).max(px(0.)), y - line.y);
                 let ix = match line.wrapped.closest_index_for_position(local, line.line_height)
                 {
                     Ok(ix) | Err(ix) => ix,
@@ -2037,7 +2131,7 @@ impl MarkdownEditor {
             if y < line.y || y >= line.y + height {
                 continue;
             }
-            let local = gpui::point(x.max(px(0.)), y - line.y);
+            let local = gpui::point((x - line.indent).max(px(0.)), y - line.y);
             let ix = match line.wrapped.index_for_position(local, line.line_height) {
                 Ok(ix) => ix,
                 // Between/past glyphs — not ON a link's text.
@@ -2282,7 +2376,7 @@ impl MarkdownEditor {
         let pos = line.wrapped.position_for_index(display, line.line_height)?;
         Some((
             point(
-                frame.bounds.left() + pos.x,
+                frame.bounds.left() + line.indent + pos.x,
                 frame.bounds.top() + line.y - frame.scroll_top + pos.y,
             ),
             line.line_height,
@@ -2804,7 +2898,7 @@ impl EntityInputHandler for MarkdownEditor {
             .wrapped
             .position_for_index(display, frame_line.line_height)?;
         let origin = gpui::point(
-            element_bounds.left() + pos.x,
+            element_bounds.left() + frame_line.indent + pos.x,
             element_bounds.top() + frame_line.y - frame.scroll_top + pos.y,
         );
         Some(Bounds::new(

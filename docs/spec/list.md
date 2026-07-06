@@ -54,7 +54,11 @@ new-note affordances.
   `NoteMetadata.richPreview`. *(iOS native)* renders it via `AttributedString`
   (`.inlineOnlyPreservingWhitespace`) → NoteListView.swift `NoteRow`; *(Android
   native)* via a small inline-markdown `AnnotatedString` parser → NoteCard.kt /
-  InlineMarkdown.kt.
+  InlineMarkdown.kt. *(GPUI desktop)* renders the same `richPreview` via
+  `rich_preview.rs`, with task-line previews shown as a small painted checkbox
+  affordance (accent-filled when done, muted outline when open) instead of the
+  raw ☐/☑ glyphs, adjacent note rows separated by a subtle hairline divider
+  (inset to the row's indent), and a semibold title over the muted preview.
   > **Gap:** Tauri desktop sidebar note rows show the **title only** — no body
   > preview at all. The single-line, markdown-opaque `make_preview` snippet
   > appears on the For-You feed cards (`ForYouPage.svelte`), not in the sidebar

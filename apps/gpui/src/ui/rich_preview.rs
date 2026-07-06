@@ -97,10 +97,37 @@ fn is_noise(line: &str, title_trim: &str) -> bool {
     })
 }
 
+/// A `make_rich_preview` task line begins with `☐ ` (to-do) or `☑ ` (done)
+/// — the raw ballot chars the model emits for `- [ ]` / `- [x]`. Returns
+/// `(checked, rest_of_line)` so the row can paint a real checkbox instead of
+/// rendering the ballot glyph (which the UI font shows as an unstyled box).
+/// `None` for non-task lines.
+fn split_task_marker(line: &str) -> Option<(bool, &str)> {
+    line.strip_prefix("☐ ")
+        .map(|rest| (false, rest))
+        .or_else(|| line.strip_prefix("☑ ").map(|rest| (true, rest)))
+}
+
+/// A small painted checkbox affordance for a task-line preview. Rendered as a
+/// bordered/filled rounded square (never a glyph), so it can't fall back to
+/// the "hollow box" the raw `☐`/`☑` chars produce. Echoes the editor's
+/// checkbox: accent-filled = done, muted outline = to-do.
+fn task_checkbox(checked: bool, colors: &ThemeColors) -> gpui::AnyElement {
+    let mut b = div().flex_none().size(px(11.)).rounded(px(3.));
+    if checked {
+        b = b.bg(colors.primary);
+    } else {
+        let mut outline = colors.muted;
+        outline.a = 0.7;
+        b = b.border_1().border_color(outline);
+    }
+    b.into_any_element()
+}
+
 /// A styled preview element for a note row. Drops title-echo and pure-tag
 /// lines (see [`is_noise`]) so the preview shows real body content.
 pub fn rich_preview(preview: &str, title: &str, colors: &ThemeColors) -> gpui::AnyElement {
-    let mut col = div().flex().flex_col().gap(px(1.));
+    let mut col = div().flex().flex_col().gap(px(2.));
     let title_trim = title.trim();
     let mut shown = 0;
     for line in preview.lines() {
@@ -110,16 +137,39 @@ pub fn rich_preview(preview: &str, title: &str, colors: &ThemeColors) -> gpui::A
         if is_noise(line, title_trim) {
             continue;
         }
-        let (display, highlights) = line_display(line, colors);
-        col = col.child(
-            div()
-                .w_full()
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(
-                    StyledText::new(SharedString::from(display)).with_highlights(highlights),
-                ),
-        );
+        if let Some((checked, rest)) = split_task_marker(line) {
+            let (display, highlights) = line_display(rest, colors);
+            col = col.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(task_checkbox(checked, colors))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(
+                                StyledText::new(SharedString::from(display))
+                                    .with_highlights(highlights),
+                            ),
+                    ),
+            );
+        } else {
+            let (display, highlights) = line_display(line, colors);
+            col = col.child(
+                div()
+                    .w_full()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(
+                        StyledText::new(SharedString::from(display)).with_highlights(highlights),
+                    ),
+            );
+        }
         shown += 1;
     }
     col.text_size(px(11.))
@@ -153,6 +203,15 @@ mod tests {
         let (display, hl) = line_display("just plain text", &light_colors());
         assert_eq!(display, "just plain text");
         assert!(hl.is_empty());
+    }
+
+    #[test]
+    fn splits_task_marker() {
+        assert_eq!(split_task_marker("☐ buy milk"), Some((false, "buy milk")));
+        assert_eq!(split_task_marker("☑ done thing"), Some((true, "done thing")));
+        assert_eq!(split_task_marker("• bullet"), None);
+        assert_eq!(split_task_marker("plain text"), None);
+        assert_eq!(split_task_marker("☐nospace"), None); // needs the trailing space
     }
 
     #[test]

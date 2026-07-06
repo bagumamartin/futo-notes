@@ -463,6 +463,7 @@ impl Sidebar {
                     .child(
                         div()
                             .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(colors.text)
                             .overflow_hidden()
                             .text_ellipsis()
@@ -488,7 +489,7 @@ impl Sidebar {
                     .pl(px(8. + depth as f32 * 14.))
                     .flex()
                     .flex_col()
-                    .gap_0p5()
+                    .gap(px(3.))
                     .cursor_pointer()
                     .rounded(px(6.))
                     .hover(move |s| s.bg(colors.border))
@@ -531,7 +532,7 @@ impl Sidebar {
                     .child(
                         div()
                             .text_size(px(13.))
-                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(colors.text)
                             .overflow_hidden()
                             .text_ellipsis()
@@ -542,7 +543,26 @@ impl Sidebar {
                         &preview, &title, &colors,
                     ));
                 }
-                el.into_any_element()
+                // Subtle hairline below the interactive pill so multi-line note
+                // rows stop bleeding into each other. Softer than the hover
+                // fill (full `colors.border`) so hover/selection stays legible;
+                // inset to the row's content indent so it reads as a tree
+                // separator. Kept OUTSIDE the pill so the rounded hover survives.
+                let mut divider = colors.border;
+                divider.a = 0.6;
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .child(el)
+                    .child(
+                        div()
+                            .h(px(1.))
+                            .ml(px(8. + depth as f32 * 14.))
+                            .mr(px(8.))
+                            .bg(divider),
+                    )
+                    .into_any_element()
             }
         }
     }
