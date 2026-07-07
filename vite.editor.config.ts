@@ -35,7 +35,7 @@ export default defineConfig({
   },
   resolve: {
     alias: {
-      '$lib': path.resolve(__dirname, './src/lib'),
+      $lib: path.resolve(__dirname, './src/lib'),
       '@': path.resolve(__dirname, './'),
       '/src': path.resolve(__dirname, './src'),
       '@futo-notes/shared': path.resolve(__dirname, './packages/shared/src'),

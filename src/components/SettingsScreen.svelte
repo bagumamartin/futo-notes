@@ -3,7 +3,13 @@
   import { deleteAllNotes } from '$lib/notes.svelte';
   import { getAppState, getCachedPreferences, savePreferences } from '$lib/appState';
   import { applyThemePreference, type ThemePreference } from '$lib/theme';
-  import { connectE2ee, disconnectE2ee, hasStoredSyncPassword, forgetStoredSyncPassword, setSyncProgressListener } from '$lib/syncServiceE2ee';
+  import {
+    connectE2ee,
+    disconnectE2ee,
+    hasStoredSyncPassword,
+    forgetStoredSyncPassword,
+    setSyncProgressListener,
+  } from '$lib/syncServiceE2ee';
   import { requestSyncV2 } from '$lib/autoSyncV2';
   import { getSyncErrorMessage } from '$lib/syncErrorMessage';
   import { getAppVersion } from '$lib/crashHandler';
@@ -34,7 +40,10 @@
 
   // Sync MVP preferences
   const appState = getAppState();
-  let syncUrl = $state(appState.e2eeServerUrl || (import.meta.env.DEV && !appState.e2eeAuthToken ? 'http://127.0.0.1:3100' : ''));
+  let syncUrl = $state(
+    appState.e2eeServerUrl ||
+      (import.meta.env.DEV && !appState.e2eeAuthToken ? 'http://127.0.0.1:3100' : ''),
+  );
   let syncPassword = $state('');
   let syncBusy = $state(false);
   let syncStatus = $state(prefs.sync.lastError ? `Last error: ${prefs.sync.lastError}` : '');
@@ -57,7 +66,7 @@
         notesDir = cfg.notesDir;
         isCustomDir = cfg.isCustomDir;
         defaultNotesDir = cfg.defaultNotesDir;
-      })
+      }),
     );
   }
 
@@ -67,7 +76,7 @@
     if (typeof picked !== 'string') return;
     const confirmed = await confirmDialog(
       `Move your notes directory to:\n${picked}\n\nExisting notes in the current directory will NOT be moved. The app will restart.`,
-      { title: 'Change notes directory', kind: 'warning' }
+      { title: 'Change notes directory', kind: 'warning' },
     );
     if (!confirmed) return;
     const { setNotesDir } = await import('$lib/platform/tauri');
@@ -79,7 +88,7 @@
   async function handleResetDir(): Promise<void> {
     const confirmed = await confirmDialog(
       `Reset notes directory to the default location?\n${defaultNotesDir}\n\nThe app will restart.`,
-      { title: 'Reset notes directory', kind: 'warning' }
+      { title: 'Reset notes directory', kind: 'warning' },
     );
     if (!confirmed) return;
     const { setNotesDir } = await import('$lib/platform/tauri');
@@ -110,9 +119,12 @@
       // that's what triggers the notes-list refresh after new files land.
       // connectE2ee has already cached the vault key, so no password needed.
       setSyncProgressListener((p) => {
-        const label = p.phase === 'reconciling' ? 'Reconciling'
-          : p.phase === 'pushing' ? 'Uploading'
-          : 'Downloading';
+        const label =
+          p.phase === 'reconciling'
+            ? 'Reconciling'
+            : p.phase === 'pushing'
+              ? 'Uploading'
+              : 'Downloading';
         connectSyncPhase = `${label} ${p.current}/${p.total}…`;
       });
       try {
@@ -149,7 +161,10 @@
   }
 
   async function confirmResetConnection(): Promise<void> {
-    const confirmed = await confirmDialog('Are you sure you want to reset the connection?', { title: 'Reset connection', kind: 'warning' });
+    const confirmed = await confirmDialog('Are you sure you want to reset the connection?', {
+      title: 'Reset connection',
+      kind: 'warning',
+    });
     if (!confirmed) return;
     hasSyncToken = false;
     syncPassword = '';
@@ -161,7 +176,7 @@
   async function handleForgetPassword(): Promise<void> {
     const confirmed = await confirmDialog(
       'Forget the saved sync password? You will be asked to re-enter it to sync after the next restart.',
-      { title: 'Forget password', kind: 'warning' }
+      { title: 'Forget password', kind: 'warning' },
     );
     if (!confirmed) return;
     await forgetStoredSyncPassword();
@@ -256,29 +271,48 @@
   }
 </script>
 
-<div class="settings-overlay" role="button" tabindex="-1" onclick={() => !connectSyncing && !nuking && onclose()} onkeydown={(e) => e.key === 'Escape' && !connectSyncing && !nuking && onclose()}>
-  <div class="settings-panel" role="dialog" aria-modal="true" tabindex="-1" onclick={(e) => e.stopPropagation()} onkeydown={(e) => e.stopPropagation()}>
+<div
+  class="settings-overlay"
+  role="button"
+  tabindex="-1"
+  onclick={() => !connectSyncing && !nuking && onclose()}
+  onkeydown={(e) => e.key === 'Escape' && !connectSyncing && !nuking && onclose()}
+>
+  <div
+    class="settings-panel"
+    role="dialog"
+    aria-modal="true"
+    tabindex="-1"
+    onclick={(e) => e.stopPropagation()}
+    onkeydown={(e) => e.stopPropagation()}
+  >
     <div class="settings-header">
       <h2 class="settings-title">Settings</h2>
       {#if !connectSyncing && !nuking}
-        <button class="settings-close" aria-label="Close settings" onclick={onclose}>&times;</button>
+        <button class="settings-close" aria-label="Close settings" onclick={onclose}>&times;</button
+        >
       {/if}
     </div>
 
     <div class="settings-content">
       {#if isDesktop && notesDir}
-      <section class="settings-section">
-        <h3 class="settings-section-title">Storage</h3>
-        <div class="settings-card">
-          <p class="settings-btn-desc">{notesDir}</p>
-          <div class="settings-actions" style="margin-top: 10px">
-            <button class="settings-btn settings-btn-inline" onclick={() => void handleChangeDir()}>Change directory</button>
+        <section class="settings-section">
+          <h3 class="settings-section-title">Storage</h3>
+          <div class="settings-card">
+            <p class="settings-btn-desc">{notesDir}</p>
+            <div class="settings-actions" style="margin-top: 10px">
+              <button
+                class="settings-btn settings-btn-inline"
+                onclick={() => void handleChangeDir()}>Change directory</button
+              >
+            </div>
+            {#if isCustomDir}
+              <button class="settings-link-btn" onclick={() => void handleResetDir()}
+                >Reset to default</button
+              >
+            {/if}
           </div>
-          {#if isCustomDir}
-            <button class="settings-link-btn" onclick={() => void handleResetDir()}>Reset to default</button>
-          {/if}
-        </div>
-      </section>
+        </section>
       {/if}
 
       <section class="settings-section">
@@ -289,121 +323,149 @@
               class="settings-segment"
               class:active={themePreference === 'auto'}
               onclick={() => void setThemePreference('auto')}
-              aria-pressed={themePreference === 'auto'}
-            >Auto</button>
+              aria-pressed={themePreference === 'auto'}>Auto</button
+            >
             <button
               class="settings-segment"
               class:active={themePreference === 'dark'}
               onclick={() => void setThemePreference('dark')}
-              aria-pressed={themePreference === 'dark'}
-            >Dark</button>
+              aria-pressed={themePreference === 'dark'}>Dark</button
+            >
             <button
               class="settings-segment"
               class:active={themePreference === 'light'}
               onclick={() => void setThemePreference('light')}
-              aria-pressed={themePreference === 'light'}
-            >Light</button>
+              aria-pressed={themePreference === 'light'}>Light</button
+            >
           </div>
           <p class="settings-btn-desc settings-hint">Auto follows your system theme.</p>
         </div>
       </section>
 
       {#if hasFileSystem}
-      <section class="settings-section">
-        <h3 class="settings-section-title">Sync</h3>
-        <div class="settings-card">
-          <label class="settings-input-label" for="sync-url">Server URL</label>
-          <input
-            id="sync-url"
-            class="settings-input"
-            class:settings-input-readonly={hasSyncToken}
-            type="text"
-            bind:value={syncUrl}
-            onblur={persistSyncUrl}
-            onclick={handleUrlClick}
-            readonly={hasSyncToken}
-            placeholder="notes.example.com"
-            autocapitalize="off"
-            autocomplete="off"
-            spellcheck="false"
-          />
-
-          {#if !hasSyncToken}
-            <label class="settings-input-label" for="sync-password">Password</label>
+        <section class="settings-section">
+          <h3 class="settings-section-title">Sync</h3>
+          <div class="settings-card">
+            <label class="settings-input-label" for="sync-url">Server URL</label>
             <input
-              id="sync-password"
+              id="sync-url"
               class="settings-input"
-              type="password"
-              bind:value={syncPassword}
-              placeholder="Server password"
+              class:settings-input-readonly={hasSyncToken}
+              type="text"
+              bind:value={syncUrl}
+              onblur={persistSyncUrl}
+              onclick={handleUrlClick}
+              readonly={hasSyncToken}
+              placeholder="notes.example.com"
               autocapitalize="off"
-              autocomplete="current-password"
+              autocomplete="off"
               spellcheck="false"
             />
 
-            <p class="settings-btn-desc settings-hint">
-              Use the password you configured when installing your FUTO Notes server.
-            </p>
-
-            <div class="settings-actions">
-              <button class="settings-btn settings-btn-inline" onclick={handleConnectSync} disabled={syncBusy}>
-                {syncBusy ? 'Working...' : 'Connect'}
-              </button>
-            </div>
-          {:else}
-            {#if !passwordSaved}
-              <label class="settings-input-label" for="sync-password">Vault password</label>
+            {#if !hasSyncToken}
+              <label class="settings-input-label" for="sync-password">Password</label>
               <input
                 id="sync-password"
                 class="settings-input"
                 type="password"
                 bind:value={syncPassword}
-                placeholder="Required after restart"
+                placeholder="Server password"
                 autocapitalize="off"
                 autocomplete="current-password"
                 spellcheck="false"
               />
+
+              <p class="settings-btn-desc settings-hint">
+                Use the password you configured when installing your FUTO Notes server.
+              </p>
+
+              <div class="settings-actions">
+                <button
+                  class="settings-btn settings-btn-inline"
+                  onclick={handleConnectSync}
+                  disabled={syncBusy}
+                >
+                  {syncBusy ? 'Working...' : 'Connect'}
+                </button>
+              </div>
             {:else}
-              <p class="settings-btn-desc settings-hint">Password saved on this device.</p>
+              {#if !passwordSaved}
+                <label class="settings-input-label" for="sync-password">Vault password</label>
+                <input
+                  id="sync-password"
+                  class="settings-input"
+                  type="password"
+                  bind:value={syncPassword}
+                  placeholder="Required after restart"
+                  autocapitalize="off"
+                  autocomplete="current-password"
+                  spellcheck="false"
+                />
+              {:else}
+                <p class="settings-btn-desc settings-hint">Password saved on this device.</p>
+              {/if}
+
+              <div class="settings-actions">
+                <button
+                  class="settings-btn settings-btn-inline"
+                  onclick={handleSyncNow}
+                  disabled={syncBusy}
+                >
+                  {syncBusy ? 'Working...' : 'Sync now'}
+                </button>
+              </div>
+
+              {#if passwordSaved}
+                <button class="settings-link-btn" onclick={() => void handleForgetPassword()}
+                  >Forget password</button
+                >
+              {/if}
+              <button class="settings-link-btn" onclick={() => void confirmResetConnection()}
+                >Reset connection</button
+              >
             {/if}
 
-            <div class="settings-actions">
-              <button class="settings-btn settings-btn-inline" onclick={handleSyncNow} disabled={syncBusy}>
-                {syncBusy ? 'Working...' : 'Sync now'}
-              </button>
-            </div>
-
-            {#if passwordSaved}
-              <button class="settings-link-btn" onclick={() => void handleForgetPassword()}>Forget password</button>
-            {/if}
-            <button class="settings-link-btn" onclick={() => void confirmResetConnection()}>Reset connection</button>
-          {/if}
-
-          <p class="settings-btn-desc settings-hint">Last sync: {syncLastAt ? formatRelativeTime(syncLastAt) : 'never'}</p>
-          {#if syncStatus}
-            <p class="settings-btn-desc settings-hint">{syncStatus}</p>
-          {:else if syncError}
-            <!-- F15: live auto/background sync failure (no manual status taking
+            <p class="settings-btn-desc settings-hint">
+              Last sync: {syncLastAt ? formatRelativeTime(syncLastAt) : 'never'}
+            </p>
+            {#if syncStatus}
+              <p class="settings-btn-desc settings-hint">{syncStatus}</p>
+            {:else if syncError}
+              <!-- F15: live auto/background sync failure (no manual status taking
                  precedence). Mirrors the status-bar error indicator wording. -->
-            <p class="settings-btn-desc settings-hint">Sync failed: {syncErrorMessage}</p>
-          {/if}
-        </div>
-      </section>
+              <p class="settings-btn-desc settings-hint">Sync failed: {syncErrorMessage}</p>
+            {/if}
+          </div>
+        </section>
       {/if}
 
       <section class="settings-section">
         <h3 class="settings-section-title">Crash Reporting</h3>
-        <div class="settings-toggle-row" onclick={toggleCrashEnabled} role="button" tabindex="0" onkeydown={(e) => e.key === 'Enter' && toggleCrashEnabled()}>
+        <div
+          class="settings-toggle-row"
+          onclick={toggleCrashEnabled}
+          role="button"
+          tabindex="0"
+          onkeydown={(e) => e.key === 'Enter' && toggleCrashEnabled()}
+        >
           <span class="settings-toggle-text">
             <span class="settings-btn-label">Share crash reports</span>
-            <span class="settings-btn-desc">Help improve FUTO Notes by sharing anonymous crash logs when they occur</span>
+            <span class="settings-btn-desc"
+              >Help improve FUTO Notes by sharing anonymous crash logs when they occur</span
+            >
           </span>
           <div class="settings-switch" class:on={crashEnabled}>
             <div class="settings-switch-thumb"></div>
           </div>
         </div>
         {#if crashEnabled}
-          <div class="settings-toggle-row sub" onclick={toggleCrashAlwaysSend} role="button" tabindex="0" onkeydown={(e) => e.key === 'Enter' && toggleCrashAlwaysSend()}>
+          <div
+            class="settings-toggle-row sub"
+            onclick={toggleCrashAlwaysSend}
+            role="button"
+            tabindex="0"
+            onkeydown={(e) => e.key === 'Enter' && toggleCrashAlwaysSend()}
+          >
             <span class="settings-toggle-text">
               <span class="settings-btn-label">Always send automatically</span>
               <span class="settings-btn-desc">Send reports without asking each time</span>
@@ -417,7 +479,11 @@
 
       <section class="settings-section">
         <h3 class="settings-section-title">Danger zone</h3>
-        <button class="settings-btn settings-btn-danger" onclick={() => void handleNukeTap()} disabled={nuking}>
+        <button
+          class="settings-btn settings-btn-danger"
+          onclick={() => void handleNukeTap()}
+          disabled={nuking}
+        >
           <span class="settings-btn-text">
             <span class="settings-btn-label">Full reset</span>
             <span class="settings-btn-desc">
@@ -430,7 +496,11 @@
           </span>
         </button>
         {#if import.meta.env.DEV}
-          <button class="settings-btn settings-btn-danger" style="margin-top: 8px" onclick={testCrash}>
+          <button
+            class="settings-btn settings-btn-danger"
+            style="margin-top: 8px"
+            onclick={testCrash}
+          >
             <span class="settings-btn-text">
               <span class="settings-btn-label">Test crash</span>
               <span class="settings-btn-desc">Throw an error to test crash reporting</span>
@@ -575,7 +645,9 @@
     padding: 9px 8px;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
-    transition: background 0.15s ease, color 0.15s ease;
+    transition:
+      background 0.15s ease,
+      color 0.15s ease;
   }
 
   .settings-segment:active {
@@ -793,7 +865,9 @@
   }
 
   @keyframes connect-spin {
-    to { transform: rotate(360deg); }
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   .connect-sync-phase {

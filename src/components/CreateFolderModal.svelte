@@ -91,8 +91,8 @@
         class="modal-btn modal-btn-primary"
         onclick={handleSubmit}
         disabled={submitting}
-        data-testid="create-folder-confirm"
-      >{confirmLabel}</button>
+        data-testid="create-folder-confirm">{confirmLabel}</button
+      >
     </div>
   </div>
 </div>

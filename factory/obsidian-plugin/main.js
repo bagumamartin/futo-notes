@@ -36,8 +36,10 @@ class FactoryDriverPlugin extends obsidian.Plugin {
         try {
           res.statusCode = 500;
           res.setHeader('content-type', 'application/json');
-          res.end(JSON.stringify({ error: String(err && err.stack || err) }));
-        } catch (_) { /* ignore */ }
+          res.end(JSON.stringify({ error: String((err && err.stack) || err) }));
+        } catch (_) {
+          /* ignore */
+        }
       });
     });
     this.server.listen(PORT, '127.0.0.1');
@@ -47,7 +49,10 @@ class FactoryDriverPlugin extends obsidian.Plugin {
     res.setHeader('access-control-allow-origin', '*');
     res.setHeader('access-control-allow-methods', 'GET,POST,OPTIONS');
     res.setHeader('access-control-allow-headers', 'content-type');
-    if (req.method === 'OPTIONS') { res.statusCode = 204; return res.end(); }
+    if (req.method === 'OPTIONS') {
+      res.statusCode = 204;
+      return res.end();
+    }
 
     const url = req.url || '/';
     if (req.method === 'GET' && url === '/identify') {
@@ -83,8 +88,11 @@ class FactoryDriverPlugin extends obsidian.Plugin {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
-        try { resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {}); }
-        catch (e) { reject(e); }
+        try {
+          resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {});
+        } catch (e) {
+          reject(e);
+        }
       });
       req.on('error', reject);
     });
@@ -143,7 +151,10 @@ class FactoryDriverPlugin extends obsidian.Plugin {
         const sel = cm.state.selection.main;
         cm.dispatch({
           changes: { from: sel.from, to: sel.to, insert: ev.text || '' },
-          selection: { anchor: sel.from + (ev.text || '').length, head: sel.from + (ev.text || '').length },
+          selection: {
+            anchor: sel.from + (ev.text || '').length,
+            head: sel.from + (ev.text || '').length,
+          },
         });
         break;
       }
@@ -152,9 +163,14 @@ class FactoryDriverPlugin extends obsidian.Plugin {
         cm.contentDOM.dispatchEvent(ev2);
         break;
       }
-      case 'blur': cm.contentDOM.blur(); break;
-      case 'focus': cm.focus(); break;
-      default: break;
+      case 'blur':
+        cm.contentDOM.blur();
+        break;
+      case 'focus':
+        cm.focus();
+        break;
+      default:
+        break;
     }
     await this.tick();
   }
@@ -200,9 +216,13 @@ class FactoryDriverPlugin extends obsidian.Plugin {
       if (node.classList.length > 0 && !node.classList.contains('cm-line')) {
         const classes = Array.from(node.classList);
         const kind = classToKind(classes);
-        const interesting = kind !== 'unknown' || classes.some((c) =>
-          /^cm-(md-|hashtag|formatting|strong|em|strikethrough|link|url|inline-code|header|quote|hmd|cm-formatting)/.test(c)
-        );
+        const interesting =
+          kind !== 'unknown' ||
+          classes.some((c) =>
+            /^cm-(md-|hashtag|formatting|strong|em|strikethrough|link|url|inline-code|header|quote|hmd|cm-formatting)/.test(
+              c,
+            ),
+          );
         if (interesting) {
           try {
             const fromPos = cm.posAtDOM(node, 0);
@@ -222,7 +242,9 @@ class FactoryDriverPlugin extends obsidian.Plugin {
               classes,
               text: node.textContent || '',
             });
-          } catch (_) { /* detached node */ }
+          } catch (_) {
+            /* detached node */
+          }
         }
       }
       node = walker.nextNode();
@@ -273,27 +295,35 @@ function classToKind(classes) {
   if (set.has('cm-strikethrough')) return 'strikethrough-text';
 
   if (
-    set.has('cm-md-code-block') || set.has('cm-md-code-block-first') ||
-    set.has('cm-md-code-block-middle') || set.has('cm-md-code-block-last') ||
+    set.has('cm-md-code-block') ||
+    set.has('cm-md-code-block-first') ||
+    set.has('cm-md-code-block-middle') ||
+    set.has('cm-md-code-block-last') ||
     set.has('cm-md-code-block-single')
-  ) return 'code-block';
+  )
+    return 'code-block';
   if (set.has('cm-md-code') || set.has('cm-inline-code')) return 'code-inline';
 
   if (set.has('cm-md-autolink')) return 'autolink';
   if (set.has('cm-md-link') || set.has('cm-link')) return 'link-text';
   if (set.has('cm-url')) return 'link-url';
 
-  if (set.has('cm-md-task-checkbox') || set.has('cm-md-task-checkbox-wrapper')) return 'list-task-checkbox';
+  if (set.has('cm-md-task-checkbox') || set.has('cm-md-task-checkbox-wrapper'))
+    return 'list-task-checkbox';
   if (set.has('cm-md-task')) return 'list-task-text';
   if (set.has('cm-md-bullet') || set.has('cm-md-number')) return 'list-marker';
-  if (set.has('cm-md-ul-item') || set.has('cm-md-ol-item') || set.has('cm-md-list-line')) return 'unknown';
+  if (set.has('cm-md-ul-item') || set.has('cm-md-ol-item') || set.has('cm-md-list-line'))
+    return 'unknown';
 
   if (set.has('cm-md-quote-marker')) return 'quote-marker';
   if (
     set.has('cm-md-quote') ||
-    set.has('cm-md-quote-first') || set.has('cm-md-quote-middle') ||
-    set.has('cm-md-quote-last')  || set.has('cm-md-quote-single')
-  ) return 'quote-text';
+    set.has('cm-md-quote-first') ||
+    set.has('cm-md-quote-middle') ||
+    set.has('cm-md-quote-last') ||
+    set.has('cm-md-quote-single')
+  )
+    return 'quote-text';
   if (set.has('cm-quote')) return 'quote-text';
 
   if (set.has('cm-md-hr-widget')) return 'hr-widget';
@@ -302,7 +332,8 @@ function classToKind(classes) {
 
   if (set.has('cm-md-wikilink')) return 'wikilink';
   if (set.has('cm-md-tag')) return 'tag';
-  if (set.has('cm-hashtag') || set.has('cm-hashtag-end') || set.has('cm-hashtag-begin')) return 'tag';
+  if (set.has('cm-hashtag') || set.has('cm-hashtag-end') || set.has('cm-hashtag-begin'))
+    return 'tag';
 
   if (set.has('cm-formatting')) {
     if (set.has('cm-formatting-strong')) return 'bold-marker';

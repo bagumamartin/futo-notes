@@ -28,13 +28,13 @@ export default defineConfig({
           if (id.includes('@tauri-apps')) {
             return 'tauri-vendor';
           }
-        }
-      }
-    }
+        },
+      },
+    },
   },
   resolve: {
     alias: {
-      '$lib': path.resolve(__dirname, './src/lib'),
+      $lib: path.resolve(__dirname, './src/lib'),
       '@': path.resolve(__dirname, './'),
       '/src': path.resolve(__dirname, './src'),
       '@futo-notes/shared': path.resolve(__dirname, './packages/shared/src'),
@@ -43,6 +43,6 @@ export default defineConfig({
   },
   server: {
     port: 5173,
-    strictPort: false
-  }
+    strictPort: false,
+  },
 });

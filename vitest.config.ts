@@ -16,7 +16,7 @@ export default defineConfig({
     // hit `mount(...) is not available on the server`.
     conditions: ['browser'],
     alias: {
-      '$lib': path.resolve(__dirname, './src/lib'),
+      $lib: path.resolve(__dirname, './src/lib'),
       '@': path.resolve(__dirname, './'),
       '@futo-notes/shared': path.resolve(__dirname, './packages/shared/src'),
       '@futo-notes/editor': path.resolve(__dirname, './packages/editor/src'),
