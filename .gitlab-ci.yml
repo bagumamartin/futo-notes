@@ -244,6 +244,7 @@ test:
     - pnpm install --frozen-lockfile --prefer-offline
     - pnpm run lint
     - pnpm run lint:platform
+    - pnpm run format:check
     - pnpm run test:minimal
   rules:
     - if: $CI_COMMIT_TAG
