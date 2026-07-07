@@ -1,0 +1,4 @@
+# Enable with: git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# style: apply Prettier to the codebase
+39b0b27760376b02cd6ad045f3d426d678442877
