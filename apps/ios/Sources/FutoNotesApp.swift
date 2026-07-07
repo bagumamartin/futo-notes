@@ -17,6 +17,11 @@ struct FutoNotesApp: App {
         // Install the crash hooks before ANY other work — a crash during app
         // init must still be captured for the next launch.
         CrashReporter.install()
+        #if DEBUG
+            // P5 feel-evaluation probes (latency/scroll), CLI-driven via
+            // Darwin notifications. Compiled out of release builds.
+            ProbeHub.install()
+        #endif
     }
 
     var body: some Scene {
@@ -26,13 +31,16 @@ struct FutoNotesApp: App {
                 .environmentObject(sync)
                 .tint(Theme.primary)
                 .preferredColorScheme(
-                    themeMode == "light" ? .light : themeMode == "dark" ? .dark : nil)
+                    themeMode == "light" ? .light : themeMode == "dark" ? .dark : nil
+                )
                 // Crash Report sheet for reports found by the launch scan (only
                 // when reporting is enabled and Always-send is off).
-                .sheet(isPresented: Binding(
-                    get: { !crash.pendingReports.isEmpty },
-                    set: { if !$0 { crash.pendingReports = [] } }
-                )) {
+                .sheet(
+                    isPresented: Binding(
+                        get: { !crash.pendingReports.isEmpty },
+                        set: { if !$0 { crash.pendingReports = [] } }
+                    )
+                ) {
                     CrashReportSheet(reporter: crash)
                 }
                 // Refresh the note list when a live pull brings in remote

@@ -377,6 +377,14 @@ final class TextKitEditorCore: NSObject {
     /// wholesale, so it cancels any active IME composition (acceptable: the
     /// webview editor's setContent does the same).
     func setContent(_ markdown: String) {
+        #if DEBUG
+            // P5 probe: the full-document style pass is the cold-open suspect.
+            let probeStart = CACurrentMediaTime()
+            defer {
+                EditorLatencyProbe.shared.recordSetContent(
+                    ms: (CACurrentMediaTime() - probeStart) * 1000)
+            }
+        #endif
         currentContent = markdown
         sourceText = markdown as NSString
         lineStartOffsets = Self.lineStarts(of: sourceText)
@@ -417,8 +425,21 @@ final class TextKitEditorCore: NSObject {
     /// (everything outside the union is untouched by definition).
     private func mirrorUserEdit(oldRange: NSRange, replacement: String) {
         guard let engine else { return }
+        #if DEBUG
+            // P5 probe segment laps (nested func so the release path has
+            // zero probe code — the sample was opened in didProcessEditing).
+            var probeMark = CACurrentMediaTime()
+            func probeLap(_ keyPath: WritableKeyPath<EditorLatencyProbe.Sample, Double>) {
+                let now = CACurrentMediaTime()
+                EditorLatencyProbe.shared.addSegment(keyPath, ms: (now - probeMark) * 1000)
+                probeMark = now
+            }
+        #endif
         // 1. Line-start table + line-keyed caches, incrementally (pre-edit).
         applyEditToLineIndex(oldRange: oldRange, replacement: replacement as NSString)
+        #if DEBUG
+            probeLap(\.lineIndexMs)
+        #endif
         // 2. Post-edit snapshot. PERF: O(doc) string copy per keystroke (the
         //    onChange contract and the divergence hash need the full text
         //    anyway); measured as acceptable for the POC — revisit with the
@@ -426,18 +447,27 @@ final class TextKitEditorCore: NSObject {
         let snapshot = storage.string
         currentContent = snapshot
         sourceText = snapshot as NSString
+        #if DEBUG
+            probeLap(\.snapshotMs)
+        #endif
         // 3. Mirror sync — ALWAYS, including during IME composition (only
         //    the attribute application is deferred, never the mirror).
         let damage = engine.replaceRange(
             start: UInt64(oldRange.location),
             end: UInt64(oldRange.location + oldRange.length),
             replacement: replacement)
+        #if DEBUG
+            probeLap(\.ffiMs)
+        #endif
         // 4. Divergence assertion (plan D1): any hit is a P0 bug.
         verifyMirror(
             snapshot: snapshot,
             context:
                 "replaceRange(\(oldRange.location)..<\(oldRange.location + oldRange.length), "
                 + "\(replacement.utf16.count) utf16)")
+        #if DEBUG
+            probeLap(\.hashMs)
+        #endif
         // 5. Restyle: deferred out of the processEditing window; queued past
         //    the whole composition while marked text is active (IME guard).
         queueDamage(damage)
@@ -445,7 +475,13 @@ final class TextKitEditorCore: NSObject {
         // 6. Change notification (the engine text — hash-verified equal to
         //    the storage; after a divergence resync the engine was rebuilt
         //    FROM the storage, so it is equal by construction).
+        #if DEBUG
+            probeMark = CACurrentMediaTime()
+        #endif
         onChange?(self.engine?.text() ?? snapshot)
+        #if DEBUG
+            probeLap(\.onChangeMs)
+        #endif
     }
 
     /// Debug divergence assertion (plan D1/§8 risk table): compare the
@@ -756,13 +792,31 @@ final class TextKitEditorCore: NSObject {
     /// and rebuild those lines' widget overlays. Skipped entirely while an
     /// IME composition is active (plan §8); the queue drains on commit.
     func flushPendingDamage() {
+        #if DEBUG
+            // P5 probe: the keystroke's styling phase ends here (even on the
+            // early returns — a composition-deferred keystroke still closes
+            // its sample). No-op when no keystroke sample is in flight.
+            defer { EditorLatencyProbe.shared.keystrokeFlushed() }
+        #endif
         guard !pendingDamage.isEmpty, !isComposing, let engine else { return }
         let lineCount = Int(engine.lineCount())
         let ranges = mergedRanges(pendingDamage, limit: lineCount)
         pendingDamage = []
         for range in ranges {
+            #if DEBUG
+                let probeStyles = CACurrentMediaTime()
+            #endif
             applyStyles(lines: range)
+            #if DEBUG
+                let probeOverlays = CACurrentMediaTime()
+                EditorLatencyProbe.shared.addSegment(
+                    \.stylesMs, ms: (probeOverlays - probeStyles) * 1000)
+            #endif
             rebuildOverlays(lines: range)
+            #if DEBUG
+                EditorLatencyProbe.shared.addSegment(
+                    \.overlaysMs, ms: (CACurrentMediaTime() - probeOverlays) * 1000)
+            #endif
         }
         scheduleOverlayReposition()
         assert(textView.textLayoutManager != nil, "TextKit 2 downgraded during style pass")
@@ -1046,6 +1100,13 @@ final class TextKitEditorCore: NSObject {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.overlayRepositionScheduled = false
+            #if DEBUG
+                let probeStart = CACurrentMediaTime()
+                defer {
+                    EditorLatencyProbe.shared.recordReposition(
+                        ms: (CACurrentMediaTime() - probeStart) * 1000)
+                }
+            #endif
             for line in self.widgetsByLine.keys.sorted() { self.buildOverlays(line: line) }
         }
     }
@@ -1288,6 +1349,10 @@ extension TextKitEditorCore: @preconcurrency NSTextStorageDelegate {
         // programmatic text replacement (setContent/resync) rebuilds the
         // mirror itself.
         guard editedMask.contains(.editedCharacters), !isProgrammaticMutation else { return }
+        #if DEBUG
+            // P5 probe: a user edit enters the loop here — open the sample.
+            EditorLatencyProbe.shared.beginKeystroke()
+        #endif
         // The exact delta, no diffing: post-edit `editedRange` held
         // `editedRange.length - delta` UTF-16 units before the edit.
         let oldRange = NSRange(location: editedRange.location, length: editedRange.length - delta)
@@ -1342,6 +1407,24 @@ extension TextKitEditorCore: UITextViewDelegate {
         queueDamage(engine.blur())
         flushPendingDamage()
     }
+
+    #if DEBUG
+        // P5 probe: hitch counting spans the whole scroll gesture — drag plus
+        // deceleration (UITextViewDelegate inherits UIScrollViewDelegate).
+        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+            EditorLatencyProbe.shared.scrollBegan()
+        }
+
+        func scrollViewDidEndDragging(
+            _ scrollView: UIScrollView, willDecelerate decelerate: Bool
+        ) {
+            if !decelerate { EditorLatencyProbe.shared.scrollEnded() }
+        }
+
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+            EditorLatencyProbe.shared.scrollEnded()
+        }
+    #endif
 }
 
 // ── EditorActionSink (P4, plan D6 / §8 Q3) ──
