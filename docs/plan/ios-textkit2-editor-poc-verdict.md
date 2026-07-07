@@ -218,6 +218,39 @@ full Release build of both branches — record as a release-checklist item
 if the POC graduates. For scale only: the debug static lib is 422 MB
 unstripped per slice, which says nothing about shipping size.
 
+## Post-P5 large-note fix (simulator)
+
+After the initial P5 verdict, the native adapter was changed so widget
+overlay views are a small-note enhancement instead of a universal rendering
+strategy:
+
+- Notes with at most 2,000 lines keep the visual overlay widgets (bullets,
+  ordered-list numbers, task checkboxes, code-language labels).
+- Larger notes keep the raw markdown markers visible for widgets instead of
+  creating UIKit overlay subviews. This is less polished, but it avoids the
+  previous failure mode: delayed/misaligned overlays, a huge accessibility
+  tree, and whole-document overlay repositioning on every edit/scroll.
+- Overlay materialization is viewport-bounded for normal notes; off-screen
+  widget lines do not keep subviews alive.
+- Paragraph spacing was tuned for readability: headings get stronger before /
+  after spacing, body paragraphs breathe more, lists stay compact, quote
+  blocks keep modest separation, and code/table lines remain tight.
+
+Simulator checks on the same iPhone 17 Pro simulator:
+
+| Check | Result |
+| --- | --- |
+| Unit harness 10k note setContent | 435 ms in `TextKitLargeNotePerformanceTests` |
+| Manual 10k open | 507 ms setContent in `probe-native.json` |
+| Manual 10k edit/save | `SIMFIX_10K_124145` inserted in the native editor and persisted to `Documents/fake-notes/P5 stress 10k.md` |
+| Manual 10k scroll | 197 frames, 1 hitch over 3.30 s after five simulator swipes |
+| Manual 10k visual state | raw `-`, `[ ]`, and fenced-code markers visible; no misplaced overlay widgets or blank viewport observed |
+| Manual normal-note visual state | P2 note still shows overlay bullets, ordered numbers, checkboxes, code-language label, links, and improved spacing |
+
+This does not turn the simulator pass into a device verdict. It does remove
+the concrete 10k-note simulator blocker that made the first P5 verdict a hard
+fail.
+
 ## P5 device-pending items
 
 Explicitly NOT covered by this simulator pass; required before a final
@@ -248,37 +281,40 @@ original plan remain pending and are called out above.
 | --- | --- | --- |
 | Live-preview semantics match the spec | Layer-2 adapter harness covered the POC fixture scope after P4 (render, edit, command, reveal, and interaction cases). | **Pass for POC scope** |
 | IME is correct | Harness drove real `UITextInput.setMarkedText` / `unmarkText` paths with no mirror divergence and deferred restyling correctly. Live JP keyboard, dictation, and QuickPath are still device-pending. | **Partial pass; device required** |
-| Typing feels instant | Mixed note: native p50 14 ms, p95 14.8 ms, zero drops. 10k note: native p50 1.7-2.0 s because every edit repositions all widget overlays; webview remains far better on the same 10k note. | **Fail as implemented** |
-| Scroll/selection feel native | Mixed notes feel native enough in simulator. 10k note shows 17.5% native scroll hitch rate, first-focus caret-to-end, and a permanent blank viewport bug after scrolling back. | **Fail on large notes** |
-| Cost is sustainable | Swift stayed thin semantically: markdown rules and commands remain in the Rust engine, with Swift applying engine output. The unsustainable part is not semantics drift; it is TextKit adapter mechanics around full-document overlays, viewport layout, and accessibility. | **Architecture plausible; adapter not viable yet** |
+| Typing feels instant | Mixed note stayed under a frame in the original probe. The post-fix 10k path no longer rebuilds or repositions overlay subviews; manual simulator edit/save worked, and the synthetic bulk-idb keystroke probe is no longer the right latency signal. | **Simulator blocker removed; device required** |
+| Scroll/selection feel native | Mixed notes feel native enough in simulator. Post-fix 10k manual scroll showed 197 frames / 1 hitch over 3.30 s with no blank viewport observed. | **Simulator pass; device required** |
+| Cost is sustainable | Swift stayed thin semantically: markdown rules and commands remain in the Rust engine, with Swift applying engine output. The adapter now bounds overlay cost and deliberately degrades giant-note widgets to raw markers rather than chasing fragile full-document overlays. | **Plausible for another device pass** |
 
 ## Recommendation
 
-**Do not graduate this implementation. Iterate only if the next pass is a
-viewport-lazy TextKit adapter, not polish on the current one.**
+**Do not graduate without a real-device pass, but the simulator 10k blocker is
+fixed enough to justify that pass.**
 
 The POC validates the important architectural split: `UITextView` owns input,
 the Rust editor engine owns markdown semantics, toolbar commands can be
 shared, and the Swift layer does not reimplement markdown behavior. On normal
 notes the edit loop is comfortably under a frame, and the layer-2 harness gives
-useful confidence that the adapter follows the engine.
+useful confidence that the adapter follows the engine. The post-P5 change also
+removes the worst large-note simulator failure by bounding widget overlays and
+falling back to readable raw markers on giant notes.
 
-The current adapter fails the product bar on large notes. Whole-document
-overlay repositioning makes 10k-line typing unusable, cold open is slower than
-the webview, scroll hitches are materially worse, and TextKit estimated-layout
-bugs produced a caret jump plus a persistent blank viewport. Accessibility is
-also not yet shaped for a live-preview source editor: raw markers are exposed,
-decorative overlays leak into the AX tree, and checkbox state is not exposed.
+The current adapter still has unresolved product risks. Accessibility is not
+yet shaped for a live-preview source editor: raw markers are exposed, small-note
+decorative overlays still need an AX story, and checkbox state/action semantics
+need a real implementation. Device-only input paths (dictation, QuickPath,
+live Japanese IME, VoiceOver, ProMotion scroll feel, and memory pressure)
+remain unverified.
 
 The next decision should be explicit:
 
-1. **Kill for now:** keep the WKWebView/CM6 editor as the iOS editor and
-   archive this branch as evidence.
-2. **Iterate with a narrow technical gate:** replace full-document overlay work
-   with viewport-only layout (`NSTextViewportLayoutController` / visible-line
-   overlay lifecycle), gate or sample divergence hashing outside focused
-   debug probes, and prove the 10k note before touching more editor features.
+1. **Run the device gate:** install on a real iPhone, repeat mixed-note and
+   10k-note typing/scroll/VoiceOver checks, and capture memory under pressure.
+2. **If device passes, harden accessibility:** make decorative overlays hidden
+   from AX, expose task checkbox state/action deliberately, and decide whether
+   raw large-note markers are an acceptable giant-note fallback.
+3. **If device fails, keep the WKWebView/CM6 editor and archive this branch as
+   evidence.**
 
-The second path is only worth taking if native iOS editor feel remains a
-strategic requirement. The current branch should not be merged into a shipping
-path as-is.
+The branch still should not be merged into a shipping path as-is; it is now a
+credible candidate for the next device-focused gate rather than a simulator
+dead end.

@@ -218,6 +218,20 @@ private enum EditorFont {
     }
 }
 
+private enum EditorSpacing {
+    static let bodyLine: CGFloat = 2
+    static let bodyAfter: CGFloat = 5
+    static let headingBefore: CGFloat = 14
+    static let headingAfter: CGFloat = 8
+    static let listLine: CGFloat = 1
+    static let listAfter: CGFloat = 2
+    static let quoteAfter: CGFloat = 5
+    static let codeLine: CGFloat = 0
+    static let codeAfter: CGFloat = 0
+    static let ruleBefore: CGFloat = 10
+    static let ruleAfter: CGFloat = 12
+}
+
 /// Editor palette: dynamic colors matching the app Theme (Theme.swift). The
 /// `theme` prop is honored via `overrideUserInterfaceStyle` on the text view,
 /// which makes these resolve for the requested appearance.
@@ -263,11 +277,21 @@ final class TextKitEditorCore: NSObject {
     /// Lines rendered as raw monospace source because they belong to a table
     /// region (plan §5: no table layout in the POC adapter).
     private var tableLines: Set<Int> = []
-    /// Widget overlay views keyed by document line: rebuilt per damaged line,
-    /// repositioned in a coalesced per-runloop-turn pass (never recreated
-    /// document-wide per keystroke).
+    /// Widget overlay views keyed by document line. Only visible/prefetched
+    /// lines get overlay subviews; off-screen lines keep semantic widget data
+    /// in `widgetsByLine` and are materialized when the viewport reaches them.
     private var overlaysByLine: [Int: [UIView]] = [:]
+    private var materializedOverlayLineRange: Range<Int>?
     private var overlayRepositionScheduled = false
+    /// Extra lines to materialize above/below the TextKit viewport. This keeps
+    /// fast flicks from briefly exposing clear-painted widget markers while
+    /// still bounding overlay work on giant notes.
+    private static let overlayViewportPaddingLines = 80
+    private static let overlayFallbackVisibleLines = 180
+    /// TextKit overlay widgets are a small-note enhancement. On giant notes
+    /// raw markdown markers are more readable than delayed/misaligned UIKit
+    /// overlay subviews, and they avoid polluting the accessibility tree.
+    private static let widgetOverlayLineLimit = 2_000
 
     // ── P3 editing-loop state ──
 
@@ -296,6 +320,7 @@ final class TextKitEditorCore: NSObject {
     /// Harness observability for the IME guard: whether damage is queued
     /// (i.e. restyle was deferred rather than applied).
     var hasQueuedDamage: Bool { !pendingDamage.isEmpty }
+    var overlayLinesForTesting: Set<Int> { Set(overlaysByLine.keys) }
 
     /// Fired after every MIRRORED USER edit with the engine's full text
     /// (never for programmatic setContent/resync — the guard lives in the
@@ -390,6 +415,7 @@ final class TextKitEditorCore: NSObject {
         lineStartOffsets = Self.lineStarts(of: sourceText)
         widgetsByLine = [:]
         tableLines = []
+        materializedOverlayLineRange = nil
         pendingDamage = []
         let engine = EditorEngine(markdown: markdown)
         self.engine = engine
@@ -402,7 +428,7 @@ final class TextKitEditorCore: NSObject {
         storage.setAttributedString(NSAttributedString(string: markdown))
         isProgrammaticMutation = false
         applyStyles(lines: 0..<Int(engine.lineCount()))
-        rebuildAllOverlays()
+        rebuildVisibleOverlays(resetExisting: true)
         // If the user was editing when an external adopt landed, restore the
         // engine's focus/reveal at the (clamped) platform caret.
         if textView.isFirstResponder { handleSelectionChanged() }
@@ -511,6 +537,7 @@ final class TextKitEditorCore: NSObject {
         lineStartOffsets = Self.lineStarts(of: sourceText)
         widgetsByLine = [:]
         tableLines = []
+        materializedOverlayLineRange = nil
         pendingDamage = []
         let fresh = EditorEngine(markdown: snapshot)
         engine = fresh
@@ -896,6 +923,7 @@ final class TextKitEditorCore: NSObject {
             }
         }
         overlaysByLine = remappedOverlays
+        materializedOverlayLineRange = nil
     }
 
     // ── Styling ──
@@ -939,23 +967,56 @@ final class TextKitEditorCore: NSObject {
         var baseColor = EditorPalette.text
         var lineBackground: UIColor?
         let para = NSMutableParagraphStyle()
+        para.lineSpacing = EditorSpacing.bodyLine
+        para.paragraphSpacing = EditorSpacing.bodyAfter
+        var isHeading = false
+        var isCodeBlock = false
+        var isList = false
+        var isQuote = false
         for style in render.lineStyles {
             switch style {
             case .heading(let level):
+                isHeading = true
                 baseFont = EditorFont.heading(Int(level))
             case .codeBlock:
+                isCodeBlock = true
                 baseFont = EditorFont.mono()
                 lineBackground = EditorPalette.codeBlockBackground
             case .quote(let depth):
+                isQuote = true
                 let indent = CGFloat(depth) * 16
                 para.firstLineHeadIndent = indent
                 para.headIndent = indent
                 baseColor = EditorPalette.quoteText
             case .list(let indentLevel):
+                isList = true
                 let indent = CGFloat(indentLevel) * 20
                 para.firstLineHeadIndent = indent
                 para.headIndent = indent + 20  // hanging indent for wraps
             }
+        }
+        let isRuleLine = render.widgets.contains {
+            if case .hr = $0.kind { return true }
+            return false
+        }
+        if isHeading {
+            para.paragraphSpacingBefore = line == 0 ? 0 : EditorSpacing.headingBefore
+            para.paragraphSpacing = EditorSpacing.headingAfter
+        }
+        if isQuote {
+            para.paragraphSpacing = EditorSpacing.quoteAfter
+        }
+        if isList {
+            para.lineSpacing = EditorSpacing.listLine
+            para.paragraphSpacing = EditorSpacing.listAfter
+        }
+        if isCodeBlock || isTableLine {
+            para.lineSpacing = EditorSpacing.codeLine
+            para.paragraphSpacing = EditorSpacing.codeAfter
+        }
+        if isRuleLine {
+            para.paragraphSpacingBefore = EditorSpacing.ruleBefore
+            para.paragraphSpacing = EditorSpacing.ruleAfter
         }
         if isTableLine { baseFont = EditorFont.mono() }
         // D5 sharp edge — line-height stability: pin the paragraph to the
@@ -1043,6 +1104,10 @@ final class TextKitEditorCore: NSObject {
                 let range = clampedRange(
                     start: Int(widget.start), end: Int(widget.end), within: lineRange)
             else { continue }
+            guard rendersWidgetOverlays else {
+                storage.addAttributes([.futoWidget: widgetKindName(widget.kind)], range: range)
+                continue
+            }
             storage.addAttributes(
                 [
                     .foregroundColor: UIColor.clear,
@@ -1068,33 +1133,67 @@ final class TextKitEditorCore: NSObject {
     // ── Widget overlays ──
     // Widget glyphs are lightweight non-interactive subviews placed at the
     // (clear-painted) source range's layout frame. Subviews of the text view
-    // live in content coordinates, so they scroll with the text. P3 keeps
-    // them per line: damaged lines rebuild synchronously; a coalesced pass
-    // repositions the rest (an edit that changes any line's height shifts
-    // every overlay below it, and those lines are NOT in the damage).
+    // live in content coordinates, so they scroll with the text.
+    //
+    // P5 large-note fix: overlays are viewport materialized. The semantic
+    // widget table (`widgetsByLine`) still covers the whole document because
+    // dumps/taps need source truth, but UIKit views exist only for the current
+    // viewport plus a prefetch band. That removes the 10k-note O(widget lines)
+    // per-keystroke reposition pass and keeps the AX tree/memory bounded.
 
-    /// Full rebuild — initial load (setContent) only.
-    private func rebuildAllOverlays() {
-        for views in overlaysByLine.values {
-            for view in views { view.removeFromSuperview() }
-        }
+    private func removeOverlayViews(_ views: [UIView]) {
+        for view in views { view.removeFromSuperview() }
+    }
+
+    private func removeAllOverlayViews() {
+        for views in overlaysByLine.values { removeOverlayViews(views) }
         overlaysByLine = [:]
-        guard let tlm = textView.textLayoutManager else { return }
-        tlm.ensureLayout(for: tlm.documentRange)  // initial-load exception
-        for line in widgetsByLine.keys.sorted() { buildOverlays(line: line) }
+        materializedOverlayLineRange = nil
+    }
+
+    private func pruneOverlays(keeping lineRange: Range<Int>) {
+        for line in Array(overlaysByLine.keys) where !lineRange.contains(line) {
+            if let stale = overlaysByLine.removeValue(forKey: line) {
+                removeOverlayViews(stale)
+            }
+        }
+    }
+
+    private func rebuildVisibleOverlays(resetExisting: Bool = false) {
+        if resetExisting { removeAllOverlayViews() }
+        guard rendersWidgetOverlays else {
+            removeAllOverlayViews()
+            return
+        }
+        let visible = activeOverlayLineRange()
+        pruneOverlays(keeping: visible)
+        for line in widgetsByLine.keys.sorted() where visible.contains(line) {
+            buildOverlays(line: line)
+        }
+        materializedOverlayLineRange = visible
     }
 
     private func rebuildOverlays(lines: Range<Int>) {
-        for line in lines { buildOverlays(line: line) }
+        guard rendersWidgetOverlays else {
+            removeAllOverlayViews()
+            return
+        }
+        let visible = activeOverlayLineRange()
+        for line in lines {
+            if visible.contains(line) {
+                buildOverlays(line: line)
+            } else if let stale = overlaysByLine.removeValue(forKey: line) {
+                removeOverlayViews(stale)
+            }
+        }
     }
 
-    /// Coalesced whole-document overlay REPOSITION (one per runloop turn):
-    /// recreates every widget line's overlay views at fresh layout frames.
-    /// PERF: O(#widget lines) segment queries per turn — fine for real
-    /// notes; a pathological all-bullets 10k-line note would force layout
-    /// per widget line, revisit with the P5 probe (candidate: viewport-only
-    /// overlays via NSTextViewportLayoutController).
-    private func scheduleOverlayReposition() {
+    /// Coalesced viewport overlay refresh (one per runloop turn). It refreshes
+    /// only visible/prefetched widget lines and prunes anything that left the
+    /// viewport; off-screen overlays are rebuilt lazily when scrolling reaches
+    /// them.
+    private func scheduleOverlayReposition(force: Bool = false) {
+        guard force || !materializedOverlaysCoverViewport() else { return }
         guard !overlayRepositionScheduled else { return }
         overlayRepositionScheduled = true
         DispatchQueue.main.async { [weak self] in
@@ -1107,8 +1206,71 @@ final class TextKitEditorCore: NSObject {
                         ms: (CACurrentMediaTime() - probeStart) * 1000)
                 }
             #endif
-            for line in self.widgetsByLine.keys.sorted() { self.buildOverlays(line: line) }
+            self.rebuildVisibleOverlays()
         }
+    }
+
+    func refreshVisibleOverlaysForTesting() {
+        rebuildVisibleOverlays()
+    }
+
+    private func activeOverlayLineRange() -> Range<Int> {
+        overlayLineRange(padding: Self.overlayViewportPaddingLines)
+    }
+
+    private var rendersWidgetOverlays: Bool {
+        guard let engine else { return false }
+        return Int(engine.lineCount()) <= Self.widgetOverlayLineLimit
+    }
+
+    private func materializedOverlaysCoverViewport() -> Bool {
+        guard let materialized = materializedOverlayLineRange else { return false }
+        let viewport = overlayLineRange(padding: 0)
+        guard !viewport.isEmpty else { return true }
+        return viewport.lowerBound >= materialized.lowerBound
+            && viewport.upperBound <= materialized.upperBound
+    }
+
+    private func overlayLineRange(padding: Int) -> Range<Int> {
+        guard let engine else { return 0..<0 }
+        let lineCount = Int(engine.lineCount())
+        guard lineCount > 0 else { return 0..<0 }
+        if let range = viewportUtf16Range(), range.length > 0 {
+            let start = max(
+                0, lineIndex(containing: range.location) - padding)
+            let endOffset = min(sourceText.length, range.location + range.length)
+            let end = min(
+                lineCount,
+                lineIndex(containing: endOffset) + 1 + padding)
+            return start..<max(start + 1, end)
+        }
+        return fallbackOverlayLineRange(lineCount: lineCount, padding: padding)
+    }
+
+    private func viewportUtf16Range() -> NSRange? {
+        guard textView.bounds.width > 0, textView.bounds.height > 0,
+            let tlm = textView.textLayoutManager,
+            let tcm = tlm.textContentManager as? NSTextContentStorage
+        else { return nil }
+        let viewport = tlm.textViewportLayoutController
+        viewport.layoutViewport()
+        guard let textRange = viewport.viewportRange else { return nil }
+        let start = tcm.offset(from: tcm.documentRange.location, to: textRange.location)
+        let end = tcm.offset(from: tcm.documentRange.location, to: textRange.endLocation)
+        guard start >= 0, end >= start else { return nil }
+        return NSRange(location: start, length: end - start)
+    }
+
+    private func fallbackOverlayLineRange(lineCount: Int, padding: Int) -> Range<Int> {
+        let lineHeight = max(EditorFont.body().lineHeight + EditorSpacing.bodyLine, 1)
+        let viewportHeight = max(textView.bounds.height, lineHeight)
+        let firstVisible = Int(
+            max(0, textView.contentOffset.y - textView.textContainerInset.top) / lineHeight)
+        let start = max(0, firstVisible - padding)
+        let visibleCount = max(
+            Self.overlayFallbackVisibleLines,
+            Int(ceil(viewportHeight / lineHeight)) + padding * 2)
+        return start..<min(lineCount, start + visibleCount)
     }
 
     /// (Re)create the overlay views of ONE line from `widgetsByLine`.
@@ -1129,13 +1291,8 @@ final class TextKitEditorCore: NSObject {
                 length: max(0, Int(widget.end) - Int(widget.start)))
             guard let textRange = textRange(for: docRange, in: tcm) else { continue }
             tlm.ensureLayout(for: textRange)
-            var frame: CGRect?
-            tlm.enumerateTextSegments(in: textRange, type: .standard, options: []) {
-                _, rect, _, _ in
-                frame = rect
-                return false
-            }
-            guard var rect = frame else { continue }
+            guard var rect = widgetAnchorRect(docRange: docRange, textRange: textRange, tlm: tlm)
+            else { continue }
             rect.origin.x += inset.left
             rect.origin.y += inset.top
             if let view = overlayView(for: widget.kind, at: rect) {
@@ -1150,6 +1307,18 @@ final class TextKitEditorCore: NSObject {
             }
         }
         if !views.isEmpty { overlaysByLine[line] = views }
+    }
+
+    private func widgetAnchorRect(
+        docRange: NSRange, textRange: NSTextRange, tlm: NSTextLayoutManager
+    ) -> CGRect? {
+        var frame: CGRect?
+        tlm.enumerateTextSegments(in: textRange, type: .standard, options: []) {
+            _, rect, _, _ in
+            frame = rect
+            return false
+        }
+        return frame
     }
 
     private func overlayView(for kind: WidgetKind, at rect: CGRect) -> UIView? {
@@ -1408,23 +1577,34 @@ extension TextKitEditorCore: UITextViewDelegate {
         flushPendingDamage()
     }
 
-    #if DEBUG
-        // P5 probe: hitch counting spans the whole scroll gesture — drag plus
-        // deceleration (UITextViewDelegate inherits UIScrollViewDelegate).
-        func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        scheduleOverlayReposition()
+    }
+
+    // P5 large-note fix: scroll ticks use a bounded materialized overlay band,
+    // then the final resting viewport gets one forced refresh so TextKit's
+    // corrected post-deceleration layout cannot leave stale overlay frames.
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        #if DEBUG
             EditorLatencyProbe.shared.scrollBegan()
-        }
+        #endif
+    }
 
-        func scrollViewDidEndDragging(
-            _ scrollView: UIScrollView, willDecelerate decelerate: Bool
-        ) {
+    func scrollViewDidEndDragging(
+        _ scrollView: UIScrollView, willDecelerate decelerate: Bool
+    ) {
+        if !decelerate { scheduleOverlayReposition(force: true) }
+        #if DEBUG
             if !decelerate { EditorLatencyProbe.shared.scrollEnded() }
-        }
+        #endif
+    }
 
-        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        scheduleOverlayReposition(force: true)
+        #if DEBUG
             EditorLatencyProbe.shared.scrollEnded()
-        }
-    #endif
+        #endif
+    }
 }
 
 // ── EditorActionSink (P4, plan D6 / §8 Q3) ──
