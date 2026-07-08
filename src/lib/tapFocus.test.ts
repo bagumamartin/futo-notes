@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { EditorView } from '@codemirror/view';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { iosTapFocus } from './iosTapFocus';
+import { tapFocus } from './tapFocus';
 
 const views: EditorView[] = [];
 
@@ -13,7 +13,7 @@ function setup(enabled = true): EditorView {
   );
   const view = new EditorView({
     doc: 'hello',
-    extensions: iosTapFocus({
+    extensions: tapFocus({
       enabled,
       resolveTapPosition,
     }),
@@ -44,7 +44,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('iosTapFocus', () => {
+describe('tapFocus', () => {
   it('sets tapped selection and focuses with preventScroll after a tap', () => {
     const view = setup();
     const focus = vi.spyOn(view.contentDOM, 'focus').mockImplementation(() => {});

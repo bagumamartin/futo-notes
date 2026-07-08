@@ -32,7 +32,7 @@
   import { imagePasteHandler } from '$lib/imagePaste';
   import { openUrl } from '$lib/openUrl';
   import { wikilinkAutocomplete } from '$lib/wikilinkAutocomplete';
-  import { iosTapFocus } from '$lib/iosTapFocus';
+  import { tapFocus } from '$lib/tapFocus';
   import { acceptCompletion, completionKeymap } from '@codemirror/autocomplete';
   import { navigate } from '../router';
 
@@ -68,6 +68,14 @@
     nativeShell = false,
     onopenlink,
   }: Props = $props();
+
+  // True when CM6 owns its own scroller (native iOS/Android WebView, or the
+  // legacy Tauri-mobile shell). Desktop scrolls inside an external `scrollParent`
+  // with its own compensation, so height-map warming is neither needed nor wired
+  // there. The native WebView has no Tauri runtime → `isMobile` is false there,
+  // hence the explicit `nativeShell` term. Doubles as the "touch mobile embed"
+  // gate for the tap-to-caret extensions below.
+  const cmOwnsScroller = nativeShell || isMobile;
 
   let container: HTMLDivElement;
   let view: EditorView | null = $state(null);
@@ -528,7 +536,7 @@
     return resolveTapPositionAt(event.clientX, event.clientY, v, event.target as Node | null);
   }
 
-  const mobileTapCaretCorrection = isMobile
+  const mobileTapCaretCorrection = cmOwnsScroller
     ? [
         EditorView.domEventHandlers({
           click: (event, v) => {
@@ -713,13 +721,6 @@
     v.dom.toggleAttribute('data-selection-reveal-suppressed', suppressed);
   }
 
-  // True when CM6 owns its own scroller (native iOS/Android WebView, or the
-  // legacy Tauri-mobile shell). Desktop scrolls inside an external `scrollParent`
-  // with its own compensation, so height-map warming is neither needed nor wired
-  // there. The native WebView has no Tauri runtime → `isMobile` is false there,
-  // hence the explicit `nativeShell` term.
-  const cmOwnsScroller = nativeShell || isMobile;
-
   // Coalesce height-map warming to one rAF. Warming walks the viewport across
   // the whole doc so every off-screen line gets a REAL measured height (instead
   // of CM6's wrap-blind estimate); this stops the mid-scroll anchor corrections
@@ -792,7 +793,15 @@
       imagePasteHandler,
       tripleClickLineSelectionHandler,
       lineEndClickHandler,
-      ...iosTapFocus({
+      // Unfocused-tap caret placement, per engine. iOS ONLY takes this
+      // touchend-intercept path (it exists to dodge WKWebView's native
+      // tap-focus scroll-jump; WebKit still raises the keyboard for the
+      // JS focus). Android must NOT: preventDefault-ing the touchend
+      // suppresses the IME for the JS focus, leaving a caret with no
+      // keyboard — Blink's native tap handles focus + IME, and
+      // mobileTapCaretCorrection re-places the caret on click when the
+      // browser restores the pre-blur selection instead (#24).
+      ...tapFocus({
         enabled: isIOS,
         resolveTapPosition: ({ clientX, clientY, target }, v) =>
           resolveTapPositionAt(clientX, clientY, v, target instanceof Node ? target : null, true),

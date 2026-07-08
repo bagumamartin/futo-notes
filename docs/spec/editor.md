@@ -35,6 +35,18 @@ this file states the behaviors a human cares about.
   focuses with `preventScroll`, then sets the selection — it must NOT use the
   native contenteditable tap-focus path, which scroll-jumps the whole app during
   keyboard presentation. → docs/learnings/ios-keyboard-editor-jump.md *(iOS)*
+- **Tapping an UNFOCUSED editor places the caret at the tap AND raises the
+  keyboard** — on refocus, WebKit and Blink restore the selection saved at
+  blur (e.g. the header the cursor was on when the keyboard was dismissed,
+  #24). The mechanism differs per engine: iOS intercepts the touchend
+  (`tapFocus`, also dodging WKWebView's tap-focus scroll-jump); Android must
+  let the NATIVE tap run — preventDefault-ing it suppresses the IME for a JS
+  focus — and re-places the caret on click (`mobileTapCaretCorrection`,
+  which also fixes Android Chrome dropping to position 0 on empty/widget
+  lines). The correction is gated on the embed (`cmOwnsScroller`), NOT the
+  hardcoded-false `isMobile` platform flag — gating tap paths on
+  `isMobile`/`isIOS` platform flags has silently disabled them in the
+  native embeds twice. → src/lib/tapFocus.ts, MarkdownEditor.svelte
 - Arrow up/down on a wrapped line moves by visual row, not logical line.
   Arrowing past a block widget (HR) lands in the adjacent paragraph, not inside
   the widget. → markdown-spec/cases/10-cursor-reveal
