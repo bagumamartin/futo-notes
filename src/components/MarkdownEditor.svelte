@@ -787,7 +787,11 @@
       liveMarkdownTransform,
       autoLinkHighlight,
       interactiveTableEditor,
-      ...(isMobile ? [] : selectionToolbar),
+      // Desktop-only [editor.md:181]: the native shells have the docked
+      // formatting toolbar + the OS selection menu; a floating bar on top of
+      // those is clutter. cmOwnsScroller, NOT the hardcoded-false isMobile —
+      // that dead flag is what let this leak into the mobile embeds.
+      ...(cmOwnsScroller ? [] : selectionToolbar),
       slashMenu,
       wikilinkAutocomplete(),
       imagePasteHandler,

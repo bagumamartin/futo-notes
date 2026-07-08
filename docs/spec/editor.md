@@ -189,7 +189,10 @@ native shells edit tags as text in the body, which is not a gap.
   Backspace in an empty item deletes it. → listContinuation.ts
 - Selecting text (desktop, single-line) raises a floating toolbar: Bold,
   Italic, Strikethrough, Code, Link. It hides for empty/multi-line selections
-  and inside tables/code. → editorUX/selectionToolbar.ts *(desktop)*
+  and inside tables/code. It does NOT show on the native shells — they have
+  the docked formatting toolbar and the OS selection menu (gate on the embed
+  via `cmOwnsScroller`, not the hardcoded-false `isMobile`, which let it
+  leak onto mobile). → editorUX/selectionToolbar.ts *(desktop)*
 - Typing `/` at the start of an empty block opens a block-command menu
   (headings, lists, tasks, quote, code, table, HR). Arrow keys move the
   highlight; a menu item activates on BOTH mouse click and Enter — the item
