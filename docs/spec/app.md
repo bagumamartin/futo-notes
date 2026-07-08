@@ -106,9 +106,12 @@ Behaviors and constraints that hold across every surface and platform.
 
 - Dismissing the soft keyboard by the system back gesture/button drops the
   focused field's caret, app-wide — Android hides the IME without clearing
-  focus, and a caret with no keyboard has no function (#24). The root
-  `ClearFocusOnImeDismiss` covers every screen in the Activity window; a
-  dialog hosting a text field installs its own (a Dialog is its own window).
+  focus, and a caret with no keyboard has no function (#24). The drop is
+  INSTANT: it keys off `imeAnimationTarget` (the hide animation's START),
+  not the live IME inset (its end) — waiting out the slide-down reads as
+  lag. The root `ClearFocusOnImeDismiss` covers every screen in the
+  Activity window; a dialog hosting a text field installs its own (a
+  Dialog is its own window).
   The editor WebView's DOM caret needs a bridge `blur()` on top — see
   [editor.md](editor.md). → ui/components/ImeDismiss.kt, MainActivity.kt,
   NewFolderDialog.kt, CrashReportDialog.kt, EditorImeDismissBlurTest.kt
