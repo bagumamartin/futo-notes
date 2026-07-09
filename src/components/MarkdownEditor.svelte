@@ -546,26 +546,35 @@
     return resolveTapPositionAt(event.clientX, event.clientY, v, event.target as Node | null);
   }
 
-  // Native tap-to-caret placement is imprecise in BOTH engines, so on the
-  // native shells every single tap is re-placed on click at the exact tapped
-  // character:
-  // - iOS/WebKit snaps a focused tap's caret to WORD boundaries ("can only
-  //   tap to the start/end of words") — and WKWebViewConfiguration
-  //   .selectionGranularity(.character) is inert on modern iOS (verified on
-  //   the iOS 26 simulator, 2026-07-09). On refocus taps it restores the
-  //   blur-saved selection instead; iosTapFocus intercepts most of those
-  //   before focus, and this correction backstops the ones it declines
-  //   (line gaps / widget lines, `requireLine`).
-  // - Android/Blink drops to position 0 on empty/widget lines even while
-  //   focused, and restores the blur-saved selection on refocus (a touchend
-  //   intercept is impossible there: JS focus can't raise the IME).
-  // Only single taps (`detail === 1`) are corrected — double/triple-tap
-  // word/line selection stays native. Native embeds only (`nativeShell`);
-  // desktop mouse placement is already character-precise.
+  // Click-time caret correction, per engine. On iOS a FOCUSED tap's native
+  // placement is authoritative on real hardware — re-deriving it in JS can
+  // only add ±1-char nudges. (The iOS SIMULATOR word-snaps focused taps to
+  // word boundaries; that is a synthetic-input artifact of mouse-synthesized
+  // touches, NOT device behavior — do not "fix" it here. See the /verify
+  // skill's references/ios.md.) The only window where iOS native placement
+  // is wrong on device is the REFOCUS tap (WebKit restores the blur-saved
+  // selection): iosTapFocus intercepts most of those before focus, and this
+  // correction backstops just the taps it declines (line gaps / widget
+  // lines, `requireLine`). Track focus at touchstart — by click time the
+  // tap itself has already focused the editor. Android corrects ALL taps:
+  // Blink drops to position 0 on empty/widget lines even while focused, and
+  // restores the blur-saved selection on refocus (a touchend intercept is
+  // impossible there: JS focus can't raise the IME). Only single taps
+  // (`detail === 1`) are corrected — double/triple-tap word/line selection
+  // stays native. Native embeds only (`nativeShell`); desktop mouse
+  // placement is already character-precise.
+  let tapStartedUnfocused = false;
   const mobileTapCaretCorrection = nativeShell
     ? [
         EditorView.domEventHandlers({
+          touchstart: (_event, v) => {
+            tapStartedUnfocused = !v.hasFocus;
+            return false;
+          },
           click: (event, v) => {
+            const startedUnfocused = tapStartedUnfocused;
+            tapStartedUnfocused = false;
+            if (isIOS && !startedUnfocused) return false;
             if (event.button !== 0 || event.detail !== 1) return false;
             if (pendingLinkUrl !== null || lineEndPending !== null) return false;
             const sel = v.state.selection.main;

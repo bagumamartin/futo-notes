@@ -30,13 +30,12 @@ this file states the behaviors a human cares about.
 ## Cursor
 
 - **Tapping in the editor places the cursor at the tapped character** — not the
-  start/end of the line, document, or word. Native engine placement can't be
-  trusted for this on the native shells: iOS/WebKit snaps a focused tap to
-  WORD boundaries (and `WKWebViewConfiguration.selectionGranularity =
-  .character` is inert on modern iOS — verified on the iOS 26 simulator,
-  2026-07-09), so every single tap is re-placed on click at the exact tapped
-  character (`mobileTapCaretCorrection`, below). Double/triple-tap word/line
-  selection stays native. → MarkdownEditor.svelte *(native shells)*
+  start/end of the line, document, or word. NOT verifiable on the iOS
+  SIMULATOR: its mouse-synthesized taps word-snap the caret where a real
+  finger is character-precise (device-confirmed 2026-07-09; and
+  `WKWebViewConfiguration.selectionGranularity = .character` is inert
+  against the artifact). Caret-precision QA is device-only.
+  → MarkdownEditor.svelte, EditorWebView.swift
 - The first tap that opens the editor resolves the tapped CM line on `touchend`,
   focuses with `preventScroll`, then sets the selection — it must NOT use the
   native contenteditable tap-focus path, which scroll-jumps the whole app during
@@ -56,14 +55,16 @@ this file states the behaviors a human cares about.
   own y, clamped into the line box — never the line-rect midpoint, which
   yanked the caret to the middle row and made repeated corrective taps read
   as double/triple-tap selections).
-- **FOCUSED taps are corrected on click on BOTH native shells**: iOS/WebKit
-  word-snaps them and Android/Blink drops to position 0 on empty/widget
-  lines, so `mobileTapCaretCorrection` re-places every single tap at the
-  exact tapped character. The correction is safe only because the tap
-  resolver maps within the tapped visual row (see below) — an earlier
-  midpoint-resolving version yanked carets on wrapped lines and made the
-  corrective re-taps read as double/triple-tap selections.
-  → src/lib/iosTapFocus.ts, MarkdownEditor.svelte
+- **A FOCUSED tap on iOS is never second-guessed**: WebKit's native caret
+  placement is authoritative on device, and the click correction runs there
+  ONLY for taps that started with the editor unfocused (the refocus-restore
+  window that `iosTapFocus` declines — line gaps / widget lines). Correcting
+  every focused tap in JS adds ±1-char nudges over placements that were
+  already right. (The simulator's word-snap on focused taps is a
+  synthetic-input artifact, not grounds to change this — see the bullet
+  above.) Android corrects all single taps (Blink's position-0 fallback
+  bites even while focused); double/triple-tap word/line selection stays
+  native on both. → src/lib/iosTapFocus.ts, MarkdownEditor.svelte
 - Arrow up/down on a wrapped line moves by visual row, not logical line.
   Arrowing past a block widget (HR) lands in the adjacent paragraph, not inside
   the widget. → markdown-spec/cases/10-cursor-reveal

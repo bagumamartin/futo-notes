@@ -97,6 +97,17 @@ sheet, the Photos picker, permission dialogs. They don't appear in the a11y
 tree. Dismiss them by hand, or restart the app to bypass. Record affected
 stories as **Blocked (not idb-drivable)**, not as failures.
 
+**What the simulator lies about — caret placement precision**: on the
+simulator, a tap in FOCUSED editable text snaps the caret to word
+boundaries; a real finger on a real device places it at the exact tapped
+character. The simulator's taps (yours via mouse, idb's via HID) are
+synthesized touches without real-finger characteristics, and WebKit's
+text-interaction heuristics degrade to word granularity for them
+(2026-07-09: reproduced on the iOS 26 sim, refuted on a physical iPhone;
+`WKWebViewConfiguration.selectionGranularity(.character)` does not change
+it). Never QA — and never "fix" — tap-to-caret precision on the simulator;
+it is device-only. Record affected stories as **Blocked (device-only)**.
+
 ## 4. Screenshots, appearance, logs
 
 ```bash
