@@ -43,10 +43,10 @@ this file states the behaviors a human cares about.
   let the NATIVE tap run — preventDefault-ing it suppresses the IME for a JS
   focus — and re-places the caret on click (`mobileTapCaretCorrection`,
   which also fixes Android Chrome dropping to position 0 on empty/widget
-  lines). The correction is gated on the embed (`cmOwnsScroller`), NOT the
-  hardcoded-false `isMobile` platform flag — gating tap paths on
-  `isMobile`/`isIOS` platform flags has silently disabled them in the
-  native embeds twice. → src/lib/tapFocus.ts, MarkdownEditor.svelte
+  lines). The correction is gated on the surface (`cmOwnsScroller`) —
+  pinned-false platform flags (`isMobile`/`isIOS`) have silently disabled
+  tap paths in the native embeds twice; both flags are now derived.
+  → src/lib/tapFocus.ts, MarkdownEditor.svelte
 - Arrow up/down on a wrapped line moves by visual row, not logical line.
   Arrowing past a block widget (HR) lands in the adjacent paragraph, not inside
   the widget. → markdown-spec/cases/10-cursor-reveal
@@ -189,10 +189,11 @@ native shells edit tags as text in the body, which is not a gap.
   Backspace in an empty item deletes it. → listContinuation.ts
 - Selecting text (desktop, single-line) raises a floating toolbar: Bold,
   Italic, Strikethrough, Code, Link. It hides for empty/multi-line selections
-  and inside tables/code. It does NOT show on the native shells — they have
-  the docked formatting toolbar and the OS selection menu (gate on the embed
-  via `cmOwnsScroller`, not the hardcoded-false `isMobile`, which let it
-  leak onto mobile). → editorUX/selectionToolbar.ts *(desktop)*
+  and inside tables/code. It does NOT show on touch surfaces (native shells,
+  mobile-width web) — they have the docked formatting toolbar and the OS
+  selection menu (gate on `cmOwnsScroller`; a pinned-false `isMobile` once
+  let it leak onto the native shells). → editorUX/selectionToolbar.ts
+  *(desktop)*
 - Typing `/` at the start of an empty block opens a block-command menu
   (headings, lists, tasks, quote, code, table, HR). Arrow keys move the
   highlight; a menu item activates on BOTH mouse click and Enter — the item
@@ -205,8 +206,11 @@ native shells edit tags as text in the body, which is not a gap.
 
 This surface exists on the native shells and the mobile-width **web** build
 only. The Tauri **desktop** shell never shows it regardless of window size —
-its platform module hardcodes `isMobile = false`, so there is no live
-breakpoint that could reveal it. → src/lib/platform/index.ts
+`isMobile` is `!isTauri && <phone/tablet UA>`, false under Tauri by
+construction, so there is no live breakpoint that could reveal it. The flag
+must stay DERIVED: it was once pinned `false` (a leftover from the removed
+Tauri-mobile shell), which silently killed every mobile branch in the shared
+shell. → src/lib/platform/index.ts
 
 - When the editor body is focused, a formatting toolbar docks above the soft
   keyboard: Bold, Italic, Strikethrough, Heading, Quote, Bullet/Ordered/Task

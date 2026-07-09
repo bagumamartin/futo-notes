@@ -25,7 +25,21 @@ export const platformName: PlatformName = detectPlatform();
 export const isTauri = platformName === 'tauri';
 
 export const isDesktop = isTauri;
-export const isMobile = false;
+// True on a phone/tablet browser running the WEB build — the spec's
+// "mobile-width web" surface (drawer layout, mobile markdown toolbar,
+// quick-capture title focus). Deliberately FALSE under Tauri: the desktop
+// shell never shows mobile surfaces regardless of window size
+// [editor.md "Markdown toolbar"]. Inside the native embeds this evaluates
+// true (phone UA, no Tauri runtime), but embed detection must use the
+// `nativeShell` prop instead (see MarkdownEditor). History: this was pinned
+// `false` when the Tauri-mobile shell was removed, which silently killed
+// every mobile branch in the shared shell — the same trap that once pinned
+// `isIOS` below. Keep it derived, never pinned.
+export const isMobile =
+  !isTauri &&
+  typeof navigator !== 'undefined' &&
+  (/Android|iPhone|iPad|iPod/i.test(navigator.userAgent) ||
+    (/Mac/i.test(navigator.userAgent) && navigator.maxTouchPoints > 1));
 export const isLinux = typeof navigator !== 'undefined' && /\blinux\b/i.test(navigator.userAgent);
 // True on iOS hardware — the native-shell embed's WKWebView and iOS Safari.
 // iPads masquerade as "Macintosh" in modern WebKit UAs, so also treat

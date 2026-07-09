@@ -44,10 +44,10 @@
     scrollParent?: HTMLElement | null;
     /**
      * True when hosted inside a native shell's WebView (iOS/Android), where CM6
-     * owns its own scroller. The native WebView has no Tauri runtime, so the
-     * `isMobile` flag (which is `isTauri && …`) is FALSE there — components must
-     * use this prop, not `isMobile`, to detect the native embed. Enables
-     * height-map warming (CM6 owns its scroller here). See
+     * owns its own scroller. `isMobile` (phone UA, no Tauri) is true both here
+     * AND on the mobile-width web build, so it cannot distinguish the native
+     * embed — use this prop for embed-only behavior. Enables height-map
+     * warming (CM6 owns its scroller here). See
      * docs/learnings/hr-scroll-jank.md.
      */
     nativeShell?: boolean;
@@ -70,11 +70,10 @@
   }: Props = $props();
 
   // True when CM6 owns its own scroller (native iOS/Android WebView, or the
-  // legacy Tauri-mobile shell). Desktop scrolls inside an external `scrollParent`
-  // with its own compensation, so height-map warming is neither needed nor wired
-  // there. The native WebView has no Tauri runtime → `isMobile` is false there,
-  // hence the explicit `nativeShell` term. Doubles as the "touch mobile embed"
-  // gate for the tap-to-caret extensions below.
+  // mobile-width web build). Desktop scrolls inside an external `scrollParent`
+  // with its own compensation, so height-map warming is neither needed nor
+  // wired there. Doubles as the "touch mobile" gate for the tap-to-caret
+  // extensions below.
   const cmOwnsScroller = nativeShell || isMobile;
 
   let container: HTMLDivElement;
@@ -787,10 +786,10 @@
       liveMarkdownTransform,
       autoLinkHighlight,
       interactiveTableEditor,
-      // Desktop-only [editor.md:181]: the native shells have the docked
-      // formatting toolbar + the OS selection menu; a floating bar on top of
-      // those is clutter. cmOwnsScroller, NOT the hardcoded-false isMobile —
-      // that dead flag is what let this leak into the mobile embeds.
+      // Desktop-only [editor.md]: touch surfaces have the docked formatting
+      // toolbar + the OS selection menu; a floating bar on top of those is
+      // clutter. A pinned-false isMobile gate once let this leak onto the
+      // native shells.
       ...(cmOwnsScroller ? [] : selectionToolbar),
       slashMenu,
       wikilinkAutocomplete(),
