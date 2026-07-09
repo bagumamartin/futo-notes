@@ -65,6 +65,15 @@ this file states the behaviors a human cares about.
   the line.
 - Lists: ordered, unordered, nested, and task checkboxes (checked / unchecked /
   uppercase `X`).
+- Tapping/clicking a bullet or number marker places the caret at the marker
+  (revealing the dimmed `-`/`N.` source — the same state as arrowing onto
+  it); a marker tap must never be a no-op. The markers are
+  contenteditable=false widget spans, so the browser can't place a caret in
+  them and CM's default `ignoreEvent() === true` would swallow the tap —
+  both marker widgets return `false` (same contract as the HR widget).
+  Checkbox and image widgets intentionally keep `true` + their own handlers
+  (toggle / place-at-line-end). → liveMarkdownTransform.ts
+  BulletWidget/NumberWidget, liveMarkdownTransform.decorations.test.ts
 - A list item that wraps does **not** hanging-indent its continuation lines:
   wrapped lines start at the left margin — only the first visual line carries
   the nesting indent + marker. Applies to bullets, ordered items, and task
