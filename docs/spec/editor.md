@@ -41,6 +41,14 @@ this file states the behaviors a human cares about.
 - Pressing Enter in a continued list item scrolls the new item into view (don't
   bypass CM's `scrollIntoView`). → docs/learnings/ios-keyboard-editor-jump.md
   *(iOS)*
+- Text selection is the platform's native selection. On the native shells the
+  system owns it entirely (loupe, grab handles, callout) — the editor never
+  re-dispatches or "snaps" the selection, so it must not fight the native
+  handles. On desktop ONLY, a mouse drag-select that covers the visible content
+  of a markdown element whose source markers are hidden snaps outward through
+  those markers so copy/delete carry valid markdown; the pointer-selection
+  listeners are gated off the native embed (`nativeShell || isMobile`).
+  → MarkdownEditor.svelte (pointer-selection gate) *(desktop snap)*
 
 ## Markdown elements (rendered / decorated)
 
