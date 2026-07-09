@@ -948,7 +948,9 @@
     // (the `cm-focused` class on `.cm-editor`) before we focus. Calling
     // synchronously here can leave activeElement = .cm-content while
     // `.cm-focused` is still missing, which hides the cursor.
-    if (!isMobile) {
+    // !cmOwnsScroller, not !isMobile: inside the native embeds this gate
+    // must not depend on UA sniffing — nativeShell is host-asserted.
+    if (!cmOwnsScroller) {
       requestAnimationFrame(() => {
         if (!view) return;
         view.focus();
