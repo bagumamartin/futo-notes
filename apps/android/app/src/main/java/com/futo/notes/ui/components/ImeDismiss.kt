@@ -13,26 +13,27 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 
 /**
- * Drops Compose focus when the soft keyboard is dismissed by the system back
+ * Drops focus when the soft keyboard is dismissed by the system back
  * gesture/button — Android hides the IME WITHOUT clearing focus, leaving a
  * functionless caret blinking in whatever field owned the keyboard (#24).
  *
  * Installed once at the app root (MainActivity), which covers every screen in
- * the Activity window. A Dialog is its OWN window with its own focus manager
- * and IME insets, so a dialog hosting a text field installs its own copy
- * inside its content (NewFolderDialog, CrashReportDialog). The editor WebView
- * needs more than this — its DOM caret survives a view-level clearFocus — so
- * NoteEditorScreen additionally blurs over the bridge on the same transition
- * (`shouldBlurEditorOnImeChange`).
+ * the Activity window; [onDismiss] is the root's hook to also blur the editor
+ * WebView, whose DOM caret survives a view-level clearFocus. A Dialog is its
+ * OWN window with its own focus manager and IME insets, so a dialog hosting a
+ * text field installs its own copy (NewFolderDialog, CrashReportDialog).
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun ClearFocusOnImeDismiss() {
+fun ClearFocusOnImeDismiss(onDismiss: () -> Unit = {}) {
     val focusManager = LocalFocusManager.current
     val imeVisible = imeTargetVisible()
     var wasVisible by remember { mutableStateOf(imeVisible) }
     LaunchedEffect(imeVisible) {
-        if (imeJustHid(wasVisible, imeVisible)) focusManager.clearFocus()
+        if (imeJustHid(wasVisible, imeVisible)) {
+            focusManager.clearFocus()
+            onDismiss()
+        }
         wasVisible = imeVisible
     }
 }

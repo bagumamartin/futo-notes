@@ -110,11 +110,12 @@ Behaviors and constraints that hold across every surface and platform.
   INSTANT: it keys off `imeAnimationTarget` (the hide animation's START),
   not the live IME inset (its end) — waiting out the slide-down reads as
   lag. The root `ClearFocusOnImeDismiss` covers every screen in the
-  Activity window; a dialog hosting a text field installs its own (a
-  Dialog is its own window).
-  The editor WebView's DOM caret needs a bridge `blur()` on top — see
-  [editor.md](editor.md). → ui/components/ImeDismiss.kt, MainActivity.kt,
-  NewFolderDialog.kt, CrashReportDialog.kt, EditorImeDismissBlurTest.kt
+  Activity window, and its `onDismiss` hook blurs the editor WebView over
+  the bridge (its DOM caret survives a view-level clearFocus — see
+  [editor.md](editor.md)); a dialog hosting a text field installs its own
+  (a Dialog is its own window). → ui/components/ImeDismiss.kt,
+  MainActivity.kt, NewFolderDialog.kt, CrashReportDialog.kt,
+  EditorImeDismissBlurTest.kt
 - iOS can't hit this: hiding the keyboard means resigning first responder,
   which drops the caret with it — the two are coupled on iOS, and the editor's
   only dismiss affordance (the toolbar chevron) blurs over the bridge.

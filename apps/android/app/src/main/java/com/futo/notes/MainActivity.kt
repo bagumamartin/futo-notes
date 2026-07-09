@@ -230,8 +230,13 @@ class MainActivity : ComponentActivity() {
             FutoNotesTheme(darkTheme = dark) {
                 SystemBarAppearance(dark)
                 // App-wide: back-gesture keyboard dismissal must drop the
-                // focused field's caret (#24). Dialog windows install their own.
-                ClearFocusOnImeDismiss()
+                // focused field's caret (#24) — native fields via clearFocus,
+                // the editor WebView's DOM caret via a bridge blur (it
+                // survives clearFocus). Dialog windows install their own.
+                val editorHost = remember { EditorHost.get(this) }
+                ClearFocusOnImeDismiss {
+                    if (editorHost.editorFocused) editorHost.blur()
+                }
                 Surface(modifier = Modifier.fillMaxSize()) {
                     val s = store.value
                     when {

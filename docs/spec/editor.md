@@ -260,11 +260,11 @@ shell. → src/lib/platform/index.ts
   gesture/button (not just the chevron) also blurs the editor — the caret
   and selection handle must not linger on screen with no keyboard (#24).
   The app-root `ClearFocusOnImeDismiss` ([app.md](app.md) "Soft keyboard")
-  drops native-field focus, but the editor's DOM caret survives a view-level
-  clearFocus, so the editor screen additionally blurs over the bridge on the
-  same IME visible→hidden transition. (iOS can't hit this: keyboard and
-  first-responder caret are coupled.) → NoteEditorScreen.kt
-  `shouldBlurEditorOnImeChange`, EditorImeDismissBlurTest.kt
+  drops native-field focus, and its root install also blurs the editor over
+  the bridge on the same IME visible→hidden transition — the editor's DOM
+  caret survives a view-level clearFocus. (iOS can't hit this: keyboard and
+  first-responder caret are coupled.) → MainActivity.kt,
+  ui/components/ImeDismiss.kt, EditorImeDismissBlurTest.kt
 - **Toolbar docking + height (both native shells).** The bar is exactly
   **44 pt** tall on iOS / **44 dp** on Android, its 36 pt/dp icons centered
   with ~4 pt top/bottom, and it sits **FLUSH against the top of the on-screen

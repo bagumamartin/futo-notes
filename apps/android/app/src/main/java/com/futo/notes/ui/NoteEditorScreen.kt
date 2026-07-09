@@ -57,8 +57,6 @@ import com.futo.notes.saveImageDataIntoVault
 import com.futo.notes.saveImageIntoVault
 import com.futo.notes.ui.components.ConfirmDialog
 import com.futo.notes.ui.components.FolderPickerSheet
-import com.futo.notes.ui.components.imeJustHid
-import com.futo.notes.ui.components.imeTargetVisible
 import com.futo.notes.ui.theme.FutoType
 import com.futo.notes.ui.theme.FutoTheme
 import kotlinx.coroutines.Dispatchers
@@ -116,19 +114,6 @@ fun NoteEditorScreen(
     // EditorWebView props) for the bridge-v2 imperative calls:
     // applyExternalContent (sync adopt) and insertImage (picker round-trip).
     val host = remember { EditorHost.get(context) }
-
-    // The system back gesture/button hides the IME without dropping focus
-    // (#24). The app-root ClearFocusOnImeDismiss covers the native title
-    // field, but the editor's DOM caret survives a view-level clearFocus —
-    // so on the same transition blur it over the bridge, dropping caret,
-    // selection handle, and toolbar like the dismiss chevron does.
-    // imeTargetVisible (hide-START, not hide-end) so the drop is instant.
-    val imeVisible = imeTargetVisible()
-    var wasImeVisible by remember { mutableStateOf(imeVisible) }
-    LaunchedEffect(imeVisible) {
-        if (shouldBlurEditorOnImeChange(wasImeVisible, imeVisible, host.editorFocused)) host.blur()
-        wasImeVisible = imeVisible
-    }
 
     var noteId by remember(initialNoteId) { mutableStateOf(initialNoteId) }
     // TextFieldValue (not String) so we can control the selection: tapping a
@@ -552,12 +537,3 @@ fun NoteEditorScreen(
     }
 }
 
-/** IME just hid while the editor still holds focus — a caret without a
- *  keyboard has no function, so the screen blurs the editor on exactly this
- *  transition (#24). Not-focused covers the title field owning the keyboard
- *  and the chevron having already blurred. */
-internal fun shouldBlurEditorOnImeChange(
-    wasImeVisible: Boolean,
-    imeVisible: Boolean,
-    editorFocused: Boolean,
-): Boolean = imeJustHid(wasImeVisible, imeVisible) && editorFocused
