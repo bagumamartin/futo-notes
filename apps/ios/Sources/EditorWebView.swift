@@ -237,6 +237,11 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         // BEFORE the WKWebView is created.
         config.setURLSchemeHandler(
             FutoAssetSchemeHandler(), forURLScheme: FutoAssetSchemeHandler.scheme)
+        // NOTE: WKWebViewConfiguration.selectionGranularity(.character) does
+        // NOT fix WebKit's word-boundary caret placement on focused taps —
+        // verified inert on the iOS 26 simulator (2026-07-09). Character-
+        // precise tap-to-caret comes from the editor's click-time correction
+        // instead (MarkdownEditor.svelte mobileTapCaretCorrection).
 
         let wv = WKWebView(frame: .zero, configuration: config)
         wv.isOpaque = false

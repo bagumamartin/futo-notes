@@ -30,11 +30,40 @@ this file states the behaviors a human cares about.
 ## Cursor
 
 - **Tapping in the editor places the cursor at the tapped character** — not the
-  start/end of the line or document.
+  start/end of the line, document, or word. Native engine placement can't be
+  trusted for this on the native shells: iOS/WebKit snaps a focused tap to
+  WORD boundaries (and `WKWebViewConfiguration.selectionGranularity =
+  .character` is inert on modern iOS — verified on the iOS 26 simulator,
+  2026-07-09), so every single tap is re-placed on click at the exact tapped
+  character (`mobileTapCaretCorrection`, below). Double/triple-tap word/line
+  selection stays native. → MarkdownEditor.svelte *(native shells)*
 - The first tap that opens the editor resolves the tapped CM line on `touchend`,
   focuses with `preventScroll`, then sets the selection — it must NOT use the
   native contenteditable tap-focus path, which scroll-jumps the whole app during
   keyboard presentation. → docs/learnings/ios-keyboard-editor-jump.md *(iOS)*
+- **Tapping an UNFOCUSED editor places the caret at the tap AND raises the
+  keyboard** — on refocus, WebKit and Blink restore the selection saved at
+  blur (e.g. the header the cursor was on when the keyboard was dismissed,
+  #24). The mechanism differs per engine: iOS intercepts the touchend
+  (`iosTapFocus`, also dodging WKWebView's tap-focus scroll-jump); Android
+  must let the NATIVE tap run — preventDefault-ing it suppresses the IME for
+  a JS focus — and re-places the caret on click
+  (`mobileTapCaretCorrection`, which also fixes Android Chrome dropping to
+  position 0 on empty/widget lines). The correction is gated on the
+  host-asserted `nativeShell` prop, never a UA-sniffed platform flag —
+  pinned-false flags silently disabled tap paths in the native embeds twice.
+  On a WRAPPED line the tap resolves within the tapped visual row (the tap's
+  own y, clamped into the line box — never the line-rect midpoint, which
+  yanked the caret to the middle row and made repeated corrective taps read
+  as double/triple-tap selections).
+- **FOCUSED taps are corrected on click on BOTH native shells**: iOS/WebKit
+  word-snaps them and Android/Blink drops to position 0 on empty/widget
+  lines, so `mobileTapCaretCorrection` re-places every single tap at the
+  exact tapped character. The correction is safe only because the tap
+  resolver maps within the tapped visual row (see below) — an earlier
+  midpoint-resolving version yanked carets on wrapped lines and made the
+  corrective re-taps read as double/triple-tap selections.
+  → src/lib/iosTapFocus.ts, MarkdownEditor.svelte
 - Arrow up/down on a wrapped line moves by visual row, not logical line.
   Arrowing past a block widget (HR) lands in the adjacent paragraph, not inside
   the widget. → markdown-spec/cases/10-cursor-reveal
@@ -47,7 +76,7 @@ this file states the behaviors a human cares about.
   handles. On desktop ONLY, a mouse drag-select that covers the visible content
   of a markdown element whose source markers are hidden snaps outward through
   those markers so copy/delete carry valid markdown; the pointer-selection
-  listeners are gated off the native embed (`nativeShell || isMobile`).
+  listeners are gated off the native embed (`nativeShell`).
   → MarkdownEditor.svelte (pointer-selection gate) *(desktop snap)*
 
 ## Markdown elements (rendered / decorated)
@@ -61,6 +90,15 @@ this file states the behaviors a human cares about.
   the line.
 - Lists: ordered, unordered, nested, and task checkboxes (checked / unchecked /
   uppercase `X`).
+- Tapping/clicking a bullet or number marker places the caret at the marker
+  (revealing the dimmed `-`/`N.` source — the same state as arrowing onto
+  it); a marker tap must never be a no-op. The markers are
+  contenteditable=false widget spans, so the browser can't place a caret in
+  them and CM's default `ignoreEvent() === true` would swallow the tap —
+  both marker widgets return `false` (same contract as the HR widget).
+  Checkbox and image widgets intentionally keep `true` + their own handlers
+  (toggle / place-at-line-end). → liveMarkdownTransform.ts
+  BulletWidget/NumberWidget, liveMarkdownTransform.decorations.test.ts
 - A list item that wraps does **not** hanging-indent its continuation lines:
   wrapped lines start at the left margin — only the first visual line carries
   the nesting indent + marker. Applies to bullets, ordered items, and task
@@ -225,12 +263,13 @@ native shells edit tags as text in the body, which is not a gap.
   dead-end as the wikilink `touchend` note above). → editorUX/slashMenu.ts
   *(desktop)*
 
-## Markdown toolbar *(native shells / mobile-width web editor)*
+## Markdown toolbar *(native shells)*
 
-This surface exists on the native shells and the mobile-width **web** build
-only. The Tauri **desktop** shell never shows it regardless of window size —
-its platform module hardcodes `isMobile = false`, so there is no live
-breakpoint that could reveal it. → src/lib/platform/index.ts
+This surface exists on the native shells only — rendered natively by the
+host, or by the embedded editor's own web toolbar until the host declares
+its native one (`setNativeToolbar`). The Tauri **desktop** shell never shows
+it, and the shared shell has no mobile toolbar render path (removed with the
+dead `isMobile` flag, 2026-07-09). → src/editor-embed/main.ts
 
 - When the editor body is focused, a formatting toolbar docks above the soft
   keyboard: Bold, Italic, Strikethrough, Link, Heading, Quote, Bullet/Ordered/Task
@@ -273,6 +312,15 @@ breakpoint that could reveal it. → src/lib/platform/index.ts
   appear only on list lines; pickers open natively; chevron blurs, dropping
   keyboard + toolbar). → EditorToolbar.kt, NoteEditorScreen.kt,
   EditorWebView.kt `EditorHost`
+- Android native: dismissing the soft keyboard by the system back
+  gesture/button (not just the chevron) also blurs the editor — the caret
+  and selection handle must not linger on screen with no keyboard (#24).
+  The app-root `ClearFocusOnImeDismiss` ([app.md](app.md) "Soft keyboard")
+  drops native-field focus, and its root install also blurs the editor over
+  the bridge on the same IME visible→hidden transition — the editor's DOM
+  caret survives a view-level clearFocus. (iOS can't hit this: keyboard and
+  first-responder caret are coupled.) → MainActivity.kt,
+  ui/components/ImeDismiss.kt, EditorImeDismissBlurTest.kt
 - **Toolbar docking + height (both native shells).** The bar is exactly
   **44 pt** tall on iOS / **44 dp** on Android, its 36 pt/dp icons centered
   with ~4 pt top/bottom, and it sits **FLUSH against the top of the on-screen
