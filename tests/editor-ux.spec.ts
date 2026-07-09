@@ -117,6 +117,87 @@ test.describe('Selection toolbar', () => {
     const toolbar = page.locator('.sf-selection-toolbar');
     await expect(toolbar).toHaveCount(0);
   });
+
+  // Regression: the selection toolbar is a DESKTOP feature and must NOT show
+  // inside the native iOS/Android WebView embed (editor.html mounts
+  // MarkdownEditor with nativeShell:true). It leaked back onto the native apps
+  // because the gate keyed on `isMobile`, which is a Tauri-only flag that is
+  // false in the native WebView. See MarkdownEditor.svelte selectionToolbar gate.
+  test('stays hidden in the native embed (nativeShell)', async ({ page }) => {
+    await page.goto('/editor.html');
+    await page.waitForSelector('.cm-editor', { timeout: 10000 });
+    await page.waitForFunction(() => typeof (window as any).__cmGetView === 'function');
+    await page.evaluate(() => {
+      const view = (window as any).__cmGetView?.();
+      if (!view) throw new Error('CM EditorView not found');
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: 'hello world' },
+        selection: { anchor: 0, head: 5 },
+      });
+      view.focus();
+    });
+    await page.waitForTimeout(200);
+    await expect(page.locator('.sf-selection-toolbar')).toHaveCount(0);
+  });
+});
+
+// ============================================================================
+// POINTER SELECTION (marker snapping)
+// ============================================================================
+
+async function fireDragSelect(page: Page): Promise<void> {
+  await page.evaluate(() => {
+    const view = (window as any).__cmGetView?.();
+    if (!view) throw new Error('CM EditorView not found');
+    const dom = view.dom as HTMLElement;
+    const r = dom.getBoundingClientRect();
+    const x = r.left + 5;
+    const y = r.top + 5;
+    dom.dispatchEvent(
+      new MouseEvent('mousedown', { button: 0, clientX: x, clientY: y, bubbles: true }),
+    );
+    window.dispatchEvent(
+      new MouseEvent('mousemove', { button: 0, clientX: x + 20, clientY: y, bubbles: true }),
+    );
+    window.dispatchEvent(
+      new MouseEvent('mouseup', { button: 0, clientX: x + 20, clientY: y, bubbles: true }),
+    );
+  });
+  await page.waitForTimeout(60);
+}
+
+async function getSelection(page: Page): Promise<{ from: number; to: number } | null> {
+  return page.evaluate(() => {
+    const s = (window as any).__cmGetView?.()?.state.selection.main;
+    return s ? { from: s.from, to: s.to } : null;
+  });
+}
+
+test.describe('Pointer selection (marker snapping)', () => {
+  test('desktop drag-select snaps through hidden markers', async ({ page }) => {
+    await setupEditor(page, '**hello**');
+    await selectRange(page, 2, 7);
+    await fireDragSelect(page);
+    expect(await getSelection(page)).toEqual({ from: 0, to: 9 });
+  });
+
+  test('native embed leaves selection to the system (nativeShell)', async ({ page }) => {
+    await page.goto('/editor.html');
+    await page.waitForSelector('.cm-editor', { timeout: 10000 });
+    await page.waitForFunction(() => typeof (window as any).__cmGetView === 'function');
+    await page.evaluate(() => {
+      const view = (window as any).__cmGetView?.();
+      if (!view) throw new Error('CM EditorView not found');
+      view.dispatch({
+        changes: { from: 0, to: view.state.doc.length, insert: '**hello**' },
+        selection: { anchor: 2, head: 7 },
+      });
+      view.focus();
+    });
+    await page.waitForTimeout(200);
+    await fireDragSelect(page);
+    expect(await getSelection(page)).toEqual({ from: 2, to: 7 });
+  });
 });
 
 // ============================================================================

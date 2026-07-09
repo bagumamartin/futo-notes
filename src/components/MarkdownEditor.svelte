@@ -502,21 +502,6 @@
     return resolveTapPositionAt(event.clientX, event.clientY, v, event.target as Node | null);
   }
 
-  const mobileTapCaretCorrection = isMobile
-    ? [EditorView.domEventHandlers({
-        click: (event, v) => {
-          if (event.button !== 0 || event.detail !== 1) return false;
-          if (pendingLinkUrl !== null || lineEndPending !== null) return false;
-          const sel = v.state.selection.main;
-          if (!sel.empty) return false;
-          const desired = resolveTapPosition(event, v);
-          if (desired === null || desired === sel.head) return false;
-          v.dispatch({ selection: { anchor: desired }, scrollIntoView: false });
-          return false;
-        }
-      })]
-    : [];
-
   // Resolve a click on an external link element to its URL via the element
   // itself — posAtCoords is unreliable when the live-markdown decoration
   // hasn't yet been dropped/re-applied by focus changes.
@@ -685,12 +670,10 @@
     v.dom.toggleAttribute('data-selection-reveal-suppressed', suppressed);
   }
 
-  // True when CM6 owns its own scroller (native iOS/Android WebView, or the
-  // legacy Tauri-mobile shell). Desktop scrolls inside an external `scrollParent`
-  // with its own compensation, so height-map warming is neither needed nor wired
-  // there. The native WebView has no Tauri runtime → `isMobile` is false there,
-  // hence the explicit `nativeShell` term.
-  const cmOwnsScroller = nativeShell || isMobile;
+  // True when CM6 owns its own scroller (native iOS/Android WebView). Desktop
+  // scrolls inside an external `scrollParent` with its own compensation, so
+  // height-map warming is neither needed nor wired there.
+  const cmOwnsScroller = nativeShell;
 
   // Coalesce height-map warming to one rAF. Warming walks the viewport across
   // the whole doc so every off-screen line gets a REAL measured height (instead
@@ -737,7 +720,11 @@
       liveMarkdownTransform,
       autoLinkHighlight,
       interactiveTableEditor,
-      ...(isMobile ? [] : selectionToolbar),
+      // Desktop-only. `isMobile` is a Tauri-only flag and is FALSE inside the
+      // native iOS/Android WebView embed (no Tauri runtime) — so gate on
+      // `nativeShell` too, or this toolbar reappears on the native apps. Same
+      // reasoning as `cmOwnsScroller` above.
+      ...(isMobile || nativeShell ? [] : selectionToolbar),
       slashMenu,
       wikilinkAutocomplete(),
       imagePasteHandler,
@@ -753,7 +740,6 @@
           true,
         ),
       }),
-      ...mobileTapCaretCorrection,
       wikilinkClickHandler,
       linkClickHandler,
       EditorView.contentAttributes.of({
@@ -937,10 +923,15 @@
       setPointerSelectionRevealSuppressed(v, false);
       clearPointerSelectionSettleTimer();
     };
-    v.dom.addEventListener('mousedown', onEditorMouseDown, true);
-    window.addEventListener('mousemove', onGlobalPointerMove, true);
-    window.addEventListener('mouseup', onGlobalMouseUp, true);
-    window.addEventListener('blur', onGlobalBlur);
+    // Desktop mouse-selection affordances must not fight the native WebView's
+    // touch loupe and grab handles. WebKit synthesizes mouse events for those
+    // gestures, so leave selection entirely to the system in native embeds.
+    if (!nativeShell) {
+      v.dom.addEventListener('mousedown', onEditorMouseDown, true);
+      window.addEventListener('mousemove', onGlobalPointerMove, true);
+      window.addEventListener('mouseup', onGlobalMouseUp, true);
+      window.addEventListener('blur', onGlobalBlur);
+    }
 
     if (import.meta.env.DEV) {
       const w = window as any;
