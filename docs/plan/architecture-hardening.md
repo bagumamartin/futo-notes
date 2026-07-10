@@ -1,0 +1,341 @@
+# Architecture Hardening — Master Plan
+
+Status: PROPOSED (no work started)
+Origin: full-repo architecture audit, 2026-07-10 (six parallel read-only tracing/audit
+passes + independent verification + a Codex cross-check). Findings were verified
+against `eac8dde` and re-checked against `33d6375`; line numbers cite those trees
+and may drift — **re-verify each citation before acting on it.**
+Owner: Justin. Executable by any future session without the originating conversation.
+
+---
+
+## 0. Why this exists
+
+The audit found ~25 issues. Almost none were broken components — they were **broken
+seams** (two correct sides of an interface disagreeing about the contract) and
+**unguarded copies** (the same concept implemented 2–8× with no lock). The proof of
+mechanism is already in this repo: everything with an executable lock (note-rule
+conformance fixtures, `toolbar-spec-check`, `spec-gaps` closure probes) never
+drifted; everything guarded by prose (AGENTS.md §12, "keep in lockstep" comments)
+drifted within months.
+
+The plan therefore has four layers:
+
+- **Layer 0** — fix the known bugs (regression-test-first, per AGENTS.md §7.9).
+- **Layer 1** — make single-source *structural*: delete duplicates via codegen and
+  FFI exports rather than locking them with discipline.
+- **Layer 2** — build the automatic bug-catching machine (sync simulation,
+  on-device editor conformance, nightly fleet runs) so these classes are caught by
+  CI/cron, not by remembering to run a prompt.
+- **Layer 3** — anti-regression ratchets so we are not back here in 3 months.
+
+Guiding constraint: *best simple system for now* (Dan North). Prefer deleting a
+copy over locking it; prefer a dumb grep gate that exists over a clever framework
+that doesn't; don't ratchet what hasn't burned us.
+
+---
+
+## 1. Findings inventory (ranked)
+
+Rank: (1) data-loss/security, (2) recurrence, (3) blast radius, (4) detection
+difficulty. Each maps to a Layer-0 fix and/or a Layer-1/2 structural item.
+
+### Tier 1 — data loss / security
+
+| # | Finding | Evidence (at audit time) |
+|---|---|---|
+| F1 | **Empty-map reconcile resurrects peer deletes.** `reconcile_empty_map` filters server listing to `!o.deleted` and has no tombstone branch; ancestry is consulted only for live objects. Disconnect → peer deletes → reconnect → note re-POSTs fleet-wide, permanently. No test covers "peer deletes while disconnected". | `crates/futo-notes-sync/src/orchestrator.rs:3085,3099-3103`; memory finding 2026-07-09 re-verified |
+| F2 | **`MergedClean` disk writes invisible to native shells.** Push-side clean merge writes merged text locally, increments `uploaded`, records ids only in `updated_ids`/`peer_updated_ids` — which the FFI `From` impl drops. Native reload gates fire on `downloaded>0\|\|deleted>0` only → stale open editor overwrites the merged file on its next 400 ms autosave → peer's merged-in edits silently lost. Desktop is immune (consumes `updatedIds`). | `orchestrator.rs:2592-2620`; `crates/futo-notes-ffi/src/lib.rs:449-455`; `SyncManager.swift:225-230`; `SyncManager.kt:78-86` |
+| F3 | **Edit-vs-delete discards a local edit.** Dirty local edit + peer delete: PUT 409 with `current_blob_key: None` → `UnresolvedConflict` (writes nothing) → pull's immediate-delete removes the file. No conflict copy. Asymmetric with the edit-wins reverse direction (`resolve_delete_conflict`). | `orchestrator.rs:1924-1927,2253` |
+| F4 | **Desktop can't distinguish empty/missing/unsafe note reads → deleted-open-note resurrection.** `model::read_note` returns `""` for all failure modes; the PlatformFS contract test asserts `readNote` *throws* for missing (only the in-memory webFS satisfies this); the `catch`-based recovery in syncManager is unreachable on Tauri. Open note in `deletedIds` → `readNote`→`""` → `applyExternalContent("")` blanks the editor with the session still bound to the deleted id → next keystroke re-creates the file. | `crates/futo-notes-model/src/crud.rs:408-416`; `src/lib/platform/platformFS.contract.test.ts:54`; `src/lib/syncManager.svelte.ts:488-536` |
+| F5 | **Android has no lifecycle flush for the 400 ms save debounce.** `onStop` only pauses live sync; flush happens only on composition disposal. iOS flushes at `.inactive` (the F8 jetsam guard); Android never got the sibling fix. Process death while backgrounded loses the newest edit. | `MainActivity.kt:118-126`; `NoteEditorScreen.kt:170-185`; contrast `FutoNotesApp.swift:65-75` |
+| F6 | **Desktop stores the E2EE password in plaintext inside the vault.** `e2eePassword` lives in `.app-state.json` under the *notes root*. FUTO sync skips dotfiles, but any vault backup / Syncthing / Dropbox / git-init leaks the vault password. iOS uses Keychain, Android uses Keystore — desktop is the outlier. | `src/lib/appState.ts:40-45`; `tauri.ts` `safeAppdataPath(root,…)`; `Keychain.swift:4-15`; `SecureStore.kt:14-28` |
+| F7 | **Sync classifies blob-vs-note with a different image set than everything else.** Orchestrator uses `invariants::is_image_filename` (13 dotted exts incl. `.tiff/.tif/.heif`, `ends_with` semantics) at ~15 decision sites; the conformance-locked canonical set is 10 (`model/image.rs` ↔ `packages/shared/sync.ts`). 8 total copies of the concept; `tauri.ts:466` picker filter is a disagreeing 6-entry subset. | `crates/futo-notes-core/src/invariants.rs:43-51`; `orchestrator.rs:40`; `crates/futo-notes-model/src/image.rs:5` |
+| F8 | **Incoming sync paths validated against a weaker boundary than CRUD.** `safe_relative_sync_path` blocks traversal but none of `ensure_safe_note_id`'s rules (forbidden chars, Windows reserved names, depth, trailing dot/space). A buggy/older peer client can sync down filenames local CRUD would refuse. | `orchestrator.rs:247-266` vs `futo-notes-core/src/files.rs:158+` |
+| F9 | **Concurrent-move dedup keys on (content-hash, basename), not object identity** — two distinct same-basename same-content notes + a same-content delete in one cycle can delete a real note. | `orchestrator.rs:2876`; memory finding #3 |
+| F10 | **Desktop trash path is dead code; every note delete is a hard delete.** `deleteNoteToTrash`/`notes_delete_to_trash` fully implemented, zero UI callers; contradicts `types.ts:88`. No recovery affordance anywhere for a wrong delete. | `notes.svelte.ts:499`; `tauri.ts:497`; `notes.rs:316-355` |
+
+### Tier 2 — recurring bug classes
+
+| # | Finding | Evidence |
+|---|---|---|
+| F11 | **Bridge version handshake specified but enforced by no one.** Neither host reads `ready.version`; a stale `editor.html` vs newer binary (M9 class) degrades to silent no-ops. | `bridge.ts:20-28,48`; `EditorWebView.swift` `ready` handler; `EditorWebView.kt` `ready` handler |
+| F12 | **Editor-embed platform gates (residue of the removed `isMobile` flag).** The flag itself was deleted in `7b06433` (good — root cause removed). Remaining: `slashMenu` wired unconditionally (spec says *(desktop)*, so it's live-but-undocumented on native), and mount auto-focus intentionally unconditional pending on-device QA (recorded gap nav.md:40). | `MarkdownEditor.svelte:830` (slashMenu), `:980-996` (auto-focus) at `33d6375` |
+| F13 | **Native search fallback misses body text** (title/preview/tags substring vs desktop's full-body MiniSearch); iOS `engineFailed` latches with no retry until relaunch. Undocumented in search.md. | `SearchScreen.kt:96-104`; `NoteListView.swift:29-33`; `SearchService.swift:15-16,38-44` |
+| F14 | **Three independent vault walkers** (model `collect_md_files`, sync `list_notes_with_meta`, Tauri `fs_list_notes_with_meta_impl`) each define "what files exist" with their own hidden-skip/depth/symlink policy. | `crud.rs:352`; `orchestrator.rs:166`; `core.rs:246` |
+| F15 | **Desktop title-rename is write-then-delete (two IPCs), not the atomic Rust rename**; uniqueness resolved by a TS loop; bypasses Rust case-only/NFC rename machinery. `notes_rename` is used only for drag-drop moves. | `fileSystem.ts:47-59,61-74`; `tauri.ts:494`; `crud.rs:534`; `files.rs:380-420` |
+| F16 | **Rename↔relink is a distributed per-call-site invariant** — desktop full-vault TS rewrite, iOS coupled in the vault actor, Android sequenced from UI code. Three orchestrations of one invariant; forgetting relink at a new call site is undetectable. | `notes.svelte.ts:345`; `NotesStore.swift:59`; `NotesStore.kt:205` |
+
+### Tier 3 — N-copy drift (unlocked or unevenly locked)
+
+| # | Concept | Copies / lock state |
+|---|---|---|
+| F17 | Sort tiebreaker **disagrees today**: TS `localeCompare` vs byte/scalar compare in Rust/Swift/Kotlin | `notes.svelte.ts:66`; `crud.rs:307`; `NotesStore.swift:234`; `NotesStore.kt:38` — no lock |
+| F18 | Native shells hand-copy rule constants the FFI doesn't export: forbidden-title chars (iOS `.controlCharacters` vs Android `\x00-\x1F\x7F` — micro-divergence), `MAX_TITLE_LENGTH=200`, `Untitled(-N)` regex | `NoteEditorView.swift:482-492`; `NoteEditorScreen.kt:85-96` |
+| F19 | `validateServerUrl` ×3 agree today; only TS is fixture-driven; Kotlin mirrors 3/9 cases; Swift has **no test target at all** | `syncServiceE2ee.ts:171`; `SyncManager.swift:81`; `SyncManager.kt:300`; `tests/conformance/server-url.json` |
+| F20 | ID collision loop (`-2,-3…`) duplicated TS/Rust, behaviorally aligned, not in the conformance corpus | `fileSystem.ts:47`; `files.rs:484` |
+| F21 | Watcher-suppression 5 s window: 2 Rust constants + bare literals in TS | `sync.rs:28`; `core.rs:40`; `writeSuppression.ts` |
+| F22 | `SyncSummary`/`SyncFailure`: Rust projections compiler-checked; **TS interface hand-maintained**, nothing type-checks it | `syncServiceE2ee.ts:19` vs `sync.rs:85` vs `ffi/lib.rs:372` |
+| F23 | pathSafety TS↔Rust accept/reject boundary differs on `.`/empty components (no traversal escape; security-relevant pair, explicitly unlocked) | `pathSafety.ts:108`; `files.rs` `safe_appdata_path` |
+
+### Tier 4 — dead code, doc drift, unenforced guards
+
+| # | Finding | Evidence |
+|---|---|---|
+| F24 | 5 registered-but-unreachable Tauri commands: `notes_create`, `notes_move`, `notes_scan_folders`, `fs_move_note`, `fs_delete_folder` (note: F15/L1-2 *wires* `notes_create`/`notes_rename` instead of deleting them) | `lib.rs:172-196` |
+| F25 | Dormant full TS crypto twin (`e2eeCrypto.ts`, zero runtime importers — runtime crypto is Rust-only); no cross-language golden vector if it's ever revived | `src/lib/e2eeCrypto.ts`; `core/e2ee.rs` |
+| F26 | `futo_notes_core::search` module dead (SPLADE remnant, nondeterministic `rrf_fuse`), still advertised in AGENTS.md §3 | `core/src/lib.rs:6` |
+| F27 | `packages/shared` auth types (9) have zero consumers incl. the external server; `IMAGE_EXTENSIONS` is the package's only live export | `packages/shared/src/sync.ts:26-72` |
+| F28 | Dead: `VirtualList.svelte`; `getFileSystem()`/`getNativeCapabilities()`/`ensureNotesFolder()`; ~10 unconsumed `rules.ts` re-exports | `platform/index.ts:73-84` |
+| F29 | **`lint:platform` doesn't enforce what AGENTS.md claims** — it only greps for removed Electron/Capacitor strings; cannot catch new `invoke()`/`@tauri-apps` use in components | `package.json:26` vs AGENTS.md §4.5 |
+| F30 | Doc-vs-code contradictions: `types.ts:88` trash claim; "notes.rs mirrors FFI 1:1" (command set yes, desktop usage no); RRF claim; `editor.md:212` slash-menu platform tag; stale `src/lib/searchEngine.ts` paths in apps/tauri/AGENTS.md; Rust rule files citing `packages/shared` as TS source; `sync.md:418-424` framing masks the F1 asymmetry; `appState.ts:2` "app data directory" is actually the notes root | various, all verified |
+| F31 | Undocumented invariants living only in code comments: disconnect delete-ordering (`state.rs:323-331`), suppression-before-write + one-shot `consume_suppression` (`notes.rs:15-23`, `core.rs:105`), case/NFC rename semantics + `nfc().to_lowercase()` collision key (`files.rs:380-420`, `core/sync.rs:8-19`), native editors' `loaded` guard, `hasOpenDraftChanges` sync-read assumption | cited inline |
+
+### Cross-cutting platform divergences (recorded for spec work)
+
+Save cadence: desktop body 500 ms / title **10 s** vs native 400 ms / 500 ms.
+Create semantics: desktop deferred (nothing on disk until first save) vs native
+eager (empty Untitled file, synced within ~1 s — abandoned quick-captures briefly
+upload then tombstone). Sync freshness: desktop 15 s/120 s TS poll + SSE vs native
+SSE + 45 s safety poll only. None are spec-recorded as divergences.
+
+---
+
+## 2. Layer 0 — Bug fixes (1–2 weeks)
+
+Rules of engagement: AGENTS.md §7.9 — regression test written first and observed
+failing; root cause named; siblings grepped (M17); layer verification chain run.
+Sync fixes (F1/F2/F3/F9) additionally require `/sync-adversarial` + a
+`tests/cross-platform-sync.mjs` scenario (§7.5) and touch CRITICAL guards — they
+are intent-level changes; confirm the desired semantics before implementing.
+
+| Fix | Direction | Guard test to add |
+|---|---|---|
+| F1 reconcile resurrection | Add a tombstone branch to `reconcile_empty_map`: delete the local file when it still matches the ancestry hash (ancestry already records objectId + lastSyncedHash); park a conflict copy when it doesn't. | cross-platform scenario "peer deletes while device disconnected"; orchestrator unit tests |
+| F2 MergedClean blind spot | Core-computed signal, not shell inference: add `localWritesApplied: u32` (or `needsReload: bool`) to the orchestrator summary, propagate through FFI; shells gate reload on it. Also fixes the class for ConflictCopy outcomes. | Kotlin JVM test on the gate; scenario asserting native list reflects merged content |
+| F3 edit-vs-delete | On PUT-409-with-tombstone, preserve the local edit: re-POST as fresh object or park a conflict copy; never let immediate-delete win over a dirty file. | orchestrator unit + cross-platform scenario |
+| F4 read ambiguity | Decide the contract explicitly (recommended: keep `""`-for-missing at the model layer for scan-time tolerance, but expose existence to callers): syncManager's deleted-open-note path must branch on `summary.deletedIds` → close/clear session (toast), not adopt `""`. Fix `webFS.readNote` to match production semantics; fix the contract test. | contract test parity case; Playwright spec: peer-delete of open note closes the editor |
+| F5 Android flush | Flush pending editor save in `onStop` (mirror iOS `.inactive` flush). | JVM test on the flush seam; manual QA per §7.7 |
+| F6 password at rest | Move desktop `e2eePassword` out of `.app-state.json` into the OS keyring (`keyring` crate — Secret Service/Keychain/Credential Manager); one-time migration that scrubs the JSON field; keep "Forget password" semantics. | unit test on migration; grep `.app-state.json` fixtures |
+| F7 image-set unification | Make `invariants.rs` delegate to `model::is_image_filename` (or move the canonical fn to core and re-export); fix `tauri.ts:466` picker to derive from the canonical set. Decide `.tiff/.heif` policy explicitly (add to canonical set everywhere, or drop from sync) — **document the migration note for vaults already holding synced .tiff blobs.** | conformance fixture asserts the single set; dep-guard-style grep (Layer 3) |
+| F8 sync path validation | `safe_relative_sync_path` applies `ensure_safe_note_id` component rules (minus extension rule differences). Note: peers on older clients may hold now-invalid names — downloads of such names should conflict-park, not error the cycle. | adversarial filename cases in orchestrator tests |
+| F9 move-dedup identity | Key `pick_duplicate_move_losers` on object identity, not (hash, basename). | orchestrator unit test with two distinct same-basename empty notes |
+| F10 trash affordance | Product decision needed: either wire `deleteNoteToTrash` into the UI (desktop) + add undo, or delete the dead path and update `types.ts:88`. Don't leave the lie. | spec line + whichever test matches the decision |
+
+Also in this pass (cheap, no product decisions): F30 doc corrections; F12 slash-menu
+decision (gate on `nativeShell` or spec-record it as native-supported); F13 iOS
+`engineFailed` retry.
+
+---
+
+## 3. Layer 1 — Structural single-source (2–3 weeks)
+
+Delete duplicates rather than lock them. Priority order:
+
+### L1-1. One DTO definition, generated bindings everywhere (F22, F2-class)
+Adopt **specta + tauri-specta** so Tauri command inputs/outputs generate TS types
+from the same Rust structs. Collapse `notes.rs::NoteMeta` / `ffi::NoteMetadata` /
+`types.ts::NotePreviewMeta` into one definition; same for `SyncSummary`/`SyncFailure`.
+Swift/Kotlin are already generated (UniFFI); TS is the missing leg. Definition of
+done: no hand-written TS interface mirrors a Rust struct; a field added in Rust
+reaches all three languages or fails to build. Check in generated TS (like
+`ToolbarSpec.swift`) with a `--check` staleness gate.
+
+### L1-2. Complete verbs in the domain (F15, F16, F20, F24)
+- Desktop create → `notes_create`; desktop title-rename → `notes_rename`
+  (both already registered; currently dead). Delete the TS `getUniqueNoteId`
+  loop and the write+delete rename in `fileSystem.ts`.
+- Move relink *inside* `model::rename_note` (returning changed-note ids so
+  the TS cache and native lists can update incrementally). Kills the
+  per-call-site rename→relink invariant on all three platforms.
+- Then prune the remaining genuinely-dead commands (`notes_scan_folders`,
+  `fs_move_note`, `fs_delete_folder`) — registration + `_impl` together.
+- New AGENTS.md §4 rule: **"if a workflow is two domain calls in sequence,
+  the workflow belongs in the domain."**
+- Watch M5: `notes_create`'s collision probe runs in `spawn_blocking`; confirm
+  no editor-latency regression vs the optimistic TS path (perf spot-check).
+
+### L1-3. Constants and predicates through FFI; delete native copies (F18, F7)
+Export from `futo-notes-ffi`: `MAX_TITLE_LENGTH`, forbidden-char predicate /
+strip helper, `is_placeholder_title`, `is_image_filename` + `IMAGE_EXTENSIONS`.
+Delete the Swift/Kotlin hand copies. Standing policy in AGENTS.md: "need a rule
+or constant in Swift/Kotlin → export it from the FFI (20-minute change); hand
+copies are banned."
+
+### L1-4. iOS test target (F19 prerequisite; MODERNIZATION_PLAN workstream D)
+`FutoNotesNativeTests` (Swift Testing), wired into `just check`-adjacent local
+gates and CI. First contents: `validateServerURL` against
+`tests/conformance/server-url.json`; bridge-message coverage (see L1-6). Until
+this exists, nothing on the Swift side can be locked.
+
+### L1-5. Fixture-lock what must stay multi-copy (F17, F19, F23, F21)
+- Sort comparator: shared test vectors (mixed case, non-ASCII, equal-mtime)
+  asserted by vitest, cargo test, JVM test, Swift test. Fix the TS
+  `localeCompare` to code-unit compare while at it (that's the drift).
+- pathSafety pair: extend the conformance corpus with appdata/note-path
+  accept/reject cases; align TS/Rust on `.`/empty-component handling.
+- Kotlin `validateServerUrl` test reads the full JSON (not a 3-case mirror).
+- Name the suppression-TTL literals in `writeSuppression.ts`; add the window
+  to the drift registry (Layer 3).
+
+### L1-6. Seam contracts made executable (F4, F11)
+- PlatformFS: contract suite runs the same cases against `webFS` and against
+  production semantics (a thin harness over the Rust `_impl`s or documented
+  parity cases generated from Rust behavior). `webFS` must match Rust.
+- Bridge: hosts assert `ready.version === BRIDGE_VERSION` (refuse + surface
+  on mismatch — M9 becomes loud). Export the outbound-message type list as
+  JSON from `packages/editor`; a Kotlin JVM test and a Swift test assert
+  their handlers cover every type (intentional omissions —
+  `pasteClipboardImage` on Android — listed explicitly in the fixture).
+- Decision-fields principle recorded in AGENTS.md: shells render core-computed
+  decisions (`failureMessage` precedent, `needsReload` from F2); shells never
+  re-derive semantics from counts.
+
+---
+
+## 4. Layer 2 — The automatic bug-catching machine
+
+### L2-1. Sync simulation testing (flagship; covers F1/F3/F9 class permanently)
+- Trait out the HTTP client in `futo-notes-sync` (`client.rs`) behind a
+  `BlobServer` trait; in-memory fake implementing the server API incl.
+  tombstones, 409s, 413s.
+- Deterministic multi-client simulator: N clients × randomized schedules of
+  {edit, delete, rename, move, connect, disconnect, crash-mid-push,
+  crash-mid-checkpoint}, seeded RNG (proptest).
+- Invariants checked after every converged schedule:
+  1. a tombstoned note never reappears unless some client edited it;
+  2. no locally-edited content is ever lost without a conflict copy;
+  3. converged fleet ⇒ byte-identical vaults;
+  4. object count on server is bounded (no combinatorial copies — regression
+     guard for the 2026-06 blowup).
+- Fast seeds (~seconds) in `just check`; long randomized runs nightly on the
+  fleet; failures shrink to a minimal schedule and auto-file an issue.
+- F1/F3/F9 fixes land WITH this harness reproducing them (they violate
+  invariants 1–2), so the harness is validated against known bugs.
+
+### L2-2. On-device editor conformance (the missed-Android-cursor class)
+The `markdown-spec/cases/**` corpus already encodes cursor/decoration
+expectations but runs only headless — WebView tap→caret bugs are invisible.
+Build a runner that loads the *real* embed (`editor.html`) on a real
+emulator/simulator and drives the same YAML corpus with **synthetic native
+touch input** (Android: CDP `Input.dispatchTouchEvent` via `just cdp-forward`;
+iOS: `idb`/simctl taps), asserting caret position and decorations back through
+`window.FutoEditor`/bridge state. Reuses: existing corpus, `just qa-claim`
+device pool, CDP plumbing. Nightly matrix: {Android emulator, iOS simulator} ×
+corpus; failures screenshot + auto-file.
+
+### L2-3. Nightly fleet + agentic QA (turn prompts into cron)
+On the `../manifest-inventory` fleet, scheduled nightly:
+1. long-run sync simulation (L2-1);
+2. device editor conformance (L2-2);
+3. `/verify-specs` full pass (all surfaces × platforms + sync mesh);
+4. `/sync-adversarial` + factory/Obsidian visual oracle on editor-touching days;
+5. one morning triage report (Zulip) + auto-filed GitLab issues for FAILs,
+   deduped against open issues.
+Infra asks: fleet time for the matrix; a macOS node for iOS legs (simulators
+require macOS); nightly token budget (start modest, tune against yield —
+track finds-per-night).
+
+### L2-4. Cheap permanent gates in `just check` / MR pipeline (≤1 h each)
+- **Command reachability**: every `generate_handler!` entry appears as an
+  `invoke('…')` string under `src/` (allowlist for intentional exceptions).
+  Kills F24 recurrence and "wired on one side only."
+- **Real platform lint** (replaces F29's fiction): no `invoke(` / `@tauri-apps`
+  imports outside `src/lib/platform/`, sanctioned shims, and a checked-in
+  allowlist for OS-glue components.
+- **Constants conformance**: one `constants.json` generated from Rust, asserted
+  by TS/Kotlin/Swift tests (image set, max title length, suppression TTLs,
+  poll/debounce values worth pinning).
+- **Bridge coverage check** (from L1-6).
+- Every new gate lands in `release:gate.needs` same-commit (M14).
+
+---
+
+## 5. Layer 3 — Anti-regression ratchets (so this doesn't recur in 3 months)
+
+Principle: every anti-duplication rule is either structurally impossible
+(codegen/deletion) or CI-red (ratchet). Prose is only for what can't be checked.
+
+### R1. Drift registry — AGENTS.md §12 as code, deny-by-default
+`drift-registry.json` (checked in): every *permitted* duplicate enumerated —
+concept, each copy's location (file + match pattern), and the lock that binds
+them. `scripts/drift-check.mjs` in `just check` enforces:
+- every registered copy exists where claimed (stale registry fails);
+- every registered lock exists and is wired into CI;
+- **new unregistered occurrences of registered patterns fail** (a fresh
+  image-extension array, a new `Untitled(-\d+)?` regex, a new sort comparator,
+  a hand-typed `SyncSummary`-shaped interface).
+Start with ~12 entries (the Tier-1/3 concepts that actually burned us), not 40.
+Registration friction is the feature: adding a copy forces the conversation at
+MR time.
+
+### R2. Ratchet counters for the fuzzy stuff
+Checked-in `debt-ratchet.json` with current counts: direct `@tauri-apps` imports
+in components, `invoke(` outside shims, spec gaps count, unlocked-registry-entry
+count. CI fails if any count **increases**; decreasing requires updating the file.
+Grandfathers the backlog; makes new instances impossible; number only goes down.
+
+### R3. Paved roads (the actual prevention; ratchets only catch failures of it)
+Copies get written when the canonical path is more expensive than copying at the
+moment of need. Keep these cheap and documented in AGENTS.md:
+- FFI export on demand (L1-3 policy) — 20 minutes, not a debate;
+- generated types are the default (L1-1) — hand mirrors are more work;
+- one-command fixture addition (`generate.mjs` property preserved for every
+  new corpus);
+- iOS test target exists (L1-4) so Swift is lockable at all.
+
+### R4. Incident → executable check, every time
+Standard closeout step for every bugfix (add to §7.9 checklist): alongside the
+regression test, answer "which gate would have made this *class* impossible?"
+and add it. F2 → reachability/pair-coverage; F4 → contract-vs-production rule;
+F12 class → platform-gate tripwire. The check suite becomes the executable
+version of M1–M23 and survives context loss.
+
+### R5. Monthly scheduled drift audit
+The 2026-07-10 audit rubric (8 categories: entry points, competing impls,
+pass-throughs, dependency direction, undocumented invariants, stale paths,
+platform divergence, unverifiable claims), run monthly on the fleet, **diffed
+against the previous report** — only *new* seams/copies surface. Confirmed
+findings graduate into R1/R2 or L2-4 gates. This is the safety net for classes
+no tripwire encodes yet; its job is to keep shrinking.
+
+---
+
+## 6. Explicit non-goals (best-simple-system discipline)
+
+- No universal IDL/codegen framework — specta + UniFFI exist and compose.
+- No desktop-on-UniFFI rewrite — the Tauri command layer is thin and fine once
+  its types are generated.
+- No UX unification of deferred-vs-eager create — product choice, not drift;
+  unify the verb, keep the flows (but spec-record the divergence).
+- No attempt to lock all N-copy items — delete what FFI absorbs, fixture-lock
+  the security-relevant remainder, explicitly accept the documented 3-line
+  notes-root triplet (M3 CRITICAL guard) and the per-keystroke TS rules
+  (existing sanctioned exception).
+- No ratcheting of concepts that haven't burned us yet.
+
+---
+
+## 7. Sequencing
+
+| Phase | Work | Exit criterion |
+|---|---|---|
+| **P0** (wk 1–2) | Layer 0 fixes F1–F10 (+F12/F13/F30 cheap items); L2-4 gates; R2 ratchet file | Tier-1 findings closed with failing-first tests; gates green in `just check` + MR pipeline + `release:gate.needs` |
+| **P1** (wk 3–4) | L1-1 specta; L1-2 complete verbs; L1-3 FFI exports; L1-4 iOS test target; L1-5 fixtures; L1-6 seam contracts; R1 registry | zero hand-typed Rust-mirror TS interfaces; TS unique-id loop + write/delete rename deleted; registry green |
+| **P2** (wk 5+) | L2-1 sync simulator (reproduces F1/F3/F9 first); L2-2 device corpus runner; L2-3 nightly fleet + R5 monthly audit | simulator red on pre-fix commits / green on post-fix; first nightly report delivered |
+
+Success metric: the next audit-shaped pass finds its findings **in CI failure
+history**, not in the code. Secondary: R2 counters strictly decreasing;
+registry size stable or shrinking after P1.
+
+## 8. Open decisions (need Justin)
+
+1. F10: wire trash+undo UI, or delete the dead trash path? (product)
+2. F7: are `.tiff/.tif/.heif` supported images (add everywhere) or not (remove
+   from sync)? Migration note for vaults holding already-synced `.tiff` blobs.
+3. F4: is `""`-for-missing the intended `read_note` contract at the model
+   layer? (recommended yes + explicit existence handling in callers)
+4. Native eager-create sync of empty placeholders: acceptable, or debounce
+   first push until first content write? (cosmetic, amplifies F9)
+5. Desktop 10 s title debounce vs native 0.5 s: intentional? Spec-record either way.
+6. Fleet/budget: approve macOS node + nightly token budget for L2-3.
