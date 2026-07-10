@@ -12,13 +12,13 @@ against main @ `eac8dde`; line numbers cite that tree and drift fast —
 **re-verify each citation before acting on it** (PKT-0 re-baselines them).
 Owner: Justin. Orchestration: Fable session per §10.
 
-> **Baseline warning (2026-07-10):** the desktop Rust adapter was reorganized on
-> branch `refactor-desktop-rust` (`6506757`, merged state `e2bac3b`):
-> `notes.rs`→`note_commands.rs`+`folder_commands.rs`, `core.rs`→`vault_location.rs`
-> +`filesystem_watcher.rs`+`image_commands.rs`+`background_tasks.rs`,
-> `sync.rs`→`sync/` module split, plus `system_trash.rs` (may address F10) and
-> `legacy_filesystem_commands.rs` (recasts F24 as explicit compat adapters).
-> All `apps/tauri` citations below are pre-restructure until PKT-0 lands.
+> **Baseline (updated by PKT-0, 2026-07-10):** the desktop Rust adapter was
+> reorganized on branch `refactor-desktop-rust` (`6506757`, verified state
+> `e2bac3b`). **§1.5 is the authoritative citation table** — every F# was
+> re-verified against `e2bac3b`. The §1 tables keep the original narrative;
+> when they disagree with §1.5, §1.5 wins. Headline: F1–F9 all still live;
+> F12 auto-focus half fixed (8cfed4a); F10/F21 partially helped by the reorg;
+> F22 now has THREE Rust struct copies (one more than at audit time).
 
 ---
 
@@ -111,6 +111,46 @@ Create semantics: desktop deferred (nothing on disk until first save) vs native
 eager (empty Untitled file, synced within ~1 s — abandoned quick-captures briefly
 upload then tombstone). Sync freshness: desktop 15 s/120 s TS poll + SSE vs native
 SSE + 45 s safety poll only. None are spec-recorded as divergences.
+
+---
+
+## 1.5 PKT-0 re-baseline — AUTHORITATIVE citations (verified @ `e2bac3b`, 2026-07-10)
+
+| # | Classification | Current citation | What changed / remains |
+|---|---|---|---|
+| F1 | VALID | `orchestrator.rs:3085` `reconcile_empty_map`, filter `!o.deleted` at `:3100-3103` | No tombstone branch. Ancestry (`:3108-3132`) consulted only for live objects — deletes filtered out before ancestry is reached. |
+| F2 | VALID | `orchestrator.rs:2592-2620` (`MergedClean`, id lists at `:2618-2619`); `ffi/src/lib.rs:372-457` (`From` at `:449` still drops id lists); `SyncManager.swift:225-230`, `SyncManager.kt:78-87` (gates on `downloaded>0\|\|deleted>0`) | Byte-for-byte same bug. Desktop immune. |
+| F3 | VALID | `orchestrator.rs:1911-1927` (`UnresolvedConflict` at `:1926`); `:2253-2262` (edit-wins side) | Asymmetry intact; local edit lost with no conflict copy. |
+| F4 | VALID | `crud.rs:410-415`; `platformFS.contract.test.ts:54`; `tauri.ts:262-267`; `syncManager.svelte.ts:490-537` | Tauri `readNote` never throws; catch-recovery (`:520-536`) unreachable on Tauri. |
+| F5 | VALID | `MainActivity.kt:124-127` (`onStop` only pauses live sync; no `onPause`); `NoteEditorScreen.kt:170-185` (flush only on dispose); contrast `FutoNotesApp.swift:65-86` (flushes at `.inactive` AND `.background`) | Unchanged. |
+| F6 | VALID | `appState.ts:39-45`; `tauri.ts:311-333` (appdata under notes root); `vault_location.rs` has NO appdata logic; `Keychain.swift`, `SecureStore.kt` unchanged | Plaintext password still in vault root. |
+| F7 | VALID | `invariants.rs:43-51` (13-ext); `orchestrator.rs:40` import; `model/image.rs:5` (10-ext); picker subset drifted to `tauri.ts:459` | 8 copies still exist. |
+| F8 | VALID | `orchestrator.rs:247-266` `safe_relative_sync_path` vs `files.rs:182` `ensure_safe_note_id` | Unchanged. |
+| F9 | VALID | `orchestrator.rs:2876-2907` `pick_duplicate_move_losers` (hash + `filename_basename`, `:2882-2892`) | No object-id disambiguation. |
+| F10 | PARTIALLY_ADDRESSED | NEW `system_trash.rs` (real `trash`-crate recoverable delete, tested) wired for FOLDER delete (`folder_commands.rs:97`) and available to `note_commands.rs:375` `notes_delete_to_trash_impl` — but `notes.svelte.ts:499-500` still hard-deletes notes; zero UI callers of `deleteNoteToTrash` | Folder delete improved by reorg; NOTE delete still 100% hard-delete. Decision §8.1 applies to notes only. |
+| F11 | VALID | `bridge.ts:48,126-130`; `EditorWebView.swift:374-379`, `EditorWebView.kt:246-248` — neither reads `version` (grep: zero hits) | Unchanged. |
+| F12 | PARTIALLY_ADDRESSED | Slash-menu STILL live on native: `MarkdownEditor.svelte:863-864` (`slashMenu` unconditional; only `selectionToolbar` gated), mounted by embed (`editor-embed/main.ts:18,143`); spec still tags `_(desktop)_` (`editor.md:253-254`). Auto-focus FIXED by `8cfed4a` (today): gated `!nativeShell` at `MarkdownEditor.svelte:1035`, pending-QA gap at `nav.md:40-47` | PKT-9 scope: slash-menu decision only; auto-focus needs on-device QA then gap closure. |
+| F13 | PARTIALLY_ADDRESSED | Code unchanged (`SearchScreen.kt:96-104`; `NoteListView.swift:29-33`; `SearchService.swift:15-16,38-44` latch); search.md now documents the fallback pattern but NOT weaker-fields-than-desktop nor the no-retry latch | Doc partially caught up; two specifics still missing. |
+| F14 | MOVED | `crud.rs:352`; `orchestrator.rs:166`; third walker now `legacy_filesystem_commands.rs:23-71` | Still three walkers; identical logic relocated. |
+| F15 | VALID | `fileSystem.ts:47-59,61-74`; `tauri.ts:482-488` `moveNote`→`notes_rename` is the ONLY caller of atomic rename; title path still TS write+delete (`notes.svelte.ts:299-315`) | Unchanged. |
+| F16 | VALID | `notes.svelte.ts:345`; `NotesStore.swift:57-66` (coupled); `NotesStore.kt:205-251` + `NoteEditorScreen.kt:249-252` (sequenced from UI) | Unchanged. |
+| F17 | VALID | `notes.svelte.ts:67` (`localeCompare`); `crud.rs:307`; `NotesStore.swift:234-237`; `NotesStore.kt:38` | Unchanged, unlocked. |
+| F18 | VALID | `NoteEditorView.swift:478-495`; `NoteEditorScreen.kt:85-96` | Unchanged. |
+| F19 | VALID | `syncServiceE2ee.ts:172`; `SyncManager.swift:81`; `SyncManager.kt:300`; iOS confirmed ZERO test target; Kotlin test covers ~4/9 fixture cases | Unchanged. |
+| F20 | VALID | `fileSystem.ts:47`; `core/files.rs:484` | Not in conformance corpus. |
+| F21 | PARTIALLY_ADDRESSED | Rust side consolidated: single `SUPPRESSION_WINDOW_MS=5_000` + typed one-shot `WatcherSuppression` (`filesystem_watcher.rs:20,24,149,159`, tested `:328+`). TS side still 4 bare literals (`writeSuppression.ts:52,58,64,71`) | Rust half done by reorg; cross-language lock still missing. |
+| F22 | MOVED — and WORSE | TS hand-written (`syncServiceE2ee.ts:20,41`); Tauri wire struct now `sync/frontend_contract.rs:77,93` (`From` at `:106`); orchestrator canonical `orchestrator.rs:603,669`; FFI `ffi/lib.rs:372,392,449` | Now THREE Rust struct copies + 1 unchecked TS — one more layer than at audit. Raises L1-1 priority. |
+| F23 | VALID | `pathSafety.ts:108` vs `files.rs:228-239` (`Path::components()` normalizes what TS rejects) | Unchanged. |
+| F24 | VALID | All 5 still registered in `application.rs:32-70`: `notes_create` (`note_commands.rs:212`), `notes_move` (`:344`), `notes_scan_folders` (`:90`), `fs_move_note` (`legacy_filesystem_commands.rs:171`), `fs_delete_folder` (`:153`); zero TS invoke callers | Unchanged; split across two files now. |
+| F25 | VALID | `e2eeCrypto.ts` (test-only importer); `core/e2ee.rs` canonical | Unchanged. |
+| F26 | VALID | `core/lib.rs:6`; `search.rs:403`; still advertised root `AGENTS.md:65` + `crates/futo-notes-core/AGENTS.md:13` | Unchanged. |
+| F27 | VALID+ | `packages/shared/src/index.ts:5-16`; zero runtime importers of ANYTHING (new: `src/lib/images.ts` and `tauri.ts` hardcode their own image sets instead of importing `IMAGE_EXTENSIONS`) | Package now fully dead at runtime; the new hardcoded sets add to F7's copy count. |
+| F28 | VALID | `VirtualList.svelte`; `platform/index.ts:71-84`; 11 unimported `rules.ts` re-exports | Unchanged. |
+| F29 | VALID | `package.json:26`; live proof: `TitleBar.svelte:3`, `NotesShell.svelte:413,565,573`, `SettingsScreen.svelte:136,146,158` | Unchanged. |
+| F30 | MOSTLY VALID | Trash comment actually `src/lib/platform/types.ts:87-89`; "mirrors FFI 1:1" now `note_commands.rs:6-7` (still wrong: FFI `relink` has no Tauri sibling); slash-menu tag NOT fixed (see F12); stale `src/lib/searchEngine.ts` path still in `apps/tauri/AGENTS.md`; `filename.rs:2`/`tags.rs:2` still cite `packages/shared` (stale; `image.rs:1`'s citation is accurate); `sync.md` "masks asymmetry" claim UNVERIFIABLE against current text (`sync.md:378-390` reads transparent); `appState.ts:2` still misleading | Two sub-items corrected, one unverifiable. |
+| F31 | MOVED | `state.rs:323-331` exact; suppress-before-write comment → `note_commands.rs:15-21`; one-shot consume → `WatcherSuppression` (`filesystem_watcher.rs:24,149,159`); `files.rs:380-420` + `core/sync.rs:8-19` exact; `loaded` guards `NoteEditorView.swift:26`, `NoteEditorScreen.kt:135` | All invariants intact; two citations relocated. |
+
+Cross-cutting divergences: all VALID — save cadence (`noteSession.svelte.ts:149,156` vs `NoteEditorScreen.kt:456` / `NoteEditorView.swift:253,274`), create semantics (`NotesStore.kt:178-179` eager vs `noteSession.svelte.ts:402-477` deferred), sync freshness (`live.rs:95` 45 s shared safety poll; desktop extra TS poll `autoSyncV2.ts:16-17`). None spec-recorded.
 
 ---
 
@@ -434,20 +474,23 @@ Statuses: READY / IN_PROGRESS / BLOCKED(reason) / REVIEW / DONE / FAILED(notes).
 
 | Pkt | Scope | Executor | Status | Branch | Outcome notes |
 |---|---|---|---|---|---|
-| PKT-0 | Re-baseline every F1–F31 citation against `refactor-desktop-rust` (current integration target); classify VALID / MOVED / PARTIALLY_ADDRESSED / FIXED; update §1 tables + Baseline warning | Sonnet (read-only) | IN_PROGRESS | (docs branch) | launched 2026-07-10 |
-| PKT-1 | **Pilot**: F5 Android lifecycle flush — full pipeline shakedown (Opus fixer → `/slow-review` → adjudication) | Opus | BLOCKED(PKT-0) | `fix/android-lifecycle-flush` | validates the machinery on the smallest Tier-1 fix |
-| PKT-2 | F1 + F3 + F9 orchestrator chain (scenario-first, one agent, serialized) | Opus | BLOCKED(PKT-0, Justin intent sign-off §8) | `fix/sync-tombstone-safety` | |
-| PKT-3 | F2 `needsReload`/`localWritesApplied` through FFI + native gates | Opus | BLOCKED(PKT-0) | `fix/native-merged-clean-reload` | |
-| PKT-4 | F4 read-ambiguity: deletedIds branch in syncManager + webFS contract parity | Opus | BLOCKED(PKT-0, decision §8.3) | `fix/deleted-open-note` | |
-| PKT-5 | F6 desktop password → OS keyring + migration | Opus | BLOCKED(PKT-0) | `fix/desktop-password-keyring` | |
-| PKT-6 | F7 image-set unification + F8 sync path validation hardening | Opus | BLOCKED(PKT-0, decision §8.2) | `fix/sync-boundary-classification` | |
-| PKT-7 | L2-4 cheap gates: command reachability, real platform lint, constants conformance, bridge coverage + version assert (F11) | Sonnet | BLOCKED(PKT-0) | `feat/arch-gates` | each gate → `release:gate.needs` same commit (M14) |
+| PKT-0 | Re-baseline every F1–F31 citation against `refactor-desktop-rust`; classify; update doc | Sonnet (read-only) | DONE | (docs branch) | 2026-07-10 @ `e2bac3b` → §1.5. F1–F9 all live; F12 split (auto-focus fixed by 8cfed4a, slash-menu not); F10/F21 partially helped by reorg; F22 worse (3 Rust copies); F27 stronger (packages/shared fully dead; images.ts/tauri.ts grew own image sets) |
+| PKT-1 | **Pilot**: F5 Android lifecycle flush — full pipeline shakedown (Opus fixer → `/slow-review` → adjudication) | Opus | IN_PROGRESS | `fix/android-lifecycle-flush` | worktree `../futo-notes-fix-f5` off main; launched 2026-07-10 |
+| PKT-2 | F1 + F3 + F9 orchestrator chain (scenario-first, one agent, serialized) | Opus | BLOCKED(Justin intent sign-off §8; changes CRITICAL-guarded sync semantics) | `fix/sync-tombstone-safety` | citations re-verified live (§1.5) |
+| PKT-3 | F2 `needsReload`/`localWritesApplied` through FFI + native gates | Opus | READY | `fix/native-merged-clean-reload` | wire struct now in `sync/frontend_contract.rs` — extend there too |
+| PKT-4 | F4 read-ambiguity: deletedIds branch in syncManager + webFS contract parity | Opus | BLOCKED(decision §8.3) | `fix/deleted-open-note` | |
+| PKT-5 | F6 desktop password → OS keyring + migration | Opus | READY | `fix/desktop-password-keyring` | |
+| PKT-6 | F7 image-set unification + F8 sync path validation hardening | Opus | BLOCKED(decision §8.2) | `fix/sync-boundary-classification` | NEW from PKT-0: `src/lib/images.ts` + `tauri.ts` hardcode additional image-set copies — include in unification |
+| PKT-7 | L2-4 cheap gates: command reachability, real platform lint, constants conformance, bridge coverage + version assert (F11) | Sonnet | READY | `feat/arch-gates` | each gate → `release:gate.needs` same commit (M14) |
 | PKT-8 | R1 drift registry + R2 ratchet counters (scripts + `just check` wiring) | Sonnet | BLOCKED(PKT-7) | `feat/drift-registry` | start ~12 entries |
-| PKT-9 | F30 doc corrections + F12 slash-menu decision + F13 iOS engine retry | Sonnet | BLOCKED(PKT-0) | `fix/doc-and-small-divergences` | slash-menu needs decision: gate or spec-record |
-| P1/P2 packets | define after P0 exit criterion met (§7) | — | NOT_CUT | — | L1-1..L1-6, L2-1..L2-3, R3–R5 |
+| PKT-9 | F30 doc corrections + F12 slash-menu decision + F13 iOS engine retry | Sonnet | READY | `fix/doc-and-small-divergences` | F12 scope narrowed to slash-menu only (auto-focus fixed, QA-gap recorded); F30 sub-items per §1.5 |
+| P1/P2 packets | define after P0 exit criterion met (§7) | — | NOT_CUT | — | L1-1..L1-6, L2-1..L2-3, R3–R5. L1-1 priority raised (F22 now 3 Rust copies) |
 
 ### Session hand-off state (update every session end)
-- 2026-07-10 (originating session): doc committed on docs branch; PKT-0 agent
-  launched; PKT-1 not started; `/codex:setup` NOT yet run — run before first
-  Codex use. Full audit context lives in this doc only; the originating
-  conversation is not recoverable.
+- 2026-07-10 (originating session, cont.): PKT-0 DONE (§1.5 is authoritative).
+  Codex readiness VERIFIED (`codex-cli 0.144.1`, authenticated, direct runtime;
+  stop-time review gate deliberately OFF). PKT-1 launched (Opus fixer,
+  worktree `../futo-notes-fix-f5`, branch `fix/android-lifecycle-flush` off
+  main). Next after PKT-1: `/slow-review` its diff, adjudicate, then PKT-7 /
+  PKT-9 (Sonnet, parallel-safe) and PKT-3/PKT-5 (Opus). PKT-2 awaits Justin's
+  sign-off; PKT-4/PKT-6 await §8 decisions.
