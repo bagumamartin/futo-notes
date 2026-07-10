@@ -393,6 +393,10 @@ registry size stable or shrinking after P1.
    first push until first content write? (cosmetic, amplifies F9)
 5. Desktop 10 s title debounce vs native 0.5 s: intentional? Spec-record either way.
 6. Fleet/budget: approve macOS node + nightly token budget for L2-3.
+7. F12 slash-menu on native: it is live there today (spec says desktop-only).
+   Gate it off to match spec, or keep it and spec-record it as supported?
+   (Its tap/touch behavior on native is unverified — needs on-device QA
+   before "keep" is a safe answer.)
 
 ---
 
@@ -447,6 +451,17 @@ registry size stable or shrinking after P1.
   judgment is (review/diagnosis), harness-integrated Claude models go where
   tools are (execution, device QA).
 
+### Host constraints
+- This effort currently runs on Justin's Linux box: **no Xcode**, so any
+  packet whose verification needs `just build-ios-native` / a simulator
+  (F13, F19's iOS test target, iOS halves of QA) is BLOCKED(needs-macOS)
+  until a Mac host (local or fleet) is in the loop. Android + desktop +
+  Rust verify fine here.
+- Base all code packets on `refactor-desktop-rust` (not main) while that
+  branch is the active integration target — it carries the adapter reorg
+  AND newer Android editor fixes (8cfed4a); branching off main risks
+  editing stale files.
+
 ### Branch / worktree policy
 - Docs branch = tracking only. Never put code on it.
 - Each code packet: own branch off the integration target
@@ -483,7 +498,8 @@ Statuses: READY / IN_PROGRESS / BLOCKED(reason) / REVIEW / DONE / FAILED(notes).
 | PKT-6 | F7 image-set unification + F8 sync path validation hardening | Opus | BLOCKED(decision §8.2) | `fix/sync-boundary-classification` | NEW from PKT-0: `src/lib/images.ts` + `tauri.ts` hardcode additional image-set copies — include in unification |
 | PKT-7 | L2-4 cheap gates: command reachability, real platform lint, constants conformance, bridge coverage + version assert (F11) | Sonnet | READY | `feat/arch-gates` | each gate → `release:gate.needs` same commit (M14) |
 | PKT-8 | R1 drift registry + R2 ratchet counters (scripts + `just check` wiring) | Sonnet | BLOCKED(PKT-7) | `feat/drift-registry` | start ~12 entries |
-| PKT-9 | F30 doc corrections + F12 slash-menu decision + F13 iOS engine retry | Sonnet | READY | `fix/doc-and-small-divergences` | F12 scope narrowed to slash-menu only (auto-focus fixed, QA-gap recorded); F30 sub-items per §1.5 |
+| PKT-9 | F30 doc corrections (6 items per §1.5) | Sonnet | IN_PROGRESS | `fix/stale-docs` | worktree `../futo-notes-fix-docs` off refactor-desktop-rust; launched 2026-07-10. F12 slash-menu → decision §8.7; F13 iOS retry → split out as PKT-10 |
+| PKT-10 | F13 iOS: engineFailed retry + search.md specifics; F12 auto-focus on-device QA + gap closure | Opus/app-qa | BLOCKED(needs-macOS host) | `fix/ios-search-retry` | split from PKT-9; requires Xcode + simulator |
 | P1/P2 packets | define after P0 exit criterion met (§7) | — | NOT_CUT | — | L1-1..L1-6, L2-1..L2-3, R3–R5. L1-1 priority raised (F22 now 3 Rust copies) |
 
 ### Session hand-off state (update every session end)
