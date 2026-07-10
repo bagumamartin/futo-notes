@@ -187,7 +187,17 @@ impl TantivyIndices {
         let q = match parser.parse_query(query) {
             Ok(q) => q,
             Err(_) => {
-                let cleaned = query.replace(|c: char| !c.is_alphanumeric() && c != ' ', " ");
+                // Fallback: neutralize anything the grammar chokes on so that a
+                // search-as-you-type intermediate never surfaces a hard error
+                // (mobile swallows it to an empty result set). Strip the special
+                // characters the grammar reserves, AND lowercase — the boolean
+                // operators AND/OR/NOT/IN are uppercase-only in tantivy's grammar,
+                // so lowercasing turns a bare or dangling operator ("OR", "cats AND")
+                // back into a plain search term. BM25's tokenizer lowercases anyway,
+                // so this does not change which documents match.
+                let cleaned = query
+                    .replace(|c: char| !c.is_alphanumeric() && c != ' ', " ")
+                    .to_lowercase();
                 parser
                     .parse_query(&cleaned)
                     .map_err(|e| format!("query parse: {e}"))?
@@ -330,5 +340,41 @@ mod tests {
         idx.commit_bm25().unwrap();
         let ids = idx.list_bm25_note_ids().unwrap();
         assert_eq!(ids, vec!["keep".to_string()]);
+    }
+
+    // Regression: tantivy's query grammar treats the bare uppercase words
+    // AND/OR/NOT/IN as reserved boolean operators, so a query that is (or
+    // ends with) one of them fails to parse. The sanitizing fallback only
+    // stripped NON-alphanumeric characters, which is a no-op on those
+    // all-alphabetic words, so the error propagated. On mobile the error is
+    // swallowed to an empty result set — so searching for "OR" (Oregon) or
+    // typing the intermediate "cats AND" silently returned nothing.
+    #[test]
+    fn search_reserved_operator_words_do_not_error() {
+        let (_dir, mut idx) = open_indices_in_tempdir();
+        idx.upsert_note_bm25("n1", "Oregon trip", "we drove in and around Oregon", "", "", 0);
+        idx.commit_bm25().unwrap();
+        for q in [
+            "OR", "AND", "NOT", "IN", "cats AND", "AND cats", "cats OR", "foo NOT",
+        ] {
+            let r = idx.search_bm25(q, 50);
+            assert!(r.is_ok(), "query {q:?} should not error, got {:?}", r.err());
+        }
+    }
+
+    // A dangling operator must degrade to a plain-term search, not vanish:
+    // "Oregon AND" (mid-typing "Oregon AND coast") must still surface the note
+    // that matches "Oregon".
+    #[test]
+    fn search_dangling_operator_still_matches_the_real_term() {
+        let (_dir, mut idx) = open_indices_in_tempdir();
+        idx.upsert_note_bm25("hit", "Oregon trip", "coast drive", "", "", 0);
+        idx.upsert_note_bm25("miss", "Unrelated", "nothing here", "", "", 0);
+        idx.commit_bm25().unwrap();
+        let hits = idx.search_bm25("Oregon AND", 50).unwrap();
+        assert!(
+            hits.iter().any(|(id, _)| id == "hit"),
+            "dangling-operator query should still match the real term, got {hits:?}"
+        );
     }
 }
