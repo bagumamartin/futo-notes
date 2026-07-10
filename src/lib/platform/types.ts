@@ -55,6 +55,9 @@ export interface FileSystem {
   seedIfEmpty(): Promise<number>;
   readNote(id: string): Promise<string>;
   writeNote(id: string, content: string, modifiedAtMs?: number): Promise<number>;
+  /** Permanently delete a note (no trash routing) — this is the delete path
+   *  the UI actually uses, on both desktop and mobile. See
+   *  `deleteNoteToTrash` for the desktop trash-routed alternative. */
   deleteNoteFile(id: string): Promise<void>;
   noteExists(id: string): Promise<boolean>;
 
@@ -89,7 +92,9 @@ export interface FileSystem {
   deleteFolder(path: string): Promise<void>;
   /** Move a note from one ID (relative path without `.md`) to another. */
   moveNote(fromId: string, toId: string): Promise<void>;
-  /** Delete a note routed through the system trash on desktop. */
+  /** Delete a note routed through the system trash on desktop. Implemented
+   *  but currently has no UI caller — the app's note delete flow uses
+   *  `deleteNoteFile` (permanent) instead. */
   deleteNoteToTrash?(id: string): Promise<void>;
 }
 
