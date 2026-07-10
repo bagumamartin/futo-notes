@@ -31,6 +31,19 @@ describe('ensureSafeNoteId', () => {
     expect(() => ensureSafeNoteId('a/../b')).toThrow('invalid note id');
   });
 
+  // A '.. ' (dot-dot-space) component slips past the exact-match '..' check but
+  // Windows strips the trailing space back to '..' — a parent-dir traversal,
+  // dangerous on the peer-controlled sync path. These must be rejected, while
+  // a legitimate trailing dot ('foo.' -> 'foo') stays allowed.
+  it('rejects Windows trailing-dot/space traversal components', () => {
+    expect(() => ensureSafeNoteId('.. ')).toThrow('invalid note id'); // -> '..'
+    expect(() => ensureSafeNoteId('.. /.. /secret')).toThrow('invalid note id');
+    expect(() => ensureSafeNoteId('foo/... /bar')).toThrow('invalid note id');
+    // A legitimate trailing dot is not a traversal and stays allowed.
+    expect(() => ensureSafeNoteId('v1.0.')).not.toThrow();
+    expect(() => ensureSafeNoteId('notes.')).not.toThrow();
+  });
+
   it('rejects depth above MAX_FOLDER_DEPTH', () => {
     const tooDeep = Array.from({ length: 12 }, (_, i) => `f${i}`).join('/');
     expect(() => ensureSafeNoteId(tooDeep)).toThrow();
@@ -64,9 +77,16 @@ describe('ensureSafeNoteId', () => {
     expect(() => ensureSafeNoteId('.hidden')).not.toThrow();
   });
 
-  it('accepts whitespace-only IDs (Rust behavior)', () => {
-    expect(() => ensureSafeNoteId('   ')).not.toThrow();
-    expect(() => ensureSafeNoteId(' ')).not.toThrow();
+  // Hardened 2026-07-09: components made up entirely of dots and/or spaces are
+  // rejected. Windows strips trailing dots/spaces, so such a component
+  // collapses to '.' / '..' / '' at the OS layer (a traversal or empty
+  // component). These ids are unreachable via normal creation anyway —
+  // sanitizeTitle maps whitespace-only and all-dots titles to 'Untitled'.
+  it('rejects whitespace-only and dots-only IDs (Windows hardening)', () => {
+    expect(() => ensureSafeNoteId('   ')).toThrow('invalid note id');
+    expect(() => ensureSafeNoteId(' ')).toThrow('invalid note id');
+    expect(() => ensureSafeNoteId('...')).toThrow('invalid note id');
+    expect(() => ensureSafeNoteId('. ')).toThrow('invalid note id');
   });
 
   it('accepts unicode and emoji', () => {

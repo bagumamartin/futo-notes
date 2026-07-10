@@ -24,6 +24,14 @@ function componentInvalid(component: string): boolean {
   if (component === '' || component === '.' || component === '..') {
     return true;
   }
+  // Windows silently strips trailing dots and spaces from every path
+  // component, so '.. ' / '...' / '. ' collapse to '..' / '' at the OS layer —
+  // a directory traversal (or empty component) the exact-match check above
+  // misses. Reject any component that trims to nothing. (A legitimate name
+  // like 'foo.' trims to 'foo' and is still allowed.)
+  if (component.replace(/[. ]+$/, '') === '') {
+    return true;
+  }
   return FORBIDDEN_COMPONENT_TEST.test(component);
 }
 

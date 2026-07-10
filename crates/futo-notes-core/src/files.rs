@@ -169,6 +169,18 @@ fn component_invalid(component: &str) -> bool {
     if component.is_empty() || component == "." || component == ".." {
         return true;
     }
+    // Windows silently strips trailing dots and spaces from every path
+    // component during Win32 normalization, so ".. " / "..." / ". " collapse to
+    // ".." / "" at the syscall layer — a directory traversal (or empty
+    // component) that the exact-match check above misses. Reject any component
+    // that trims to nothing. (A legitimate name like "foo." trims to "foo" and
+    // is still allowed.)
+    if component
+        .trim_end_matches(|c| c == '.' || c == ' ')
+        .is_empty()
+    {
+        return true;
+    }
     component.chars().any(is_forbidden_in_component)
 }
 
@@ -545,6 +557,22 @@ mod tests {
         assert!(ensure_safe_note_id("/foo").is_err());
         assert!(ensure_safe_note_id("foo/").is_err());
         assert!(ensure_safe_note_id("foo//bar").is_err());
+    }
+
+    // Windows silently strips trailing dots and spaces from each path
+    // component, so these collapse to "." / ".." / "" at the syscall layer and
+    // escape the exact-match check. They must be rejected.
+    #[test]
+    fn safe_id_rejects_windows_trailing_dot_space_traversal() {
+        assert!(ensure_safe_note_id(".. ").is_err()); // dot dot space -> ".."
+        assert!(ensure_safe_note_id("...").is_err());
+        assert!(ensure_safe_note_id(". ").is_err());
+        assert!(ensure_safe_note_id(" ").is_err());
+        assert!(ensure_safe_note_id(".. /.. /secret").is_err());
+        assert!(ensure_safe_note_id("foo/... /bar").is_err());
+        // A legitimate trailing dot is NOT a traversal and stays allowed.
+        assert!(ensure_safe_note_id("v1.0.").is_ok());
+        assert!(ensure_safe_note_id("notes.").is_ok());
     }
 
     #[test]

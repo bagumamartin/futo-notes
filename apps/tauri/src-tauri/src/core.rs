@@ -708,6 +708,13 @@ fn safe_folder_path(base: &Path, rel: &str) -> Result<PathBuf, String> {
         if c.is_empty() || *c == "." || *c == ".." {
             return Err("invalid folder component".into());
         }
+        // Windows strips trailing dots/spaces, so ".. " / "..." collapse to
+        // ".." / "" at the syscall layer — a traversal the exact-match check
+        // above misses. Reject any component that trims to nothing. Mirrors
+        // `component_invalid` in futo_notes_core::files.
+        if c.trim_end_matches(|ch: char| ch == '.' || ch == ' ').is_empty() {
+            return Err("invalid folder component".into());
+        }
         path.push(c);
     }
     Ok(path)
@@ -1060,6 +1067,12 @@ mod tests {
         assert!(safe_folder_path(&base, "a/..").is_err());
         assert!(safe_folder_path(&base, "/abs").is_err());
         assert!(safe_folder_path(&base, "a/").is_err());
+        // Windows trailing-dot/space traversal (collapses to ".." / "").
+        assert!(safe_folder_path(&base, ".. ").is_err());
+        assert!(safe_folder_path(&base, "...").is_err());
+        assert!(safe_folder_path(&base, "a/.. /b").is_err());
+        // A legitimate trailing dot is not a traversal and stays allowed.
+        assert!(safe_folder_path(&base, "v1.0.").is_ok());
     }
 
     #[test]

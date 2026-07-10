@@ -257,6 +257,16 @@ fn safe_relative_sync_path(base: &Path, rel: &str) -> Result<PathBuf, String> {
         if component.is_empty() || component == "." || component == ".." {
             return Err("invalid path component".into());
         }
+        // Windows strips trailing dots and spaces from each path component, so
+        // a peer-supplied ".. " / "..." would collapse to a parent-dir
+        // traversal on a Windows client and escape the notes root. Reject any
+        // component that trims to nothing.
+        if component
+            .trim_end_matches(|c| c == '.' || c == ' ')
+            .is_empty()
+        {
+            return Err("invalid path component".into());
+        }
         path.push(component);
     }
     if !(normalized.ends_with(".md") || is_image_filename(&normalized)) {
@@ -4539,6 +4549,13 @@ mod tests {
         assert!(safe_relative_sync_path(base, "Specs/pic.JPEG").is_ok());
         assert!(safe_relative_sync_path(base, "../evil.png").is_err());
         assert!(safe_relative_sync_path(base, "secrets.txt").is_err());
+        // Windows strips trailing dots/spaces, so a peer-supplied ".. " / "..."
+        // would collapse to a parent-dir traversal on a Windows client — reject
+        // them even though each ends in a syncable extension.
+        assert!(safe_relative_sync_path(base, ".. /escape.md").is_err());
+        assert!(safe_relative_sync_path(base, "... /escape.md").is_err());
+        assert!(safe_relative_sync_path(base, ".../escape.png").is_err());
+        assert!(safe_relative_sync_path(base, "sub/.. /escape.md").is_err());
     }
 
     #[test]
