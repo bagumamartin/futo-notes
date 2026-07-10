@@ -250,6 +250,77 @@ fn identical_rename_is_noop() {
     fs::remove_dir_all(&root).ok();
 }
 
+/// True if writing `probe` and probing its upper-cased sibling shows them as
+/// the SAME entry (case-insensitive) or DISTINCT (case-sensitive).
+fn fs_is_case_sensitive(dir: &std::path::Path) -> bool {
+    let lower = dir.join(".case-probe-abc");
+    let upper = dir.join(".case-probe-ABC");
+    if fs::write(&lower, b"x").is_err() {
+        return false;
+    }
+    // On a case-insensitive volume `upper` resolves to the file we just wrote.
+    let sensitive = !upper.exists();
+    let _ = fs::remove_file(&lower);
+    let _ = fs::remove_file(&upper);
+    sensitive
+}
+
+// ── F3 regression: a case-only rename must NOT clobber a DISTINCT note that
+// already occupies the destination. On a case-SENSITIVE filesystem (Linux
+// desktop, case-sensitive macOS volumes) `note` and `Note` are two separate
+// files; `collides_but_differs` still returns true, so the old temp-hop path
+// ran an unconditional `fs::rename` over the existing `Note.md`, destroying
+// it. The rename must instead collision-resolve (`Note-2`) so no note is lost.
+#[test]
+fn case_only_rename_does_not_clobber_distinct_destination() {
+    let root = temp_root();
+    if !fs_is_case_sensitive(&root) {
+        // Two distinct case-variant files cannot coexist on a case-insensitive
+        // volume, so the data-loss scenario is unreachable there — skip.
+        fs::remove_dir_all(&root).ok();
+        return;
+    }
+
+    model::write_note(&root, "note", "AAA").unwrap();
+    model::write_note(&root, "Note", "BBB").unwrap();
+
+    let final_id = model::rename_note(&root, "note", "Note").unwrap();
+
+    // The pre-existing distinct `Note` (BBB) survives untouched.
+    assert_eq!(
+        model::read_note(&root, "Note"),
+        "BBB",
+        "distinct destination note must not be clobbered by a case-only rename"
+    );
+    // The renamed note keeps its content under a collision-resolved id.
+    assert_ne!(final_id, "Note", "must not report landing on the occupied id");
+    assert_eq!(model::read_note(&root, &final_id), "AAA");
+    // Both notes still exist — no data loss.
+    assert!(model::note_exists(&root, "Note"));
+    assert!(model::note_exists(&root, &final_id));
+    fs::remove_dir_all(&root).ok();
+}
+
+// Regression (Codex adversarial review, 2026-07): a FOLDER case-only rename
+// (`Specs/readme` -> `specs/readme`) must land at the requested id, not a `-2`
+// suffix. The distinct-destination guard must not mistake the source — seen
+// through the case-insensitively-resolved parent directory — for a distinct
+// note. Asserts correct behavior on every filesystem; on a case-INsensitive
+// volume it specifically guards against the read_dir name-match false positive.
+#[test]
+fn folder_case_only_rename_keeps_requested_id() {
+    let root = temp_root();
+    model::write_note(&root, "Specs/readme", "body").unwrap();
+
+    let renamed = model::rename_note(&root, "Specs/readme", "specs/readme").unwrap();
+    assert_eq!(
+        renamed, "specs/readme",
+        "folder-case rename must keep the requested id, not bump to -2"
+    );
+    assert_eq!(model::read_note(&root, "specs/readme"), "body");
+    fs::remove_dir_all(&root).ok();
+}
+
 // ── delete: idempotent + prunes now-empty ancestors (spec: list.md) ──────
 #[test]
 fn delete_is_idempotent_and_prunes_empty_folder() {

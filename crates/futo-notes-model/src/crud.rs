@@ -528,6 +528,29 @@ pub fn prune_empty_parent_dirs(base: &Path, path: &Path) {
     }
 }
 
+/// True if a note file *distinct from `src`* already occupies `dst`.
+///
+/// Compares real (canonicalized) paths rather than names: on a
+/// case-INsensitive volume `dst` resolves to `src` itself (same real path) —
+/// e.g. a folder-case rename `Specs/readme` → `specs/readme` opens the same
+/// directory entry — so this correctly returns `false` and the temp-hop path
+/// runs. On a case-SENSITIVE volume a genuinely different file at `dst`
+/// canonicalizes to a different path and returns `true`, so we collision-
+/// resolve instead of clobbering it.
+fn dst_is_distinct_file(src: &Path, dst: &Path) -> bool {
+    match dst.canonicalize() {
+        Ok(dst_real) => match src.canonicalize() {
+            // Distinct only if `dst` resolves to a different real file than `src`.
+            Ok(src_real) => dst_real != src_real,
+            // `dst` exists but `src` can't be resolved: treat `dst` as distinct
+            // so we never clobber it (worst case: an unnecessary `-2` suffix).
+            Err(_) => true,
+        },
+        // `dst` does not exist → nothing to clobber.
+        Err(_) => false,
+    }
+}
+
 /// Rename/move a note from `old_id` to `new_id` (collision-resolved). Returns
 /// the final id. No-op (returns `old_id`) when they're equal. Mirrors
 /// `NotesStore.rename`.
@@ -554,6 +577,24 @@ pub fn rename_note(base: &Path, old_id: &str, new_id: &str) -> Result<String, St
     if collides_but_differs(old_id, new_id) {
         let src = safe_note_path(base, old_id)?;
         let dst = safe_note_path(base, new_id)?;
+        // On a case-SENSITIVE filesystem `old_id` and `new_id` are distinct
+        // directory entries, so a genuinely different note may already occupy
+        // `dst`. `dst_is_distinct_file` compares canonical paths, so it is true
+        // ONLY when `dst` resolves to a different real file than `src` — never
+        // when `dst` merely resolves back to `src` on a case-INsensitive volume
+        // (including a folder-case rename like `Specs/readme` → `specs/readme`),
+        // where the temp hop below runs as F3 intends. Clobbering a distinct
+        // note would be silent data loss, so collision-resolve to `new_id-2`
+        // exactly like the non-collision path.
+        if dst_is_distinct_file(&src, &dst) {
+            let final_id = get_unique_note_id(base, new_id, None)?;
+            let resolved = safe_note_path(base, &final_id)?;
+            if let Some(parent) = resolved.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            std::fs::rename(&src, &resolved).map_err(|e| e.to_string())?;
+            return Ok(final_id);
+        }
         rename_through_temp(&src, &dst)?;
         return Ok(new_id.to_string());
     }
