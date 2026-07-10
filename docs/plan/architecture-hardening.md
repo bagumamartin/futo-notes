@@ -1,11 +1,24 @@
 # Architecture Hardening — Master Plan
 
-Status: PROPOSED (no work started)
+**THIS IS A LIVING DOCUMENT and the SOURCE OF TRUTH for this effort.** Sessions
+are disposable; this file is not. Any session picking this up: read §10
+(execution playbook) first, then act on the packet table in §11. Update this
+file and commit on the docs branch after **every** packet state change.
+
+Status: EXECUTING — P0 in progress (see §11 packet table)
 Origin: full-repo architecture audit, 2026-07-10 (six parallel read-only tracing/audit
 passes + independent verification + a Codex cross-check). Findings were verified
-against `eac8dde` and re-checked against `33d6375`; line numbers cite those trees
-and may drift — **re-verify each citation before acting on it.**
-Owner: Justin. Executable by any future session without the originating conversation.
+against main @ `eac8dde`; line numbers cite that tree and drift fast —
+**re-verify each citation before acting on it** (PKT-0 re-baselines them).
+Owner: Justin. Orchestration: Fable session per §10.
+
+> **Baseline warning (2026-07-10):** the desktop Rust adapter was reorganized on
+> branch `refactor-desktop-rust` (`6506757`, merged state `e2bac3b`):
+> `notes.rs`→`note_commands.rs`+`folder_commands.rs`, `core.rs`→`vault_location.rs`
+> +`filesystem_watcher.rs`+`image_commands.rs`+`background_tasks.rs`,
+> `sync.rs`→`sync/` module split, plus `system_trash.rs` (may address F10) and
+> `legacy_filesystem_commands.rs` (recasts F24 as explicit compat adapters).
+> All `apps/tauri` citations below are pre-restructure until PKT-0 lands.
 
 ---
 
@@ -330,7 +343,8 @@ registry size stable or shrinking after P1.
 
 ## 8. Open decisions (need Justin)
 
-1. F10: wire trash+undo UI, or delete the dead trash path? (product)
+1. F10: wire trash+undo UI, or delete the dead trash path? (product) — note
+   `system_trash.rs` on `refactor-desktop-rust` may change the premise; PKT-0 checks.
 2. F7: are `.tiff/.tif/.heif` supported images (add everywhere) or not (remove
    from sync)? Migration note for vaults holding already-synced `.tiff` blobs.
 3. F4: is `""`-for-missing the intended `read_note` contract at the model
@@ -339,3 +353,101 @@ registry size stable or shrinking after P1.
    first push until first content write? (cosmetic, amplifies F9)
 5. Desktop 10 s title debounce vs native 0.5 s: intentional? Spec-record either way.
 6. Fleet/budget: approve macOS node + nightly token budget for L2-3.
+
+---
+
+## 9. Decision log
+
+| Date | Decision |
+|---|---|
+| 2026-07-10 | Justin approved execution start. Model-role split approved: Fable orchestrates/adjudicates; Opus executes data-safety fixes; Sonnet executes mechanical packets + QA legs; Codex = mandatory `/slow-review` on Tier-1 MRs + `/codex:rescue` on two-strikes + optional executor for self-contained scaffolds. |
+| 2026-07-10 | This doc is the living source of truth; sessions are disposable. Docs branch `docs/architecture-hardening-plan` (rebased onto main @ `eac8dde`) carries only this file's history. |
+
+---
+
+## 10. Execution playbook (READ FIRST when resuming)
+
+### Resume protocol (fresh session)
+1. `cd ~/Developer/futo-notes-arch-hardening` (worktree of branch
+   `docs/architecture-hardening-plan`). If missing:
+   `git worktree add ../futo-notes-arch-hardening docs/architecture-hardening-plan`
+   from the main checkout.
+2. Read this document fully. The packet table (§11) is the work queue; the
+   findings tables (§1) are the evidence base.
+3. Check where integration is happening: `git log --oneline main -3` and
+   `git branch -a | grep refactor` in `~/Developer/futo-notes`. If
+   `refactor-desktop-rust` has merged to main, integration target = main.
+4. Before touching any finding, re-verify its citation against the current
+   integration target (things move fast here; see Baseline warning).
+5. Pick up the first packet whose status is READY (respect `blocked-by`).
+   Update its status to IN_PROGRESS, commit this doc, then execute.
+6. On packet completion/failure: update §11 (status, branch, outcome notes),
+   append to §9 if a decision was made, commit this doc.
+
+### Operating model
+- **Orchestrator (Fable, high/xhigh effort):** decomposes packets, briefs
+  agents, adjudicates results, owns merge recommendations on Tier-1 /
+  CRITICAL-guard diffs, escalates §8 decisions to Justin. Writes production
+  code only for trivial glue. Reserve Fable review for Tier-1; Sonnet
+  self-verify + Codex review carry mechanical packets.
+- **Opus fixer agents** (Agent tool, `model: "opus"`, or `/bugfix-pipeline`
+  with per-bug worktree `cwd`): the data-safety fixes (F1–F9). Test-first per
+  AGENTS.md §7.9 — regression test observed failing before the fix.
+- **Sonnet agents** (`model: "sonnet"`): mechanical packets — re-baselines,
+  gates, ratchet scripts, doc fixes, fixture wiring, specta plumbing after
+  design is fixed; `app-qa`/`/verify-specs` legs.
+- **Codex** (plugin): (a) `/slow-review` is MANDATORY before merging any
+  Tier-1 fix (F1–F9) — it triple-reviews (Claude + codex review + codex
+  adversarial) and dedupes; (b) `/codex:rescue` when the same fix approach
+  fails twice (AGENTS.md two-strikes rule); (c) optional executor for
+  self-contained scaffolds (e.g. L2-1 `BlobServer` trait-out). Run
+  `/codex:setup` once per session before first Codex use.
+- **Rationale (empirical, from the originating audit):** same-model fan-out
+  missed 4 seam bugs that Codex caught — cross-model diversity goes where
+  judgment is (review/diagnosis), harness-integrated Claude models go where
+  tools are (execution, device QA).
+
+### Branch / worktree policy
+- Docs branch = tracking only. Never put code on it.
+- Each code packet: own branch off the integration target
+  (`fix/<finding>` / `feat/<packet>`), own worktree for parallel work
+  (`git worktree add`; `just qa-clone-target <dest>` for a warm cargo build).
+  MRs per repo convention (root AGENTS.md §5 git/process).
+- Packets touching the same files (F1/F3/F9 all in `orchestrator.rs`)
+  serialize in ONE agent chain, one branch.
+- Sync-behavior packets additionally require `/sync-adversarial` + a
+  `tests/cross-platform-sync.mjs` scenario (AGENTS.md §7.5) and Justin's
+  intent sign-off (§11 of root AGENTS.md — they change CRITICAL-guarded
+  semantics).
+
+### Merge gate (per packet)
+1. Layer verification chain green (AGENTS.md §7, per deliverable type).
+2. Tier-1 fixes: `/slow-review` clean or findings adjudicated by orchestrator.
+3. Orchestrator adjudication recorded in §11 outcome notes.
+4. Justin merges (or explicitly delegates merging).
+
+---
+
+## 11. Packet table (LIVING — the work queue)
+
+Statuses: READY / IN_PROGRESS / BLOCKED(reason) / REVIEW / DONE / FAILED(notes).
+
+| Pkt | Scope | Executor | Status | Branch | Outcome notes |
+|---|---|---|---|---|---|
+| PKT-0 | Re-baseline every F1–F31 citation against `refactor-desktop-rust` (current integration target); classify VALID / MOVED / PARTIALLY_ADDRESSED / FIXED; update §1 tables + Baseline warning | Sonnet (read-only) | IN_PROGRESS | (docs branch) | launched 2026-07-10 |
+| PKT-1 | **Pilot**: F5 Android lifecycle flush — full pipeline shakedown (Opus fixer → `/slow-review` → adjudication) | Opus | BLOCKED(PKT-0) | `fix/android-lifecycle-flush` | validates the machinery on the smallest Tier-1 fix |
+| PKT-2 | F1 + F3 + F9 orchestrator chain (scenario-first, one agent, serialized) | Opus | BLOCKED(PKT-0, Justin intent sign-off §8) | `fix/sync-tombstone-safety` | |
+| PKT-3 | F2 `needsReload`/`localWritesApplied` through FFI + native gates | Opus | BLOCKED(PKT-0) | `fix/native-merged-clean-reload` | |
+| PKT-4 | F4 read-ambiguity: deletedIds branch in syncManager + webFS contract parity | Opus | BLOCKED(PKT-0, decision §8.3) | `fix/deleted-open-note` | |
+| PKT-5 | F6 desktop password → OS keyring + migration | Opus | BLOCKED(PKT-0) | `fix/desktop-password-keyring` | |
+| PKT-6 | F7 image-set unification + F8 sync path validation hardening | Opus | BLOCKED(PKT-0, decision §8.2) | `fix/sync-boundary-classification` | |
+| PKT-7 | L2-4 cheap gates: command reachability, real platform lint, constants conformance, bridge coverage + version assert (F11) | Sonnet | BLOCKED(PKT-0) | `feat/arch-gates` | each gate → `release:gate.needs` same commit (M14) |
+| PKT-8 | R1 drift registry + R2 ratchet counters (scripts + `just check` wiring) | Sonnet | BLOCKED(PKT-7) | `feat/drift-registry` | start ~12 entries |
+| PKT-9 | F30 doc corrections + F12 slash-menu decision + F13 iOS engine retry | Sonnet | BLOCKED(PKT-0) | `fix/doc-and-small-divergences` | slash-menu needs decision: gate or spec-record |
+| P1/P2 packets | define after P0 exit criterion met (§7) | — | NOT_CUT | — | L1-1..L1-6, L2-1..L2-3, R3–R5 |
+
+### Session hand-off state (update every session end)
+- 2026-07-10 (originating session): doc committed on docs branch; PKT-0 agent
+  launched; PKT-1 not started; `/codex:setup` NOT yet run — run before first
+  Codex use. Full audit context lives in this doc only; the originating
+  conversation is not recoverable.
