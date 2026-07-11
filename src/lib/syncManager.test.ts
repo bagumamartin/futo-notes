@@ -755,4 +755,30 @@ describe('focus guard: no external adopt into a focused editor', () => {
     expect(toasts).toEqual(['Open note changed externally; keeping local draft']);
     expect(refreshNotesFromStorage).toHaveBeenCalledTimes(1);
   });
+
+  it('re-reads a deferred adopt after a later local save instead of applying the stale snapshot', async () => {
+    const applyExternalContent = vi.fn();
+    let focused = true;
+    let editVersion = 1;
+    let editorContent = 'OLD CONTENT';
+    const mgr = createSyncManager(
+      makeDeps({
+        getOriginalId: () => 'SavedAfterDefer',
+        getEditVersion: () => editVersion,
+        getEditorContent: () => editorContent,
+        isEditorFocused: () => focused,
+        applyExternalContent,
+      }),
+    );
+
+    await mgr.handleFileChange({ type: 'change', filename: 'SavedAfterDefer.md' });
+    editVersion = 2;
+    editorContent = 'LOCAL SAVED CONTENT';
+    vi.mocked(readNote).mockResolvedValueOnce('LOCAL SAVED CONTENT');
+    focused = false;
+    await mgr.handleEditorFocusChange(false);
+
+    expect(readNote).toHaveBeenCalledTimes(2);
+    expect(applyExternalContent).not.toHaveBeenCalled();
+  });
 });

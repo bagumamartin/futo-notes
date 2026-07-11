@@ -104,12 +104,13 @@ pub async fn notes_seed_if_empty(app: AppHandle) -> Result<u32, String> {
     .map_err(task_join_err)?
 }
 
-/// Read a note's content (`""` if missing).
+/// Read a note's content. Missing is `None`; unreadable is an error, so the UI
+/// can create only for the former and never replace an I/O failure with empty.
 #[tauri::command]
-pub async fn notes_read(app: AppHandle, id: String) -> Result<String, String> {
+pub async fn notes_read(app: AppHandle, id: String) -> Result<Option<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let base = notes_root(&app)?;
-        Ok(model::read_note(&base, &id))
+        model::read_note(&base, &id)
     })
     .await
     .map_err(task_join_err)?
@@ -362,8 +363,8 @@ fn notes_rename_folder_impl(base: &Path, from: &str, to: &str) -> Result<(), Str
     if from_clean.is_empty() || to_clean.is_empty() {
         return Err("invalid folder path".into());
     }
-    let from_abs = join_folder(base, &from_clean);
-    let to_abs = join_folder(base, &to_clean);
+    let from_abs = futo_notes_core::files::safe_folder_path(base, &from_clean)?;
+    let to_abs = futo_notes_core::files::safe_folder_path(base, &to_clean)?;
     if !from_abs.exists() {
         return Err("source folder does not exist".into());
     }
@@ -394,7 +395,7 @@ fn notes_delete_folder_impl(base: &Path, path: &str) -> Result<(), String> {
     if clean.is_empty() {
         return Err("invalid folder path".into());
     }
-    let target = join_folder(base, &clean);
+    let target = futo_notes_core::files::safe_folder_path(base, &clean)?;
     if !target.exists() {
         return Ok(());
     }
@@ -420,16 +421,6 @@ pub async fn notes_delete_folder(app: AppHandle, path: String) -> Result<(), Str
     })
     .await
     .map_err(task_join_err)?
-}
-
-/// Join a model-sanitized folder path (each component already filename-safe,
-/// no `.`/`..`/empty segments) onto `base`.
-fn join_folder(base: &Path, clean: &str) -> std::path::PathBuf {
-    let mut abs = base.to_path_buf();
-    for component in clean.split('/') {
-        abs.push(component);
-    }
-    abs
 }
 
 #[cfg(test)]
@@ -469,7 +460,10 @@ mod tests {
         let mtime = notes_write_impl(&base, &suppressed, &id, "#tag\nbody text", None).expect("write");
         assert!(mtime > 0);
 
-        assert_eq!(model::read_note(&base, &id), "#tag\nbody text");
+        assert_eq!(
+            model::read_note(&base, &id).unwrap().as_deref(),
+            Some("#tag\nbody text")
+        );
         assert!(model::note_exists(&base, &id));
 
         let scanned = model::scan_notes(&base);

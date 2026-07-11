@@ -256,7 +256,6 @@ fn safe_note_path_valid_ids() {
         "日本語",
         "emoji-📝",
         "v2.0-release",
-        ".hidden-note",
     ];
     for id in &valid_ids {
         let result = safe_note_path(base, id);

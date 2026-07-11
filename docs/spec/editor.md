@@ -395,6 +395,12 @@ breakpoint that could reveal it. → src/lib/platform/index.ts
   can jetsam the process, so an edit caught inside the autosave debounce is not
   lost. → FutoNotesApp scenePhase `.inactive`/`.background` → NotesStore
   `flushPendingEditor` *(iOS)*
+- A write is clean only after the filesystem confirms success. Permission,
+  disk-full, missing-file, and other write failures keep the previous
+  `savedContent`, retain the newest pending draft in the long-lived store,
+  display a persistent error with Retry, and block rename/move from proceeding
+  as though the body landed. → `EditorSaveTransition`, NotesStore +
+  NoteEditorView/NoteEditorScreen native tests
 - An empty title shows the placeholder "Untitled"; the title field strips
   newlines.
 - The editor chrome shows **no word count** (or any other document

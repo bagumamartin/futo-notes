@@ -7,6 +7,7 @@
  */
 import { hasFileSystem, isMobile } from '$lib/platform';
 import { updateNote, readNote, createNote, getNoteById } from '$lib/notes.svelte';
+import { NoteNotFoundError } from '$lib/platform/types';
 import { sanitizeFilename } from '$lib/utils';
 import { FORBIDDEN_CHARS_RE, validateTitle } from '$lib/rules';
 import { navigate } from '../router';
@@ -477,9 +478,14 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
           if (loadVersion !== noteLoadVersion) return;
           autoResizeTitleTextarea();
         });
-      } catch {
+      } catch (error) {
         if (loadVersion !== noteLoadVersion) return;
-        // Note doesn't exist — create it (e.g. wikilink to new note)
+        if (!(error instanceof NoteNotFoundError)) {
+          loading = false;
+          deps.showToast(`Could not open “${id}”. The file was not changed.`);
+          return;
+        }
+        // A confirmed missing note may be created (e.g. a new wikilink).
         try {
           const result = await createNote(id, '');
           if (loadVersion !== noteLoadVersion) return;

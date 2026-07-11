@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import type { DirFileEntry, FolderEntry, PlatformFS, NoteFile, NotePreviewMeta } from '../types';
+import { NoteNotFoundError } from '../types';
 import { extractTags } from '$lib/rules';
 
 // Mirror futo-notes-model::{make_preview, note_tags} inline rather than
@@ -86,7 +87,7 @@ export function createNodeFS(): TestPlatformFS {
     async readNote(id: string): Promise<string> {
       const filePath = path.join(tmpDir, `${id}.md`);
       if (!fs.existsSync(filePath)) {
-        throw new Error(`Note not found: ${id}`);
+        throw new NoteNotFoundError(id);
       }
       return fs.readFileSync(filePath, 'utf-8');
     },

@@ -36,6 +36,10 @@ function components(id: string): string[] {
   return id.split('/');
 }
 
+function canonicalPathKey(value: string): string {
+  return value.normalize('NFC').toLowerCase();
+}
+
 /** Return the leaf (last component) of a note ID. */
 export function noteIdLeaf(id: string): string {
   const parts = components(id);
@@ -98,9 +102,15 @@ export function resolveWikilink(target: string, allIds: Iterable<string>): strin
   if (ids.includes(target)) {
     return target;
   }
+  // Legacy vaults may contain a different case or Unicode normalization.
+  // Resolve a canonical-equivalent full path only when it has one winner.
+  const canonicalTarget = canonicalPathKey(target);
+  const canonicalFull = ids.filter((id) => canonicalPathKey(id) === canonicalTarget);
+  if (canonicalFull.length === 1) return canonicalFull[0];
+  if (canonicalFull.length > 1) return null;
   // Bare filename: target has no `/`. Find candidates whose leaf matches.
   if (!target.includes('/')) {
-    const candidates = ids.filter((id) => noteIdLeaf(id) === target);
+    const candidates = ids.filter((id) => canonicalPathKey(noteIdLeaf(id)) === canonicalTarget);
     if (candidates.length === 1) return candidates[0];
     return null; // ambiguous (or absent) — broken
   }
@@ -112,7 +122,7 @@ export function resolveWikilink(target: string, allIds: Iterable<string>): strin
     const idParts = components(id);
     if (idParts.length < targetParts.length) continue;
     const tail = idParts.slice(idParts.length - targetParts.length);
-    if (tail.join('/') === target) candidates.push(id);
+    if (canonicalPathKey(tail.join('/')) === canonicalTarget) candidates.push(id);
   }
   if (candidates.length === 1) return candidates[0];
   return null;

@@ -20,6 +20,17 @@ Behaviors and constraints that hold across every surface and platform.
   characters are stripped. → `sanitizeTitle`
 - Notes are plain Markdown files on disk — "file over app." A note's content is
   its file's bytes; renaming a note renames its file.
+- Missing, empty, and unreadable notes are distinct states. A storage/read
+  failure must never be represented as `""`, and only a confirmed missing note
+  may enter the eager wikilink create flow. → futo-notes-model `read_note`,
+  PlatformFS `NoteNotFoundError`, native `NoteStore.read`
+- Every note/folder component follows one portable policy before disk I/O:
+  traversal/hidden components, Windows device names, trailing dot/space,
+  control/forbidden characters, excessive nesting, and names over the 255-byte
+  filesystem component budget are rejected. Local uniqueness uses the same
+  NFC+case-folded collision key as sync. The filename bytes remain the title;
+  validation never prettifies or silently truncates them. → futo-notes-core
+  `files`, packages/editor `filename.ts`, `tests/conformance/filename.json`
 - A note may embed images (`![](image-…)`); those image files are first-class
   vault content, not just notes. Anything that walks "the vault" for sync or
   integrity must include image blobs, not only `.md` — an image that a note

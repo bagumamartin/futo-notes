@@ -104,6 +104,21 @@ struct NoteEditorView: View {
                     .padding(.bottom, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if let error = store.storageError {
+                HStack(spacing: 12) {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(Theme.danger)
+                    Spacer()
+                    Button("Retry") {
+                        Task { _ = await persist(content) }
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .background(Theme.danger.opacity(0.1))
+            }
 
             EditorWebView(
                 content: content,
@@ -196,10 +211,19 @@ struct NoteEditorView: View {
             // the task on disappear, and `loaded` guards re-entry on reappear so
             // a reloaded view never discards in-memory edits.
             guard !loaded else { return }
-            let disk = await store.read(noteId)
-            content = disk
-            savedContent = disk
-            loaded = true
+            do {
+                guard let disk = try await store.read(noteId) else {
+                    store.reportStorageError(
+                        "Couldn’t open \(noteId) because the file is missing.")
+                    return
+                }
+                content = disk
+                savedContent = disk
+                loaded = true
+            } catch {
+                // NotesStore publishes the persistent error. Keep `loaded`
+                // false so the empty WebView placeholder can never be saved.
+            }
         }
         .onReceive(store.$notes) { _ in
             // Keep the embed's note universe (wikilink resolution/autocomplete)
@@ -227,7 +251,6 @@ struct NoteEditorView: View {
             // Drop any pending debounced rename on leave (Android parity — its
             // rename coroutine is cancelled the same way).
             renameTask?.cancel()
-            store.setPendingDraft(nil)
             // Discard an untouched quick-capture note: opened brand-new
             // (autoFocus), never renamed (id unchanged AND title still the
             // created placeholder), body still empty and never persisted.
@@ -237,28 +260,60 @@ struct NoteEditorView: View {
                 && titleField == splitId(id: originalId).title
                 && content.isEmpty && savedContent.isEmpty
             if untouched {
+                store.setPendingDraft(nil)
                 store.delete(noteId)
                 return
             }
             if content != savedContent {
+                store.setPendingDraft((id: noteId, content: content))
                 store.flushAsync(noteId, content: content)
-                savedContent = content
+            } else {
+                store.setPendingDraft(nil)
             }
+        }
+    }
+
+    /// Persist one editor snapshot and update the saved baseline only after the
+    /// write is confirmed. A failure preserves the newest in-memory draft even
+    /// when the attempted snapshot became stale while the write was in flight.
+    @discardableResult
+    private func persist(_ attemptedContent: String) async -> Bool {
+        let previousSavedContent = savedContent
+        do {
+            try await store.write(noteId, content: attemptedContent)
+            let next = EditorSaveTransition.afterWrite(
+                previousSavedContent: previousSavedContent,
+                attemptedContent: attemptedContent,
+                succeeded: true
+            )
+            savedContent = next.savedContent
+            store.setPendingDraft(
+                content == savedContent ? nil : (id: noteId, content: content))
+            return true
+        } catch {
+            let next = EditorSaveTransition.afterWrite(
+                previousSavedContent: previousSavedContent,
+                attemptedContent: attemptedContent,
+                succeeded: false
+            )
+            savedContent = next.savedContent
+            store.setPendingDraft((id: noteId, content: content))
+            return false
         }
     }
 
     private func scheduleSave(_ newContent: String) {
         saveTask?.cancel()
         saveTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 400_000_000) // 0.4s debounce
+            // 0.4s debounce.
+            try? await Task.sleep(nanoseconds: 400_000_000)
             if Task.isCancelled { return }
             // Re-read `noteId` at FIRE time (not schedule time) so a save that
             // lands after a rename writes to the renamed note, not the stale id.
             // This is the second half of the ghost-note fix (F7); the first half
             // is the flush+cancel in commitRename. Mirrors Android's
             // NoteEditorScreen.kt re-read at the debounce fire.
-            await store.write(noteId, content: newContent)
-            savedContent = newContent
+            await persist(newContent)
         }
     }
 
@@ -302,8 +357,7 @@ struct NoteEditorView: View {
 
         saveTask?.cancel()
         if content != savedContent {
-            await store.write(noteId, content: content)
-            savedContent = content
+            guard await persist(content) else { return }
         }
         // The body is now flushed to the current id; the draft is clean.
         store.setPendingDraft(nil)
@@ -377,25 +431,40 @@ struct NoteEditorView: View {
     /// the draft is parked as a "<title> (conflict YYYY-MM-DD)" copy and the
     /// disk content adopted, so neither side is silently lost.
     private func adoptExternalChange() async {
-        guard await store.exists(noteId) else { return }
-        let disk = await store.read(noteId)
+        let disk: String
+        do {
+            guard let read = try await store.read(noteId) else {
+                store.reportStorageError(
+                    "\(noteId) was removed outside FUTO Notes. Your draft was not changed.")
+                return
+            }
+            disk = read
+        } catch {
+            return
+        }
         // Branch on the CURRENT draft state — the user may have typed while the
         // read was in flight (we're back on the main actor here).
-        if content == savedContent {
+        switch ExternalEditTransition.decide(
+            content: content,
+            savedContent: savedContent,
+            diskContent: disk
+        ) {
+        case .adoptExternal:
             // Clean draft: adopt silently, caret/scroll preserved.
-            guard disk != savedContent else { return }
             // Only push into the shared WebView when visible; a stacked-but-
             // hidden editor updates its in-memory state and re-pushes on Back.
             if isVisible { EditorHost.shared.applyExternal(content: disk) }
             content = disk
             savedContent = disk
-        } else if disk == savedContent {
+            store.setPendingDraft(nil)
+        case .keepLocal:
             // Disk unchanged (reload was about some other note) — draft wins.
-        } else if disk == content {
+            return
+        case .markConverged:
             // Draft and remote converged on the same text — nothing to park.
             savedContent = disk
             store.setPendingDraft(nil)
-        } else {
+        case .preserveConflict:
             // True three-way conflict: cancel the pending save (it would clobber
             // the remote edit), park the draft as a conflict copy, then adopt.
             saveTask?.cancel()
@@ -408,11 +477,22 @@ struct NoteEditorView: View {
             if let conflictId = await store.createNote(
                 title: conflictTitle, folder: parts.folder)
             {
-                await store.write(conflictId, content: draft)
+                do {
+                    try await store.write(conflictId, content: draft)
+                } catch {
+                    store.setPendingDraft((id: noteId, content: draft))
+                    return
+                }
+            } else {
+                store.setPendingDraft((id: noteId, content: draft))
+                store.reportStorageError(
+                    "Couldn’t preserve your conflicting draft. The open note was not changed.")
+                return
             }
             if isVisible { EditorHost.shared.applyExternal(content: disk) }
             content = disk
             savedContent = disk
+            store.setPendingDraft(nil)
         }
     }
 
@@ -429,8 +509,11 @@ struct NoteEditorView: View {
                 "tags": note.tags,
             ]
         }
-        let data = (try? JSONSerialization.data(withJSONObject: items, options: [.sortedKeys]))
-            ?? Data("[]".utf8)
+        let data =
+            (try? JSONSerialization.data(
+                withJSONObject: items,
+                options: [.sortedKeys]
+            )) ?? Data("[]".utf8)
         EditorHost.shared.setNotes(String(data: data, encoding: .utf8) ?? "[]")
     }
 
@@ -453,8 +536,7 @@ struct NoteEditorView: View {
         Task {
             saveTask?.cancel()
             if content != savedContent {
-                await store.write(noteId, content: content)
-                savedContent = content
+                guard await persist(content) else { return }
             }
             store.setPendingDraft(nil)
             showMove = true

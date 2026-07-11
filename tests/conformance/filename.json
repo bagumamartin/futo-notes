@@ -133,6 +133,30 @@
           "expected": [
             "forbidden_chars"
           ]
+        },
+        {
+          "input": "CON",
+          "expected": [
+            "reserved_name"
+          ]
+        },
+        {
+          "input": "AUX.txt",
+          "expected": [
+            "reserved_name"
+          ]
+        },
+        {
+          "input": "trailing ",
+          "expected": [
+            "trailing_dots"
+          ]
+        },
+        {
+          "input": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
+          "expected": [
+            "too_long"
+          ]
         }
       ]
     },
@@ -154,6 +178,14 @@
         },
         {
           "input": "",
+          "expected": false
+        },
+        {
+          "input": "CON",
+          "expected": false
+        },
+        {
+          "input": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
           "expected": false
         }
       ]
@@ -386,6 +418,15 @@
             "siblings": []
           },
           "expected": false
+        },
+        {
+          "input": {
+            "name": "café",
+            "siblings": [
+              "café"
+            ]
+          },
+          "expected": true
         }
       ]
     },

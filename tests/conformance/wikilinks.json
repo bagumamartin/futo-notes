@@ -347,6 +347,25 @@
             ]
           },
           "expected": null
+        },
+        {
+          "input": {
+            "target": "CAFÉ",
+            "allIds": [
+              "café"
+            ]
+          },
+          "expected": "café"
+        },
+        {
+          "input": {
+            "target": "WELCOME",
+            "allIds": [
+              "Welcome",
+              "welcome"
+            ]
+          },
+          "expected": null
         }
       ]
     },

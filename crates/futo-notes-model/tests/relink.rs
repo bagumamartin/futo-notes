@@ -4,7 +4,7 @@
 //! that the native shells reach through `futo-notes-ffi`.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use futo_notes_model as model;
@@ -16,6 +16,12 @@ fn temp_root() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("futo-model-relink-{pid}-{n}"));
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn read_existing(root: &Path, id: &str) -> String {
+    model::read_note(root, id)
+        .unwrap_or_else(|e| panic!("failed to read {id}: {e}"))
+        .unwrap_or_else(|| panic!("missing note {id}"))
 }
 
 // ── relink_note_references ───────────────────────────────────────────────
@@ -33,14 +39,14 @@ fn relink_rewrites_pointing_notes_and_skips_the_rest() {
     let n = model::relink_note_references(&root, "grocery list", "Lists/grocery list").unwrap();
     assert_eq!(n, 2, "two notes contained pointing links");
     assert_eq!(
-        model::read_note(&root, "pointer"),
+        read_existing(&root, "pointer"),
         "see [[Lists/grocery list]] today"
     );
     assert_eq!(
-        model::read_note(&root, "full-path pointer"),
+        read_existing(&root, "full-path pointer"),
         "see [[Lists/grocery list]] and [[Lists/grocery list]]"
     );
-    assert_eq!(model::read_note(&root, "bystander"), "no links here");
+    assert_eq!(read_existing(&root, "bystander"), "no links here");
     fs::remove_dir_all(&root).ok();
 }
 
@@ -54,7 +60,7 @@ fn relink_is_text_level_like_ts_so_code_fences_are_rewritten_too() {
 
     let n = model::relink_note_references(&root, "target", "target2").unwrap();
     assert_eq!(n, 1);
-    assert_eq!(model::read_note(&root, "fenced"), "```\n[[target2]]\n```");
+    assert_eq!(read_existing(&root, "fenced"), "```\n[[target2]]\n```");
     fs::remove_dir_all(&root).ok();
 }
 
@@ -69,7 +75,7 @@ fn relink_leaves_ambiguous_and_alias_links_untouched() {
 
     assert_eq!(model::relink_note_references(&root, "Specs/x", "Specs/x2").unwrap(), 0);
     assert_eq!(model::relink_note_references(&root, "Specs/y", "Specs/y2").unwrap(), 0);
-    assert_eq!(model::read_note(&root, "pointer"), "[[x]] and [[Specs/y|spec]]");
+    assert_eq!(read_existing(&root, "pointer"), "[[x]] and [[Specs/y|spec]]");
     fs::remove_dir_all(&root).ok();
 }
 
@@ -85,7 +91,7 @@ fn relink_rewrites_self_link_bare_leaf() {
     model::write_note(&root, "shopping", "see [[groceries]] from last week").unwrap();
     let n = model::relink_note_references(&root, "groceries", "shopping").unwrap();
     assert_eq!(n, 1, "the renamed note's own body is rewritten");
-    assert_eq!(model::read_note(&root, "shopping"), "see [[shopping]] from last week");
+    assert_eq!(read_existing(&root, "shopping"), "see [[shopping]] from last week");
     fs::remove_dir_all(&root).ok();
 }
 
@@ -95,7 +101,7 @@ fn relink_rewrites_self_link_full_path_form() {
     model::write_note(&root, "Specs/y", "supersedes [[Specs/x]] entirely").unwrap();
     let n = model::relink_note_references(&root, "Specs/x", "Specs/y").unwrap();
     assert_eq!(n, 1);
-    assert_eq!(model::read_note(&root, "Specs/y"), "supersedes [[Specs/y]] entirely");
+    assert_eq!(read_existing(&root, "Specs/y"), "supersedes [[Specs/y]] entirely");
     fs::remove_dir_all(&root).ok();
 }
 
@@ -108,7 +114,7 @@ fn relink_rewrites_self_link_on_folder_move() {
     let n = model::relink_note_references(&root, "grocery list", "Lists/grocery list").unwrap();
     assert_eq!(n, 1);
     assert_eq!(
-        model::read_note(&root, "Lists/grocery list"),
+        read_existing(&root, "Lists/grocery list"),
         "todo: [[Lists/grocery list]] again"
     );
     fs::remove_dir_all(&root).ok();
@@ -119,7 +125,7 @@ fn relink_same_id_is_a_noop() {
     let root = temp_root();
     model::write_note(&root, "a", "[[b]]").unwrap();
     assert_eq!(model::relink_note_references(&root, "b", "b").unwrap(), 0);
-    assert_eq!(model::read_note(&root, "a"), "[[b]]");
+    assert_eq!(read_existing(&root, "a"), "[[b]]");
     fs::remove_dir_all(&root).ok();
 }
 
@@ -162,8 +168,8 @@ fn delete_folder_suffixes_on_collision() {
     let moved = model::delete_folder_move_up(&root, "A/B").unwrap();
     assert_eq!(moved, 1);
     // `A/note` was occupied → the mover gets the standard `-2` suffix.
-    assert_eq!(model::read_note(&root, "A/note"), "parent copy");
-    assert_eq!(model::read_note(&root, "A/note-2"), "moved copy");
+    assert_eq!(read_existing(&root, "A/note"), "parent copy");
+    assert_eq!(read_existing(&root, "A/note-2"), "moved copy");
     fs::remove_dir_all(&root).ok();
 }
 
@@ -174,7 +180,7 @@ fn delete_folder_relinks_wikilinks_to_moved_notes() {
     model::write_note(&root, "pointer", "see [[A/B/spec]]").unwrap();
 
     assert_eq!(model::delete_folder_move_up(&root, "A/B").unwrap(), 1);
-    assert_eq!(model::read_note(&root, "pointer"), "see [[A/spec]]");
+    assert_eq!(read_existing(&root, "pointer"), "see [[A/spec]]");
     fs::remove_dir_all(&root).ok();
 }
 

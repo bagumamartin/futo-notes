@@ -30,6 +30,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -52,6 +53,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import com.futo.notes.ImagePicker
+import com.futo.notes.EditorSaveTransition
+import com.futo.notes.ExternalEditDecision
+import com.futo.notes.ExternalEditTransition
 import com.futo.notes.NotesStore
 import com.futo.notes.saveImageDataIntoVault
 import com.futo.notes.saveImageIntoVault
@@ -138,6 +142,33 @@ fun NoteEditorScreen(
     var showMoveSheet by remember { mutableStateOf(false) }
     val theme = if (darkTheme) "dark" else "light"
 
+    /** Persist one snapshot and advance the saved baseline only after the write
+     * is confirmed. On failure the newest in-memory text remains pending. */
+    val persist: suspend (String) -> Boolean = persist@ { attemptedContent ->
+        val previousSavedContent = savedContent
+        try {
+            store.write(noteId, attemptedContent)
+            val next = EditorSaveTransition.afterWrite(
+                previousSavedContent = previousSavedContent,
+                attemptedContent = attemptedContent,
+                succeeded = true,
+            )
+            savedContent = next.savedContent
+            if (content == savedContent) store.clearPendingDraft(noteId)
+            else store.setPendingDraft(noteId, content)
+            true
+        } catch (_: Exception) {
+            val next = EditorSaveTransition.afterWrite(
+                previousSavedContent = previousSavedContent,
+                attemptedContent = attemptedContent,
+                succeeded = false,
+            )
+            savedContent = next.savedContent
+            store.setPendingDraft(noteId, content)
+            false
+        }
+    }
+
     // The editor's note universe [editor.md:77]: id/title/modifiedMs/tags JSON
     // for the wikilink suffix resolver + autocomplete. Rebuilt only when the
     // list actually changes; the host dedupes pushes by content hash.
@@ -158,10 +189,20 @@ fun NoteEditorScreen(
     // which gates the live-sync adopt + onChange save so an empty placeholder is
     // never written back over the real note (data-loss guard).
     LaunchedEffect(initialNoteId) {
-        val disk = store.read(initialNoteId)
-        content = disk
-        savedContent = disk
-        loaded = true
+        try {
+            val disk = store.read(initialNoteId)
+            if (disk == null) {
+                store.reportStorageError(
+                    "Couldn’t open $initialNoteId because the file is missing.")
+                return@LaunchedEffect
+            }
+            content = disk
+            savedContent = disk
+            loaded = true
+        } catch (_: Exception) {
+            // NotesStore published the persistent error. Keep `loaded` false
+            // so the empty WebView placeholder can never be saved.
+        }
     }
 
     // Flush a pending save when leaving (only if loaded + changed). The exists
@@ -179,7 +220,10 @@ fun NoteEditorScreen(
                 && titleValue.text == splitId(initialNoteId).title) {
                 store.deleteAsync(noteId)
             } else if (loaded && content != savedContent) {
+                store.setPendingDraft(noteId, content)
                 store.flushAsync(noteId, content)
+            } else {
+                store.clearPendingDraft(noteId)
             }
         }
     }
@@ -192,33 +236,54 @@ fun NoteEditorScreen(
     // change is parked as a conflict copy first — neither side's edit is lost.
     LaunchedEffect(initialNoteId) {
         snapshotFlow { store.notes }.collect {
-            if (!loaded || !store.exists(noteId)) return@collect
-            val disk = store.read(noteId)
-            when {
-                content == savedContent -> {
-                    if (disk != savedContent) {
-                        host.applyExternalContent(disk)
-                        content = disk
-                        savedContent = disk
-                    }
+            if (!loaded) return@collect
+            val disk = try {
+                store.read(noteId) ?: run {
+                    store.reportStorageError(
+                        "$noteId was removed outside FUTO Notes. Your draft was not changed.")
+                    return@collect
                 }
-                disk == content -> {
+            } catch (_: Exception) {
+                return@collect
+            }
+            when (ExternalEditTransition.decide(content, savedContent, disk)) {
+                ExternalEditDecision.ADOPT_EXTERNAL -> {
+                    host.applyExternalContent(disk)
+                    content = disk
+                    savedContent = disk
+                    store.clearPendingDraft(noteId)
+                }
+                ExternalEditDecision.KEEP_LOCAL -> Unit
+                ExternalEditDecision.MARK_CONVERGED -> {
                     // Our own save echoed back through the rescan — mark clean.
                     savedContent = disk
+                    store.clearPendingDraft(noteId)
                 }
-                disk != savedContent -> {
+                ExternalEditDecision.PRESERVE_CONFLICT -> {
                     // Dirty draft + a real remote change: cancel the pending
                     // save, park the draft as a conflict copy (Rust uniques the
                     // title), then adopt the remote content.
                     saveJob?.cancel()
                     val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
                     val parts = splitId(noteId)
-                    store.createNote("${parts.title} (conflict $date)", parts.folder)?.let { copyId ->
+                    val copyId = store.createNote(
+                        "${parts.title} (conflict $date)", parts.folder)
+                    if (copyId == null) {
+                        store.setPendingDraft(noteId, content)
+                        store.reportStorageError(
+                            "Couldn’t preserve your conflicting draft. The open note was not changed.")
+                        return@collect
+                    }
+                    try {
                         store.write(copyId, content)
+                    } catch (_: Exception) {
+                        store.setPendingDraft(noteId, content)
+                        return@collect
                     }
                     host.applyExternalContent(disk)
                     content = disk
                     savedContent = disk
+                    store.clearPendingDraft(noteId)
                     Toast.makeText(context, "Conflicting edits saved to a copy", Toast.LENGTH_SHORT).show()
                 }
             }
@@ -244,7 +309,7 @@ fun NoteEditorScreen(
             // in-flight save before the file moves — otherwise a stale save
             // would recreate a ghost note at the old id (data loss).
             saveJob?.cancel()
-            if (content != savedContent) { store.write(noteId, content); savedContent = content }
+            if (content != savedContent && !persist(content)) return@collectLatest
             val oldId = noteId
             noteId = store.rename(noteId, target)
             // Repoint every wikilink at the renamed note [editor.md:88] —
@@ -423,6 +488,21 @@ fun NoteEditorScreen(
                     modifier = Modifier.fillMaxWidth().padding(start = 22.dp, end = 22.dp, top = 2.dp),
                 )
             }
+            store.storageError?.let { error ->
+                androidx.compose.foundation.layout.Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 22.dp, vertical = 6.dp),
+                ) {
+                    Text(
+                        error,
+                        style = FutoType.caption,
+                        color = c.danger,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(onClick = { scope.launch { persist(content) } }) {
+                        Text("Retry", color = c.danger)
+                    }
+                }
+            }
             Spacer(Modifier.size(8.dp))
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
@@ -451,14 +531,18 @@ fun NoteEditorScreen(
                         // note on disk. Once loaded, all edits flow through.
                         if (loaded) {
                             content = newContent
+                            if (newContent != savedContent) {
+                                store.setPendingDraft(noteId, newContent)
+                            } else {
+                                store.clearPendingDraft(noteId)
+                            }
                             saveJob?.cancel()
                             saveJob = scope.launch {
                                 delay(400)
                                 // Re-read noteId at fire time so a save that lands
                                 // after a rename writes to the renamed note, not the
                                 // stale id.
-                                store.write(noteId, newContent)
-                                savedContent = newContent
+                                persist(newContent)
                             }
                         }
                     },
@@ -504,6 +588,7 @@ fun NoteEditorScreen(
                 // store.delete swallows its own errors (never throws), so there's
                 // no failure state to withhold the confirmation for.
                 savedContent = content
+                store.clearPendingDraft(noteId)
                 scope.launch { store.delete(noteId) }
                 Toast.makeText(context, "Note deleted", Toast.LENGTH_SHORT).show()
                 onBack()
@@ -522,7 +607,7 @@ fun NoteEditorScreen(
                     // Flush the draft to the CURRENT id before the file moves —
                     // a stale save would recreate a ghost at the old id.
                     saveJob?.cancel()
-                    if (content != savedContent) { store.write(noteId, content); savedContent = content }
+                    if (content != savedContent && !persist(content)) return@launch
                     if (isNew) store.createFolder(folder)
                     val oldId = noteId
                     val moved = store.moveNote(noteId, folder)

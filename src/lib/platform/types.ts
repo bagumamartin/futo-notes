@@ -1,3 +1,13 @@
+/** Stable missing-note signal used across every PlatformFS implementation.
+ * Callers may create only for this outcome; all other read failures must keep
+ * the existing file and editor baseline untouched. */
+export class NoteNotFoundError extends Error {
+  constructor(id: string) {
+    super(`Note not found: ${id}`);
+    this.name = 'NoteNotFoundError';
+  }
+}
+
 export interface NoteFile {
   name: string;
   mtime: number;

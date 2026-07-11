@@ -75,6 +75,7 @@ function headerTagBlock(content) {
 const ALPHA_300 = 'a'.repeat(300);
 const ALPHA_201 = 'a'.repeat(201);
 const ALPHA_51 = 'a'.repeat(51);
+const EMOJI_64 = '😀'.repeat(64);
 const TOO_DEEP = Array.from({ length: 11 }, (_, i) => `f${i}`).join('/');
 
 // Each group: { op, fn, cases: [{ input, expected }] }. `op` is the
@@ -116,8 +117,19 @@ const filename = {
       'v2.0 notes',
       'Dr. Smith',
       'a\x7fb',
+      'CON',
+      'AUX.txt',
+      'trailing ',
+      EMOJI_64,
     ]),
-    group('isValidTitle', 'isValidTitle', isValidTitle, ['my note', '.hidden', 'a<b', '']),
+    group('isValidTitle', 'isValidTitle', isValidTitle, [
+      'my note',
+      '.hidden',
+      'a<b',
+      '',
+      'CON',
+      EMOJI_64,
+    ]),
     group('isWindowsReservedName', 'isWindowsReservedName', isWindowsReservedName, [
       'CON',
       'con',
@@ -168,6 +180,7 @@ const filename = {
         { input: { name: 'SPECS', siblings: ['Specs'] } },
         { input: { name: 'Specs', siblings: ['Other', 'Notes'] } },
         { input: { name: 'Specs', siblings: [] } },
+        { input: { name: 'café', siblings: ['cafe\u0301'] } },
       ].map((c) => ({
         input: c.input,
         expected: hasCaseInsensitiveSiblingCollision(c.input.name, c.input.siblings),
@@ -370,10 +383,21 @@ const wikilinks = {
         'café résumé', // unicode bare leaf
         '🎉 party', // emoji bare leaf
         '/pasta', // leading slash → empty first component → null
-      ].map((target) => ({
-        input: { target, allIds: WIKI_IDS },
-        expected: resolveWikilink(target, WIKI_IDS),
-      })),
+      ]
+        .map((target) => ({
+          input: { target, allIds: WIKI_IDS },
+          expected: resolveWikilink(target, WIKI_IDS),
+        }))
+        .concat([
+          {
+            input: { target: 'CAFE\u0301', allIds: ['café'] },
+            expected: resolveWikilink('CAFE\u0301', ['café']),
+          },
+          {
+            input: { target: 'WELCOME', allIds: ['Welcome', 'welcome'] },
+            expected: resolveWikilink('WELCOME', ['Welcome', 'welcome']),
+          },
+        ]),
     },
     {
       op: 'shortestUniqueSuffix',

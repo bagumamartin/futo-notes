@@ -218,7 +218,7 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
   let externalRescanTimer: number | null = null;
   let externalRescanInFlight = false;
   let externalRescanQueued = false;
-  let pendingExternalAdopt: { id: string; content: string } | null = null;
+  let pendingExternalAdopt: { id: string; content: string; editVersion: number } | null = null;
 
   // ── Write suppressor ──
   // Shared module-level singleton — local note ops (drag-drop folder
@@ -264,7 +264,7 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
   }
 
   function deferExternalAdopt(id: string, content: string): void {
-    pendingExternalAdopt = { id, content };
+    pendingExternalAdopt = { id, content, editVersion: deps.getEditVersion() };
   }
 
   async function preserveLocalDraftAfterExternalChange(): Promise<void> {
@@ -280,14 +280,26 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
     pendingExternalAdopt = null;
 
     if (deps.getOriginalId() !== pending.id) return;
-    if (pending.content === deps.getEditorContent()) return;
 
     if (deps.hasOpenDraftChanges()) {
       await preserveLocalDraftAfterExternalChange();
       return;
     }
 
-    deps.applyExternalContent(pending.content);
+    // A focused editor may have edited and successfully saved after this
+    // snapshot was deferred. Re-read in that case; applying the cached bytes
+    // would roll the later save back on blur.
+    let freshContent = pending.content;
+    if (deps.getEditVersion() !== pending.editVersion) {
+      try {
+        freshContent = await readNote(pending.id);
+      } catch {
+        deps.showToast('Open note could not be re-read; keeping current content');
+        return;
+      }
+    }
+    if (freshContent === deps.getEditorContent()) return;
+    deps.applyExternalContent(freshContent);
   }
 
   async function handleEditorFocusChange(focused: boolean): Promise<void> {

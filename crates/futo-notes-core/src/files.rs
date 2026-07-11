@@ -18,6 +18,11 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Maximum title length (characters, before .md extension).
 pub const MAX_TITLE_LENGTH: usize = 200;
 
+/// Portable per-component byte ceiling (ext4/APFS/NTFS compatible). Note
+/// titles reserve three bytes for the `.md` suffix.
+pub const MAX_PATH_COMPONENT_BYTES: usize = 255;
+const NOTE_EXTENSION_BYTES: usize = 3;
+
 /// Fallback title when input is empty or all-invalid.
 pub const FALLBACK_TITLE: &str = "Untitled";
 
@@ -79,6 +84,18 @@ fn contains_forbidden(s: &str) -> bool {
     s.chars().any(is_forbidden_char)
 }
 
+const WINDOWS_RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// True if a component's stem is a Windows reserved device name.
+pub fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name);
+    let upper = stem.to_uppercase();
+    WINDOWS_RESERVED_NAMES.iter().any(|reserved| *reserved == upper)
+}
+
 // ── Title sanitization (matches TS sanitizeTitle) ───────────────────────
 
 /// Canonical title sanitization. Strips filesystem-breaking characters and
@@ -123,20 +140,29 @@ pub fn validate_title(title: &str) -> Vec<FilenameIssue> {
         });
     }
 
-    if title.ends_with('.') {
+    if title.ends_with('.') || title.ends_with(' ') {
         issues.push(FilenameIssue {
             kind: FilenameIssueKind::TrailingDots,
-            message: "Title cannot end with a dot".to_string(),
+            message: "Title cannot end with a dot or space".to_string(),
         });
     }
 
     // Count UTF-16 code units to match the TS reference's `title.length`
     // (JS strings are UTF-16). Using `.len()` (UTF-8 bytes) would diverge for
     // non-ASCII titles near the limit and break cross-language conformance.
-    if title.encode_utf16().count() > MAX_TITLE_LENGTH {
+    if title.encode_utf16().count() > MAX_TITLE_LENGTH
+        || title.len() + NOTE_EXTENSION_BYTES > MAX_PATH_COMPONENT_BYTES
+    {
         issues.push(FilenameIssue {
             kind: FilenameIssueKind::TooLong,
             message: format!("Title cannot exceed {MAX_TITLE_LENGTH} characters"),
+        });
+    }
+
+    if is_windows_reserved_name(title) {
+        issues.push(FilenameIssue {
+            kind: FilenameIssueKind::ReservedName,
+            message: format!("\"{title}\" is reserved on Windows and cannot be used as a note title"),
         });
     }
 
@@ -165,11 +191,17 @@ fn is_forbidden_in_component(c: char) -> bool {
 }
 
 /// True if a single path component (one segment between `/`) is invalid.
-fn component_invalid(component: &str) -> bool {
+fn component_invalid(component: &str, suffix_bytes: usize) -> bool {
     if component.is_empty() || component == "." || component == ".." {
         return true;
     }
-    component.chars().any(is_forbidden_in_component)
+    component.starts_with('.')
+        || component.ends_with('.')
+        || component.ends_with(' ')
+        || component.chars().any(is_forbidden_in_component)
+        || is_windows_reserved_name(component)
+        || component.encode_utf16().count() > MAX_TITLE_LENGTH
+        || component.len() + suffix_bytes > MAX_PATH_COMPONENT_BYTES
 }
 
 /// Validate a note ID. A note ID is the relative path from the notes
@@ -195,12 +227,56 @@ pub fn ensure_safe_note_id(id: &str) -> Result<(), String> {
     if components.len().saturating_sub(1) > MAX_FOLDER_DEPTH {
         return Err("note id exceeds maximum folder depth".to_string());
     }
-    for component in &components {
-        if component_invalid(component) {
+    for (index, component) in components.iter().enumerate() {
+        let suffix_bytes = if index + 1 == components.len() {
+            NOTE_EXTENSION_BYTES
+        } else {
+            0
+        };
+        if component_invalid(component, suffix_bytes) {
             return Err("invalid note id".to_string());
         }
     }
     Ok(())
+}
+
+/// Validate and join a syncable relative file path (including extension).
+/// Every component uses the same portable policy as note CRUD.
+pub fn safe_relative_file_path(base: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() || rel.contains('\\') || rel.starts_with('/') || rel.ends_with('/') {
+        return Err("invalid relative path".to_string());
+    }
+    let components: Vec<&str> = rel.split('/').collect();
+    if components.len().saturating_sub(1) > MAX_FOLDER_DEPTH {
+        return Err("path exceeds maximum folder depth".to_string());
+    }
+    let mut path = base.to_path_buf();
+    for component in components {
+        if component_invalid(component, 0) {
+            return Err("invalid path component".to_string());
+        }
+        path.push(component);
+    }
+    Ok(path)
+}
+
+/// Validate and join a relative folder path using the shared component rules.
+pub fn safe_folder_path(base: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() || rel.contains('\\') || rel.starts_with('/') || rel.ends_with('/') {
+        return Err("invalid folder path".to_string());
+    }
+    let components: Vec<&str> = rel.split('/').collect();
+    if components.len() > MAX_FOLDER_DEPTH {
+        return Err("folder depth exceeded".to_string());
+    }
+    let mut path = base.to_path_buf();
+    for component in components {
+        if component_invalid(component, 0) {
+            return Err("invalid folder component".to_string());
+        }
+        path.push(component);
+    }
+    Ok(path)
 }
 
 /// Build the full `.md` path for a note ID, after safety validation.
@@ -490,8 +566,7 @@ pub fn get_unique_note_id(
         return Ok(wanted.to_string());
     }
 
-    let wanted_path = safe_note_path(base, wanted)?;
-    if !wanted_path.exists() {
+    if !note_id_collides(base, wanted, exclude)? {
         return Ok(wanted.to_string());
     }
 
@@ -501,12 +576,51 @@ pub fn get_unique_note_id(
         if Some(candidate.as_str()) == exclude {
             return Ok(candidate);
         }
-        let candidate_path = safe_note_path(base, &candidate)?;
-        if !candidate_path.exists() {
+        if !note_id_collides(base, &candidate, exclude)? {
             return Ok(candidate);
         }
         counter += 1;
     }
+}
+
+/// Cross-platform sibling collision check. APFS often folds case/NFC for us,
+/// but ext4 does not; scanning with the shared collision key keeps behavior
+/// deterministic on every filesystem.
+fn note_id_collides(base: &Path, id: &str, exclude: Option<&str>) -> Result<bool, String> {
+    let target = safe_note_path(base, id)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| "invalid note path".to_string())?;
+    let target_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "invalid note filename".to_string())?;
+    let target_key = crate::sync::collision_key(target_name);
+
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if !entry.file_type().map_err(|error| error.to_string())?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if crate::sync::collision_key(name) != target_key {
+            continue;
+        }
+        if let Some(excluded_id) = exclude {
+            let excluded = safe_note_path(base, excluded_id)?;
+            if entry.path() == excluded {
+                continue;
+            }
+        }
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -560,6 +674,38 @@ mod tests {
             .collect::<Vec<_>>()
             .join("/");
         assert!(ensure_safe_note_id(&too_deep).is_err());
+    }
+
+    #[test]
+    fn safe_id_rejects_non_portable_components() {
+        assert!(ensure_safe_note_id("CON").is_err());
+        assert!(ensure_safe_note_id("AUX.txt").is_err());
+        assert!(ensure_safe_note_id("trailing ").is_err());
+        assert!(ensure_safe_note_id("trailing.").is_err());
+        assert!(ensure_safe_note_id(&"😀".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn validate_title_rejects_reserved_and_byte_oversized_names() {
+        let reserved = validate_title("CON");
+        assert!(reserved.iter().any(|i| i.kind == FilenameIssueKind::ReservedName));
+
+        let oversized = validate_title(&"😀".repeat(64));
+        assert!(oversized.iter().any(|i| i.kind == FilenameIssueKind::TooLong));
+    }
+
+    #[test]
+    fn unique_id_folds_case_and_unicode_normalization() {
+        let dir = temp_dir();
+        fs::write(dir.join("Welcome.md"), "case").unwrap();
+        fs::write(dir.join("café.md"), "nfc").unwrap();
+
+        assert_eq!(get_unique_note_id(&dir, "welcome", None).unwrap(), "welcome-2");
+        assert_eq!(
+            get_unique_note_id(&dir, "cafe\u{301}", None).unwrap(),
+            "cafe\u{301}-2"
+        );
+        cleanup(&dir);
     }
 
     #[test]
@@ -721,7 +867,7 @@ mod tests {
         assert!(ensure_safe_note_id("hello world").is_ok());
         assert!(ensure_safe_note_id("café").is_ok());
         assert!(ensure_safe_note_id("my-note").is_ok());
-        assert!(ensure_safe_note_id(".hidden").is_ok());
+        assert!(ensure_safe_note_id("version.2").is_ok());
     }
 
     // ── safe_appdata_path ───────────────────────────────────────────
@@ -1191,14 +1337,17 @@ mod tests {
         for input in &adversarial_inputs {
             let sanitized = sanitize_title(input);
             assert!(!sanitized.is_empty(), "sanitize({input:?}) returned empty");
-            // sanitize should always produce something ensure_safe accepts
-            // (dots are a validation concern, but ensure_safe should still accept them)
-            let result = ensure_safe_note_id(&sanitized);
-            assert!(
-                result.is_ok(),
-                "sanitize_title({input:?}) = {sanitized:?} rejected by ensure_safe_note_id: {:?}",
-                result.err()
-            );
+            // Sanitization strips destructive characters but deliberately
+            // does not silently rewrite/truncate validation failures. Any
+            // sanitized title that validates must pass the write-path guard.
+            if validate_title(&sanitized).is_empty() {
+                let result = ensure_safe_note_id(&sanitized);
+                assert!(
+                    result.is_ok(),
+                    "valid sanitize_title({input:?}) = {sanitized:?} rejected: {:?}",
+                    result.err()
+                );
+            }
         }
     }
 
@@ -1269,9 +1418,10 @@ mod tests {
     }
 
     #[test]
-    fn safe_id_accepts_hidden_files() {
-        // .hidden is accepted by ensure_safe (validation is separate)
-        assert!(ensure_safe_note_id(".hidden").is_ok());
+    fn safe_id_rejects_hidden_files() {
+        // Hidden note files are ignored by inventory/scans, so allowing CRUD
+        // to create them would make user content invisible and unsyncable.
+        assert!(ensure_safe_note_id(".hidden").is_err());
     }
 
     #[test]

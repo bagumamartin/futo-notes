@@ -105,7 +105,7 @@ build-ios-native: build-rust-ios
     -scheme FutoNotesNative -configuration Debug \
     -destination 'generic/platform=iOS Simulator' \
     -derivedDataPath .build \
-    CODE_SIGNING_ALLOWED=NO build | tail -3
+    CODE_SIGNING_ALLOWED=NO EXCLUDED_ARCHS=x86_64 build | tail -3
 
 # Compile-only sanity for the native Android app (assembleDebug, no install).
 build-android-native: build-rust-android
@@ -119,18 +119,18 @@ build-android-native: build-rust-android
 
 # ── Native unit tests ──
 
-# Swift Testing for the native iOS app — needs the FutoNotesNativeTests target
-# (apps/ios/MODERNIZATION_PLAN.md, workstream D), not added yet, so until then
-# xcodebuild reports "no test action".
+# Swift Testing for the native iOS app. Tests require a concrete simulator;
+# claim one with `just qa-claim ios` (or set SIM) before running.
 test-ios-native: build-rust-ios
   #!/usr/bin/env bash
   set -euo pipefail
+  SIM_UDID="${SIM:-$(just sim-udid)}"
   node_modules/.bin/vite build --config vite.editor.config.ts
   cd apps/ios
   xcodegen generate
   xcodebuild test -project FutoNotesNative.xcodeproj \
     -scheme FutoNotesNative \
-    -destination 'generic/platform=iOS Simulator' \
+    -destination "platform=iOS Simulator,id=$SIM_UDID" \
     -derivedDataPath .build
 
 # JVM unit tests for the native Android app (e.g. SyncManagerDefaultsTest).

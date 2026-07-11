@@ -4,7 +4,7 @@
 //! output (or its documented, intentional improvement).
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use futo_notes_core::files::set_file_mtime_ms;
@@ -17,6 +17,12 @@ fn temp_root() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("futo-model-crud-{pid}-{n}"));
     fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+fn read_existing(root: &Path, id: &str) -> String {
+    model::read_note(root, id)
+        .unwrap_or_else(|e| panic!("failed to read {id}: {e}"))
+        .unwrap_or_else(|| panic!("missing note {id}"))
 }
 
 // ── note list sort: mtime descending ─────────────────────────────────────
@@ -132,7 +138,7 @@ fn crud_rejects_path_traversal() {
     assert!(model::write_note(&root, "../escape", "x").is_err());
     assert!(model::write_note(&root, "a/../../escape", "x").is_err());
     assert!(!model::note_exists(&root, "../escape"));
-    assert_eq!(model::read_note(&root, "../escape"), "");
+    assert!(model::read_note(&root, "../escape").is_err());
     // The escape file must not have been created anywhere.
     assert!(!root.parent().unwrap().join("escape.md").exists());
     fs::remove_dir_all(&root).ok();
@@ -163,12 +169,35 @@ fn emoji_round_trip() {
     let body = "emoji 🎉 note 👨‍👩‍👧 with #emojitag";
     let id = model::create_note(&root, "Notes 🇺🇸", "Title 🎉").unwrap();
     model::write_note(&root, &id, body).unwrap();
-    assert_eq!(model::read_note(&root, &id), body);
+    assert_eq!(read_existing(&root, &id), body);
     let note = model::scan_notes(&root).into_iter().find(|n| n.id == id).unwrap();
     assert_eq!(note.folder, "Notes 🇺🇸");
     assert_eq!(note.title, "Title 🎉");
     assert!(note.preview.contains("🎉"));
     assert_eq!(note.tags, vec!["emojitag"]);
+    fs::remove_dir_all(&root).ok();
+}
+
+// ── P0 hardening: missing, empty, and unreadable are distinct ────────────
+#[test]
+fn read_distinguishes_missing_empty_and_unreadable_notes() {
+    let root = temp_root();
+
+    assert_eq!(model::read_note(&root, "missing").unwrap(), None);
+
+    model::write_note(&root, "empty", "").unwrap();
+    assert_eq!(
+        model::read_note(&root, "empty").unwrap(),
+        Some(String::new())
+    );
+
+    fs::write(root.join("invalid.md"), [0xff, 0xfe, 0xfd]).unwrap();
+    let error = model::read_note(&root, "invalid").unwrap_err();
+    assert!(
+        error.contains("invalid.md"),
+        "read error should identify the unreadable note: {error}"
+    );
+
     fs::remove_dir_all(&root).ok();
 }
 
@@ -181,12 +210,12 @@ fn rename_and_move_behavior() {
     let renamed = model::rename_note(&root, "Note", "Renamed").unwrap();
     assert_eq!(renamed, "Renamed");
     assert!(!model::note_exists(&root, "Note"));
-    assert_eq!(model::read_note(&root, "Renamed"), "body");
+    assert_eq!(read_existing(&root, "Renamed"), "body");
 
     // Move into a folder keeps the leaf.
     let moved = model::move_note(&root, "Renamed", "Archive").unwrap();
     assert_eq!(moved, "Archive/Renamed");
-    assert_eq!(model::read_note(&root, "Archive/Renamed"), "body");
+    assert_eq!(read_existing(&root, "Archive/Renamed"), "body");
 
     // Moving to the same folder is a no-op.
     let same = model::move_note(&root, "Archive/Renamed", "Archive").unwrap();
@@ -215,7 +244,7 @@ fn case_only_rename_keeps_requested_case() {
     assert_eq!(renamed, "Note", "case-only rename must keep requested case, not bump");
 
     // The note is reachable under the new id with its content intact.
-    assert_eq!(model::read_note(&root, "Note"), "body");
+    assert_eq!(read_existing(&root, "Note"), "body");
 
     // Exactly one note file exists in the dir (no duplicate, no `-2`).
     let md_count = fs::read_dir(&root)
@@ -235,7 +264,7 @@ fn case_only_rename_in_folder_and_move() {
     model::write_note(&root, "Specs/readme", "x").unwrap();
     let renamed = model::rename_note(&root, "Specs/readme", "Specs/README").unwrap();
     assert_eq!(renamed, "Specs/README");
-    assert_eq!(model::read_note(&root, "Specs/README"), "x");
+    assert_eq!(read_existing(&root, "Specs/README"), "x");
     fs::remove_dir_all(&root).ok();
 }
 
@@ -246,7 +275,7 @@ fn identical_rename_is_noop() {
     model::write_note(&root, "Note", "body").unwrap();
     let same = model::rename_note(&root, "Note", "Note").unwrap();
     assert_eq!(same, "Note");
-    assert_eq!(model::read_note(&root, "Note"), "body");
+    assert_eq!(read_existing(&root, "Note"), "body");
     fs::remove_dir_all(&root).ok();
 }
 
@@ -404,13 +433,13 @@ fn seed_if_empty_writes_one_welcome_note_then_is_idempotent() {
     let notes = model::scan_notes(&root);
     assert_eq!(notes.len(), 1);
     assert_eq!(notes[0].id, model::WELCOME_NOTE_ID);
-    assert_eq!(model::read_note(&root, model::WELCOME_NOTE_ID), model::WELCOME_NOTE);
+    assert_eq!(read_existing(&root, model::WELCOME_NOTE_ID), model::WELCOME_NOTE);
 
     // Re-running is a no-op: a non-empty vault is never re-seeded or clobbered.
     model::write_note(&root, "my own note", "untouched").unwrap();
     assert_eq!(model::seed_if_empty(&root).unwrap(), 0);
     assert_eq!(model::scan_notes(&root).len(), 2);
-    assert_eq!(model::read_note(&root, "my own note"), "untouched");
+    assert_eq!(read_existing(&root, "my own note"), "untouched");
 
     // The seed copy is user-facing — no internal/dev vocabulary leaks to users.
     let lower = model::WELCOME_NOTE.to_lowercase();

@@ -101,3 +101,18 @@ targets:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DEBUG FUTO_DEBUG_BUILD"
         Release:
           PRODUCT_BUNDLE_IDENTIFIER: com.futo.notes
+
+  FutoNotesNativeTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Tests
+    dependencies:
+      - target: FutoNotesNative
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.futo.notes.tests
+        GENERATE_INFOPLIST_FILE: "YES"
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"

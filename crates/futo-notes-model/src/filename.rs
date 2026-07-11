@@ -1,43 +1,24 @@
 //! Folder-name and folder-path rules, layered on `core::files`'s title
 //! primitives. Ported bit-for-bit from `packages/shared/src/filename.ts`.
 
-use futo_notes_core::files::{validate_title, FilenameIssue, FilenameIssueKind, MAX_FOLDER_DEPTH};
-
-/// Windows reserved device names. Matched case-insensitively. Enforced on
-/// every platform so a vault created on macOS/Linux still syncs cleanly to a
-/// Windows client. Matches `WINDOWS_RESERVED_NAMES` in `filename.ts`.
-const WINDOWS_RESERVED_NAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
+use futo_notes_core::files::{
+    is_windows_reserved_name as core_is_windows_reserved_name, validate_title, FilenameIssue,
+    FilenameIssueKind, MAX_FOLDER_DEPTH,
+};
 
 /// True if `name` (sans extension) is a Windows-reserved device name.
 ///
 /// Mirrors TS `isWindowsReservedName`: take the stem up to the FIRST `.`
 /// (`CON.md` → `CON`), uppercase, then membership-test.
 pub fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = match name.find('.') {
-        Some(idx) => &name[..idx],
-        None => name,
-    };
-    let upper = stem.to_uppercase();
-    WINDOWS_RESERVED_NAMES.iter().any(|r| *r == upper)
+    core_is_windows_reserved_name(name)
 }
 
 /// Validate a single folder name (one path component): the same
 /// character/length/dots rules as a title, plus Windows-reserved rejection.
 /// Mirrors TS `validateFolderName`.
 pub fn validate_folder_name(name: &str) -> Vec<FilenameIssue> {
-    let mut issues = validate_title(name);
-    if is_windows_reserved_name(name) {
-        issues.push(FilenameIssue {
-            kind: FilenameIssueKind::ReservedName,
-            message: format!(
-                "\"{name}\" is reserved on Windows and cannot be used as a folder name"
-            ),
-        });
-    }
-    issues
+    validate_title(name)
 }
 
 /// Convenience: true if the folder name has no validation issues.
@@ -52,10 +33,10 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let lower = name.to_lowercase();
+    let lower = futo_notes_core::sync::collision_key(name);
     siblings
         .into_iter()
-        .any(|s| s.as_ref().to_lowercase() == lower)
+        .any(|s| futo_notes_core::sync::collision_key(s.as_ref()) == lower)
 }
 
 /// Trim leading/trailing `/` runs (TS: `relPath.replace(/^\/+|\/+$/g, '')`).

@@ -1,4 +1,5 @@
 import type { PlatformFS, NoteFile, FolderEntry, NotePreviewMeta } from './types';
+import { NoteNotFoundError } from './types';
 import { makePreview, noteTags } from '$lib/notesIndex';
 
 // In-memory note store for web platform (persists within a page session)
@@ -42,7 +43,7 @@ export const webFS: PlatformFS = {
 
   async readNote(id: string): Promise<string> {
     const note = noteStore.get(id);
-    if (!note) throw new Error(`Note not found: ${id}`);
+    if (!note) throw new NoteNotFoundError(id);
     return note.content;
   },
 

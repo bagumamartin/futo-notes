@@ -117,10 +117,20 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        if (::sync.isInitialized) sync.resumeLiveAsync()
+        lifecycleScope.launch {
+            // Files/DocumentProvider edits made while backgrounded must land in
+            // Compose state before live sync resumes. The open editor observes
+            // this reload and runs its clean/dirty/conflict transition.
+            store.value?.reload()
+            if (::sync.isInitialized) sync.resumeLiveAsync()
+        }
     }
 
     override fun onStop() {
+        // Persist the newest editor draft before the OS can reclaim the
+        // activity. NotesStore retains it when the write fails, so a later
+        // foreground can retry without treating the draft as clean.
+        store.value?.flushPendingEditor()
         super.onStop()
         if (::sync.isInitialized) sync.pauseLive()
     }

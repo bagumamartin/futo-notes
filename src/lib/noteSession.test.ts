@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { NoteNotFoundError } from './platform/types';
 
 // loadNote's focus routing branches on isMobile, which $lib/platform exports
 // as a const — expose it through a hoisted getter so each test can flip it.
@@ -15,10 +16,11 @@ vi.mock('$lib/platform', () => ({
 vi.mock('$lib/notes.svelte', () => ({
   updateNote: vi.fn(),
   readNote: vi.fn(async () => {
-    throw new Error('note does not exist');
+    throw new NoteNotFoundError('missing note');
   }),
   createNote: vi.fn(async (id: string) => ({ id, mtime: 0 })),
   getNoteById: vi.fn(() => undefined),
+  noteExists: vi.fn(async () => false),
 }));
 
 import {
@@ -411,5 +413,36 @@ describe('opening a note is read-only (no autosave on line-ending normalization)
     await vi.runAllTicks();
 
     expect(updateNote).not.toHaveBeenCalled();
+  });
+});
+
+describe('truth-preserving note reads', () => {
+  it('does not create an empty replacement when an existing note is unreadable', async () => {
+    const { createNote, noteExists, readNote } = await import('$lib/notes.svelte');
+    vi.mocked(createNote).mockClear();
+    vi.mocked(noteExists).mockResolvedValueOnce(true);
+    vi.mocked(readNote).mockRejectedValueOnce(new Error('permission denied'));
+    const deps = {
+      getEditorContent: () => '',
+      setEditorContent: vi.fn(),
+      focusEditor: vi.fn(),
+      focusTitle: vi.fn(),
+      getNotes: () => [],
+      patchGraphNode: vi.fn(),
+      showToast: vi.fn(),
+      notifySaved: vi.fn(),
+      getNoteBody: () => undefined,
+      getTitleTextarea: () => undefined,
+      getNoteId: () => 'protected note',
+      setPrevNoteId: vi.fn(),
+      onNoteRenamed: vi.fn(),
+    } satisfies NoteSessionDeps;
+
+    await createNoteSession(deps).loadNote('protected note');
+
+    expect(createNote).not.toHaveBeenCalled();
+    expect(deps.showToast).toHaveBeenCalledWith(
+      'Could not open “protected note”. The file was not changed.',
+    );
   });
 });

@@ -49,6 +49,11 @@ class NotesStore(notesRoot: File) {
     var folders by mutableStateOf<List<String>>(emptyList())
         private set
 
+    /** Persistent, user-visible storage failure. It remains visible until a
+     * later successful storage operation or explicit retry. */
+    var storageError by mutableStateOf<String?>(null)
+        private set
+
     val rootPath: String = notesRoot.absolutePath
 
     /** Invoked after every local mutation (write/create/delete/rename/move/
@@ -82,6 +87,10 @@ class NotesStore(notesRoot: File) {
      *  [Dispatchers.Main.immediate] (this scope's dispatcher) so Compose state is
      *  only ever touched on the main thread — same discipline as [SyncManager]. */
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    /** Latest unsaved editor draft, retained by the store so a failed
+     * background/dispose flush does not disappear with the composable. */
+    private var pendingDraft: Pair<String, String>? = null
 
     init {
         // CRITICAL: never gate render on disk I/O. The constructor touches NO
@@ -119,8 +128,29 @@ class NotesStore(notesRoot: File) {
         folders = scanned.second
     }
 
-    suspend fun read(id: String): String = withContext(Dispatchers.IO) { core.read(id) }
+    suspend fun read(id: String): String? = try {
+        withContext(Dispatchers.IO) { core.read(id) }.also { storageError = null }
+    } catch (e: Exception) {
+        storageError = "Couldn’t read $id. Your draft was not changed."
+        throw e
+    }
     suspend fun exists(id: String): Boolean = withContext(Dispatchers.IO) { core.exists(id) }
+
+    fun reportStorageError(message: String) {
+        storageError = message
+    }
+
+    fun setPendingDraft(id: String, content: String) {
+        pendingDraft = id to content
+    }
+
+    fun clearPendingDraft(id: String) {
+        if (pendingDraft?.first == id) pendingDraft = null
+    }
+
+    fun flushPendingEditor() {
+        pendingDraft?.let { (id, content) -> flushAsync(id, content) }
+    }
 
     /** Fire-and-forget flush for the editor's `onDispose`: a composable's dispose
      *  callback can't suspend, and the editor's own scope is gone by then, so the
@@ -128,7 +158,18 @@ class NotesStore(notesRoot: File) {
      *  exists-check + write happen on IO; `write` keeps `notes` in sync. */
     fun flushAsync(id: String, content: String) {
         scope.launch {
-            if (withContext(Dispatchers.IO) { core.exists(id) }) write(id, content)
+            if (!withContext(Dispatchers.IO) { core.exists(id) }) {
+                storageError =
+                    "Couldn’t save $id because the file is missing. Your draft is still pending."
+                return@launch
+            }
+            try {
+                write(id, content)
+                if (pendingDraft == (id to content)) pendingDraft = null
+            } catch (_: Exception) {
+                // `write` published the persistent failure. Keep pendingDraft
+                // intact so a later foreground/background retry retains it.
+            }
         }
     }
 
@@ -161,8 +202,10 @@ class NotesStore(notesRoot: File) {
             }
             signalLocalChange()
             notifyEngine { it.notifyChanged("$id.md") }
+            storageError = null
         } catch (e: Exception) {
-            android.util.Log.e("NotesStore", "write failed for $id", e)
+            storageError = "Couldn’t save $id. Your draft is still pending."
+            throw e
         }
     }
 

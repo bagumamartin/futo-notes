@@ -692,25 +692,7 @@ pub async fn resolve_default_notes_root(app: AppHandle) -> Result<String, String
 /// no `.` / `..` / empty components, depth within the limit. Returns
 /// the joined absolute path under `base`.
 fn safe_folder_path(base: &Path, rel: &str) -> Result<PathBuf, String> {
-    if rel.is_empty() {
-        return Err("empty folder path".into());
-    }
-    let normalized = rel.replace('\\', "/");
-    if normalized.starts_with('/') || normalized.ends_with('/') {
-        return Err("invalid folder path".into());
-    }
-    let components: Vec<&str> = normalized.split('/').collect();
-    if components.len() > futo_notes_core::files::MAX_FOLDER_DEPTH {
-        return Err("folder depth exceeded".into());
-    }
-    let mut path = base.to_path_buf();
-    for c in &components {
-        if c.is_empty() || *c == "." || *c == ".." {
-            return Err("invalid folder component".into());
-        }
-        path.push(c);
-    }
-    Ok(path)
+    futo_notes_core::files::safe_folder_path(base, rel)
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -33,11 +33,12 @@ use futo_notes_core::e2ee::{
     KEY_BYTES,
 };
 use futo_notes_core::files::{
-    file_mtime_ms, now_ms, read_blob_as_base64, set_file_mtime_ms, write_atomic_text,
-    write_base64_as_blob,
+    file_mtime_ms, now_ms, read_blob_as_base64, safe_note_path, safe_relative_file_path,
+    set_file_mtime_ms, write_atomic_text, write_base64_as_blob,
 };
 use futo_notes_core::hash::hash_sha256;
 use futo_notes_core::invariants::is_image_filename;
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -48,6 +49,8 @@ use crate::client::{
 use crate::state::{self, ConnectedState, E2eeObjectMapEntry};
 
 const PULL_CONCURRENCY: usize = 8;
+const APPLY_JOURNAL_FILENAME: &str = ".e2ee-apply-journal.json";
+const APPLY_JOURNAL_VERSION: u8 = 1;
 const PUSH_CONCURRENCY: usize = 8;
 const PROGRESS_COALESCE_MS: i64 = 50;
 
@@ -163,21 +166,25 @@ pub struct NoteFileMeta {
 /// base64-encoded into the note frame at read/encrypt time (see
 /// `read_local_note`) — so a pasted image syncs alongside the `![](…)` that
 /// references it instead of dangling on the device that created it.
-pub fn list_notes_with_meta(base: &Path) -> Vec<NoteFileMeta> {
-    let mut out = Vec::new();
-    if base.exists() {
-        walk(base, base, &mut out);
+pub fn list_notes_with_meta(base: &Path) -> Result<Vec<NoteFileMeta>, String> {
+    if !base.is_dir() {
+        return Err(format!(
+            "vault scan incomplete: notes root is missing or not a directory: {}",
+            base.display()
+        ));
     }
+    let mut out = Vec::new();
+    walk(base, base, &mut out)?;
     out.sort_by(|a, b| b.mtime_ms.cmp(&a.mtime_ms));
-    out
+    Ok(out)
 }
 
-fn walk(base: &Path, dir: &Path, out: &mut Vec<NoteFileMeta>) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
+fn walk(base: &Path, dir: &Path, out: &mut Vec<NoteFileMeta>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("vault scan incomplete at {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("vault scan incomplete while reading {}: {e}", dir.display()))?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
         // Skip hidden files and directories.
@@ -185,21 +192,26 @@ fn walk(base: &Path, dir: &Path, out: &mut Vec<NoteFileMeta>) {
             continue;
         }
         let path = entry.path();
-        let file_type = match entry.file_type() {
-            Ok(t) => t,
-            Err(_) => continue,
-        };
+        let file_type = entry.file_type().map_err(|e| {
+            format!(
+                "vault scan incomplete while inspecting {}: {e}",
+                path.display()
+            )
+        })?;
         if file_type.is_dir() {
-            walk(base, &path, out);
+            walk(base, &path, out)?;
         } else if file_type.is_file() && (name.ends_with(".md") || is_image_filename(&name)) {
-            let rel = match path.strip_prefix(base) {
-                Ok(r) => r.to_string_lossy().replace('\\', "/"),
-                Err(_) => continue,
-            };
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
+            let rel = path
+                .strip_prefix(base)
+                .map_err(|e| format!("vault scan path escaped {}: {e}", base.display()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            let meta = entry.metadata().map_err(|e| {
+                format!(
+                    "vault scan incomplete while reading metadata for {}: {e}",
+                    path.display()
+                )
+            })?;
             out.push(NoteFileMeta {
                 name: rel,
                 mtime_ms: file_mtime_ms(&meta),
@@ -207,11 +219,12 @@ fn walk(base: &Path, dir: &Path, out: &mut Vec<NoteFileMeta>) {
             });
         }
     }
+    Ok(())
 }
 
 // ── Apply to disk (Rule 2: pre_write hook in place of the watcher map) ───
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct V2IncomingUpdate {
     pub filename: String,
     pub content: String,
@@ -219,17 +232,119 @@ pub struct V2IncomingUpdate {
     pub modified_at: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct V2IncomingConflict {
     pub filename: String,
     pub content: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct V2SyncApplyInput {
     pub update: Vec<V2IncomingUpdate>,
     pub delete: Vec<String>,
     pub conflicts: Vec<V2IncomingConflict>,
     pub timestamps: HashMap<String, i64>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyJournal {
+    version: u8,
+    collection_id: String,
+    apply: V2SyncApplyInput,
+    object_map: HashMap<String, E2eeObjectMapEntry>,
+    max_version: u64,
+}
+
+fn apply_journal_path(notes_root: &Path) -> PathBuf {
+    notes_root.join(APPLY_JOURNAL_FILENAME)
+}
+
+fn write_apply_journal(
+    notes_root: &Path,
+    collection_id: &str,
+    apply: &V2SyncApplyInput,
+    object_map: &HashMap<String, E2eeObjectMapEntry>,
+    max_version: u64,
+) -> Result<(), String> {
+    let journal = ApplyJournal {
+        version: APPLY_JOURNAL_VERSION,
+        collection_id: collection_id.to_owned(),
+        apply: apply.clone(),
+        object_map: object_map.clone(),
+        max_version,
+    };
+    let json = serde_json::to_string_pretty(&journal).map_err(|error| error.to_string())?;
+    write_atomic_text(&apply_journal_path(notes_root), &json)
+}
+
+fn remove_apply_journal(notes_root: &Path) -> Result<(), String> {
+    match std::fs::remove_file(apply_journal_path(notes_root)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Replay a crash-interrupted file/state commit before any later inventory or
+/// push. Every operation is idempotent: deletes tolerate missing files and
+/// writes atomically replace the same bytes.
+fn recover_apply_journal(
+    current: &ConnectedState,
+    notes_root: &Path,
+    pre_write: &PreWriteFn,
+) -> Result<ConnectedState, String> {
+    let path = apply_journal_path(notes_root);
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(current.clone()),
+        Err(error) => return Err(format!("failed to read pending sync journal: {error}")),
+    };
+    let journal: ApplyJournal = serde_json::from_str(&raw)
+        .map_err(|error| format!("invalid pending sync journal: {error}"))?;
+    if journal.version != APPLY_JOURNAL_VERSION {
+        return Err(format!("unsupported pending sync journal version {}", journal.version));
+    }
+    if journal.collection_id != current.collection_id {
+        return Err("pending sync journal belongs to a different collection".to_string());
+    }
+
+    apply_delta(notes_root, pre_write, journal.apply)?;
+    state::persist(
+        notes_root,
+        &journal.object_map,
+        journal.max_version,
+        &journal.collection_id,
+    )?;
+    remove_apply_journal(notes_root)?;
+
+    let mut recovered = current.clone();
+    recovered.object_map = journal.object_map;
+    recovered.max_version = journal.max_version;
+    Ok(recovered)
+}
+
+fn commit_apply_and_state(
+    notes_root: &Path,
+    pre_write: &PreWriteFn,
+    apply: V2SyncApplyInput,
+    next: &ConnectedState,
+) -> Result<(), String> {
+    write_apply_journal(
+        notes_root,
+        &next.collection_id,
+        &apply,
+        &next.object_map,
+        next.max_version,
+    )?;
+    apply_delta(notes_root, pre_write, apply)?;
+    state::persist(
+        notes_root,
+        &next.object_map,
+        next.max_version,
+        &next.collection_id,
+    )?;
+    remove_apply_journal(notes_root)
 }
 
 #[derive(Debug)]
@@ -245,24 +360,13 @@ pub struct V2SyncApplyOutput {
 /// extension — either a `.md` note or a recognized image blob
 /// (`is_image_filename`). Returns the validated joined path.
 fn safe_relative_sync_path(base: &Path, rel: &str) -> Result<PathBuf, String> {
-    if rel.is_empty() {
-        return Err("empty path".into());
+    if let Some(note_id) = rel.strip_suffix(".md") {
+        return safe_note_path(base, note_id);
     }
-    let normalized = rel.replace('\\', "/");
-    if normalized.starts_with('/') || normalized.ends_with('/') {
-        return Err("invalid relative path".into());
+    if is_image_filename(rel) {
+        return safe_relative_file_path(base, rel);
     }
-    let mut path = base.to_path_buf();
-    for component in normalized.split('/') {
-        if component.is_empty() || component == "." || component == ".." {
-            return Err("invalid path component".into());
-        }
-        path.push(component);
-    }
-    if !(normalized.ends_with(".md") || is_image_filename(&normalized)) {
-        return Err("path must be a .md note or an image".into());
-    }
-    Ok(path)
+    Err("path must be a .md note or an image".into())
 }
 
 /// Apply a batch of sync writes/deletes/conflict-copies to disk.
@@ -1499,6 +1603,9 @@ pub async fn run_pull(
     progress: &ProgFn,
     pre_write: &PreWriteFn,
 ) -> Result<(SyncSummary, ConnectedState), SyncErrorKind> {
+    let recovered_state = recover_apply_journal(state_cell, notes_root_path, pre_write)
+        .map_err(SyncErrorKind::Io)?;
+    let state_cell = &recovered_state;
     let http = Arc::new(build_client(state_cell)?);
     let vault_key = Arc::new(state_cell.vault_key);
     let server_objects = http
@@ -1667,13 +1774,8 @@ pub async fn run_pull(
         timestamps: HashMap::new(),
     };
 
-    // The apply path writes files atomically + records watcher suppressions
-    // (via pre_write). Runs synchronously; pure disk work.
-    if !apply_input.update.is_empty() || !apply_input.delete.is_empty() {
-        apply_delta(notes_root_path, pre_write, apply_input)?;
-    }
-
-    // Update the working copy's map + max_version, then persist. Issue #11:
+    // Compute the resulting identity state before touching disk so the journal
+    // can describe one replayable file+state transaction. Issue #11:
     // the persisted cursor is capped below the lowest failed change_seq so a
     // failed object is re-listed and retried next pull instead of being
     // silently skipped forever. The cap must WIN over the state's incoming
@@ -1725,7 +1827,7 @@ pub async fn run_pull(
         );
     }
     next.max_version = new_max;
-    state::persist(notes_root_path, &next.object_map, next.max_version, &next.collection_id)
+    commit_apply_and_state(notes_root_path, pre_write, apply_input, &next)
         .map_err(SyncErrorKind::Io)?;
 
     Ok((
@@ -1893,6 +1995,91 @@ async fn read_local_note(notes_root: &Path, filename: &str) -> Result<String, St
     })
     .await
     .map_err(task_join_err)?
+}
+
+/// Repair the pre-journal crash shape: a pulled file exists on disk but its
+/// object-map identity was never checkpointed. This is metadata-only recovery
+/// before push; it never writes remote content over local edits. Exact hashes
+/// fast-path as already synced, while a same-path local edit adopts the remote
+/// identity with cleared fast-path fields so push updates that object via PUT.
+async fn recover_unmapped_identities(
+    http: Arc<E2eeClient>,
+    vault_key: Arc<[u8; KEY_BYTES]>,
+    state_cell: &ConnectedState,
+    notes_root: &Path,
+    local_files: &[NoteFileMeta],
+) -> Result<ConnectedState, SyncErrorKind> {
+    let unmapped: HashMap<String, &NoteFileMeta> = local_files
+        .iter()
+        .filter(|file| !state_cell.object_map.contains_key(&file.name))
+        .map(|file| (collision_key(&file.name), file))
+        .collect();
+    if unmapped.is_empty() {
+        return Ok(state_cell.clone());
+    }
+
+    let mapped_ids: HashSet<&str> = state_cell
+        .object_map
+        .values()
+        .map(|entry| entry.object_id.as_str())
+        .collect();
+    let objects = http
+        .list_objects(&state_cell.collection_id, 0)
+        .await
+        .map_err(SyncErrorKind::collection_http)?;
+    let mut by_key: HashMap<String, Vec<DownloadedNote>> = HashMap::new();
+    for object in objects
+        .into_iter()
+        .filter(|object| !object.deleted && object.blob_key.is_some())
+        .filter(|object| !mapped_ids.contains(object.id.as_str()))
+    {
+        let downloaded = download_and_decrypt(http.clone(), vault_key.clone(), object)
+            .await
+            .map_err(|error| {
+                SyncErrorKind::Io(format!(
+                    "identity recovery could not inspect a server object: {}",
+                    error.message
+                ))
+            })?;
+        let key = collision_key(&downloaded.filename);
+        if unmapped.contains_key(&key) {
+            by_key.entry(key).or_default().push(downloaded);
+        }
+    }
+
+    let mut next = state_cell.clone();
+    for (key, matches) in by_key {
+        if matches.len() != 1 {
+            return Err(SyncErrorKind::Io(format!(
+                "identity recovery found multiple server objects for local path key {key}"
+            )));
+        }
+        let local = unmapped[&key];
+        let remote = &matches[0];
+        let local_content = read_local_note(notes_root, &local.name).await?;
+        let identical = hash_sha256(&local_content) == remote.hash;
+        next.object_map.insert(
+            local.name.clone(),
+            E2eeObjectMapEntry {
+                object_id: remote.object_id.clone(),
+                version: remote.version,
+                blob_key: remote.blob_key.clone(),
+                hash: Some(remote.hash.clone()),
+                mtime_ms: identical.then_some(local.mtime_ms),
+                size_bytes: identical.then_some(local.size_bytes),
+            },
+        );
+    }
+    if next.object_map != state_cell.object_map {
+        state::persist(
+            notes_root,
+            &next.object_map,
+            next.max_version,
+            &next.collection_id,
+        )
+        .map_err(SyncErrorKind::Io)?;
+    }
+    Ok(next)
 }
 
 async fn encrypt_note(
@@ -2285,18 +2472,16 @@ pub async fn run_push(
     progress: &ProgFn,
     pre_write: &PreWriteFn,
 ) -> Result<(SyncSummary, ConnectedState), SyncErrorKind> {
+    let recovered_state = recover_apply_journal(state_cell, notes_root_path, pre_write)
+        .map_err(SyncErrorKind::Io)?;
+    let state_cell = &recovered_state;
     let http = Arc::new(build_client(state_cell)?);
     let vault_key = Arc::new(state_cell.vault_key);
-
-    // Owned working copy we mutate + persist (Rule 3). Mirrors the desktop's
-    // `SyncState` cell; we `state::persist(&next.object_map, …)` at exactly the
-    // points the desktop called `state.persist`.
-    let mut next = state_cell.clone();
 
     let root_for_walk = notes_root_path.to_path_buf();
     let local_files = tokio::task::spawn_blocking(move || list_notes_with_meta(&root_for_walk))
         .await
-        .map_err(task_join_err)?;
+        .map_err(task_join_err)??;
     // Keep only syncable rows — `.md` notes and image blobs — just in case
     // (`list_notes_with_meta` already filters, but defense-in-depth keeps push
     // logic local).
@@ -2304,6 +2489,18 @@ pub async fn run_push(
         .into_iter()
         .filter(|f| f.name.ends_with(".md") || is_image_filename(&f.name))
         .collect();
+
+    let identity_recovered_state = recover_unmapped_identities(
+        http.clone(),
+        vault_key.clone(),
+        state_cell,
+        notes_root_path,
+        &local_files,
+    )
+    .await?;
+    let state_cell = &identity_recovered_state;
+    // Owned working copy we mutate + persist (Rule 3).
+    let mut next = state_cell.clone();
 
     // Detect 1-to-1 local renames before planning. Rewrites a working
     // copy of the object_map so a "delete grocery + create Lists/grocery"
@@ -2321,6 +2518,12 @@ pub async fn run_push(
     let local_move_sources: HashSet<String> = local_move_pairings.keys().cloned().collect();
 
     let plan = plan_push_with_moves(&local_files, &effective_map, &local_move_sources);
+    if !plan.deletes.is_empty() && plan.deletes.len() >= 25 {
+        eprintln!(
+            "[e2ee] complete vault scan plans {} deletes; proceeding because the scan was complete",
+            plan.deletes.len()
+        );
+    }
 
     // Build the namespace of filenames a conflict-copy must not collide
     // with: union of on-disk + map. Computed once up front; passed to
@@ -2735,19 +2938,14 @@ pub async fn run_push(
         }
     }
 
-    // Apply file writes + deletes + mtime stamps in one batched call.
-    if !updates.is_empty() || !deletes_to_apply.is_empty() || !conflict_writes.is_empty() || !timestamps.is_empty()
-    {
-        let apply_input = V2SyncApplyInput {
-            update: updates,
-            delete: deletes_to_apply.iter().cloned().collect(),
-            conflicts: conflict_writes,
-            timestamps,
-        };
-        apply_delta(notes_root_path, pre_write, apply_input)?;
-    }
+    let apply_input = V2SyncApplyInput {
+        update: updates,
+        delete: deletes_to_apply.iter().cloned().collect(),
+        conflicts: conflict_writes,
+        timestamps,
+    };
 
-    // Update the working-copy map + max version, then persist.
+    // Compute state first, then journal + atomically replay the file/state pair.
     let new_max = new_max_version;
     for filename in &removes {
         next.object_map.remove(filename);
@@ -2756,7 +2954,7 @@ pub async fn run_push(
         next.object_map.insert(filename.clone(), entry.clone());
     }
     next.max_version = next.max_version.max(new_max);
-    state::persist(notes_root_path, &next.object_map, next.max_version, &next.collection_id)
+    commit_apply_and_state(notes_root_path, pre_write, apply_input, &next)
         .map_err(SyncErrorKind::Io)?;
 
     Ok((
@@ -2963,13 +3161,11 @@ async fn delete_synced_filename(
         conflicts: Vec::new(),
         timestamps: HashMap::new(),
     };
-    apply_delta(notes_root_path, pre_write, apply_input)?;
-
     state.object_map.remove(filename);
     if change_seq > state.max_version {
         state.max_version = change_seq;
     }
-    state::persist(notes_root_path, &state.object_map, state.max_version, &state.collection_id)
+    commit_apply_and_state(notes_root_path, pre_write, apply_input, state)
         .map_err(SyncErrorKind::Io)?;
     Ok(DeleteSyncedOutcome::Deleted)
 }
@@ -3119,7 +3315,7 @@ async fn reconcile_empty_map(
     let root_for_walk = notes_root_path.to_path_buf();
     let local_files = tokio::task::spawn_blocking(move || list_notes_with_meta(&root_for_walk))
         .await
-        .map_err(task_join_err)?;
+        .map_err(task_join_err)??;
     let local_by_name: HashMap<String, (i64, u64)> = local_files
         .iter()
         .filter(|f| f.name.ends_with(".md") || is_image_filename(&f.name))
@@ -3410,18 +3606,12 @@ async fn reconcile_empty_map(
         }
     }
 
-    // Apply file writes for remote-only adoptions — plus mtime corrections
-    // for identical-content matches — via the shared apply path so watcher
-    // suppressions are recorded.
-    if !updates.is_empty() || !timestamps.is_empty() || !deletes.is_empty() {
-        let apply_input = V2SyncApplyInput {
-            update: updates,
-            delete: deletes,
-            conflicts: Vec::new(),
-            timestamps,
-        };
-        apply_delta(notes_root_path, pre_write, apply_input)?;
-    }
+    let apply_input = V2SyncApplyInput {
+        update: updates,
+        delete: deletes,
+        conflicts: Vec::new(),
+        timestamps,
+    };
 
     // Populate the map and advance max_version, then persist. Issue #11:
     // capped below the lowest failed change_seq — reconcile's max is computed
@@ -3438,7 +3628,7 @@ async fn reconcile_empty_map(
     next.max_version = next
         .max_version
         .max(cap_cursor(new_max_version, &failed_downloads));
-    state::persist(notes_root_path, &next.object_map, next.max_version, &next.collection_id)
+    commit_apply_and_state(notes_root_path, pre_write, apply_input, &next)
         .map_err(SyncErrorKind::Io)?;
 
     // The reconcile consumed the ancestry — drop it so it can't linger for
@@ -3477,6 +3667,9 @@ pub async fn run_sync(
     progress: &ProgFn,
     pre_write: &PreWriteFn,
 ) -> Result<(SyncSummary, ConnectedState), SyncErrorKind> {
+    let recovered_state = recover_apply_journal(state_cell, notes_root_path, pre_write)
+        .map_err(SyncErrorKind::Io)?;
+    let state_cell = &recovered_state;
     // First-connect / post-disconnect reconcile: if the object_map is
     // empty AND max_version is 0, run a pre-pass that matches existing
     // server data against the local vault before any push runs. Without
@@ -4539,6 +4732,10 @@ mod tests {
         assert!(safe_relative_sync_path(base, "Specs/pic.JPEG").is_ok());
         assert!(safe_relative_sync_path(base, "../evil.png").is_err());
         assert!(safe_relative_sync_path(base, "secrets.txt").is_err());
+        assert!(safe_relative_sync_path(base, "CON.md").is_err());
+        assert!(safe_relative_sync_path(base, "AUX.txt.md").is_err());
+        assert!(safe_relative_sync_path(base, "trailing .md").is_err());
+        assert!(safe_relative_sync_path(base, &format!("{}.md", "😀".repeat(64))).is_err());
     }
 
     #[test]
@@ -4555,6 +4752,7 @@ mod tests {
         std::fs::write(root.join(".git/c.md"), "hidden").unwrap();
 
         let names: HashSet<String> = list_notes_with_meta(&root)
+            .unwrap()
             .into_iter()
             .map(|f| f.name)
             .collect();
@@ -4565,6 +4763,19 @@ mod tests {
         assert!(!names.iter().any(|n| n.contains(".git")));
         assert_eq!(names.len(), 3);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn list_notes_rejects_missing_and_unreadable_roots() {
+        let missing = temp_root();
+        std::fs::remove_dir_all(&missing).unwrap();
+        assert!(list_notes_with_meta(&missing).is_err());
+
+        let not_a_directory = temp_root();
+        std::fs::remove_dir_all(&not_a_directory).unwrap();
+        std::fs::write(&not_a_directory, "not a vault directory").unwrap();
+        assert!(list_notes_with_meta(&not_a_directory).is_err());
+        std::fs::remove_file(&not_a_directory).ok();
     }
 
     /// End-to-end I/O round-trip proving an image blob survives the sync
@@ -4649,6 +4860,58 @@ mod tests {
         // Empty parent dir got pruned.
         assert!(!root.join("Specs").exists());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn pending_apply_journal_recovers_files_and_identity_idempotently() {
+        let root = temp_root();
+        let current = ConnectedState {
+            base_url: "http://127.0.0.1".into(),
+            token: "token".into(),
+            user_id: "user".into(),
+            collection_id: "collection".into(),
+            vault_key: [7; 32],
+            object_map: HashMap::new(),
+            max_version: 0,
+            oversize_skip: HashMap::new(),
+        };
+        let mut next_map = HashMap::new();
+        next_map.insert(
+            "recovered.md".into(),
+            E2eeObjectMapEntry {
+                object_id: "object-1".into(),
+                version: 3,
+                blob_key: "blob-1".into(),
+                hash: Some(hash_sha256("recovered body")),
+                mtime_ms: Some(1234),
+                size_bytes: Some(14),
+            },
+        );
+        let apply = V2SyncApplyInput {
+            update: vec![V2IncomingUpdate {
+                filename: "recovered.md".into(),
+                content: "recovered body".into(),
+                hash: hash_sha256("recovered body"),
+                modified_at: 1234,
+            }],
+            delete: Vec::new(),
+            conflicts: Vec::new(),
+            timestamps: HashMap::new(),
+        };
+
+        write_apply_journal(&root, "collection", &apply, &next_map, 3).unwrap();
+        // Simulate a kill after file application but before state persist.
+        apply_delta(&root, &*no_pre_write(), apply).unwrap();
+
+        let recovered = recover_apply_journal(&current, &root, &*no_pre_write()).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("recovered.md")).unwrap(), "recovered body");
+        assert_eq!(recovered.object_map["recovered.md"].object_id, "object-1");
+        assert_eq!(recovered.max_version, 3);
+        assert!(!apply_journal_path(&root).exists());
+
+        let again = recover_apply_journal(&recovered, &root, &*no_pre_write()).unwrap();
+        assert_eq!(again.object_map, recovered.object_map);
+        std::fs::remove_dir_all(root).ok();
     }
 
     #[test]

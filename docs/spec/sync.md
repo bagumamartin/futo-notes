@@ -378,6 +378,23 @@ client uploads opaque encrypted blobs — note content is encrypted before uploa
   `SyncClient::sync_now` + live `pull`/`push` closures, both calling
   `orchestrator::run_sync`; regression test
   `f1_native_sync_is_push_first_no_silent_overwrite`
+- **An incomplete local inventory can never infer deletes.** Missing/non-directory
+  vault roots and any failed directory-entry, file-type, or metadata read abort
+  the push before rename/tombstone planning. A complete intentionally empty
+  scan remains authoritative and can propagate intentional deletions. →
+  futo-notes-sync `list_notes_with_meta`, regression
+  `list_notes_rejects_missing_and_unreadable_roots`
+- **File application and sync identity state are crash-consistent.** Before a
+  pull/reconcile/conflict-restore batch touches disk, the client atomically
+  writes `.e2ee-apply-journal.json` containing the idempotent operations and
+  resulting object map/cursor. Startup/next sync replays it before reconcile,
+  inventory, or push, persists state, then removes the journal. Legacy
+  file-present/map-missing residue adopts the matching server object identity
+  before push, so it cannot POST a duplicate. Push-first ordering is unchanged:
+  recovery is local replay/identity repair, not a pull overwrite. →
+  futo-notes-sync `write_apply_journal`, `recover_apply_journal`,
+  `recover_unmapped_identities`; regression
+  `pending_apply_journal_recovers_files_and_identity_idempotently`
 - **A pure case-only / NFC-vs-NFD rename keeps its requested form.** Renaming
   `note` → `Note` (or a composed↔decomposed accent) on a
   case/normalization-insensitive filesystem (default APFS on macOS/iOS, NTFS)
@@ -506,6 +523,12 @@ client uploads opaque encrypted blobs — note content is encrypted before uploa
   clobbering the remote edit (observed 2026-06-04). → NoteEditorView.swift
   (`onReceive(store.$notes)`), NoteEditorScreen.kt (`snapshotFlow
   { store.notes }`)
+- On native foreground/start, the vault is rescanned **before** the live stream
+  resumes. A clean external Files-app edit is adopted; a dirty draft is parked
+  as a conflict copy before disk wins; an external delete/read failure remains
+  visible and never recreates or empties the note. Both shells use the same
+  four-way clean/keep/converged/conflict transition. → FutoNotesApp scenePhase,
+  MainActivity `onStart`, `ExternalEditTransition`
 - The desktop adopt works for **every consecutive** remote edit, not just the
   first. The adopt's own programmatic `setEditorContent` echoes back through
   the editor's rAF-coalesced `onchange` one frame later — after the
@@ -519,6 +542,10 @@ client uploads opaque encrypted blobs — note content is encrypted before uploa
   live-doc read) so a keystroke whose rAF delivery is still in flight can
   never be clobbered by the adopt. → noteSession `isEditorChangeEcho`,
   syncManager `handleSyncComplete`
+- A desktop adopt deferred while CodeMirror is focused carries the editor edit
+  generation. If a later local edit/save occurs before blur, reconciliation
+  re-reads disk and never applies the stale cached snapshot. → syncManager
+  `pendingExternalAdopt` / `reconcilePendingExternalAdopt`
 
 - The native clean-adopt **preserves the caret/selection and scroll**: the
   shells push remote content through the embed's `applyExternalContent`

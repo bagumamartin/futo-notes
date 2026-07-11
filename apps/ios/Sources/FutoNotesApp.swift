@@ -65,7 +65,10 @@ struct FutoNotesApp: App {
         .onChange(of: scenePhase) { _, newPhase in
             switch newPhase {
             case .active:
-                sync.resumeLiveAsync()
+                Task {
+                    await store.reloadFromDisk()
+                    sync.resumeLiveAsync()
+                }
             case .inactive:
                 // Flush the open editor's pending edit at the FIRST leave-active
                 // signal — an edit caught inside the 400 ms autosave debounce

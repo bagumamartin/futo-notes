@@ -174,9 +174,22 @@ pub fn resolve_wikilink(target: &str, all_ids: &[String]) -> Option<String> {
     if all_ids.iter().any(|id| id == target) {
         return Some(target.to_string());
     }
+    let canonical_target = futo_notes_core::sync::collision_key(target);
+    let canonical_full: Vec<&String> = all_ids
+        .iter()
+        .filter(|id| futo_notes_core::sync::collision_key(id) == canonical_target)
+        .collect();
+    if canonical_full.len() == 1 {
+        return Some(canonical_full[0].clone());
+    }
+    if canonical_full.len() > 1 {
+        return None;
+    }
     // Bare filename: target has no `/`. Find candidates whose leaf matches.
     if !target.contains('/') {
-        let mut candidates = all_ids.iter().filter(|id| note_id_leaf(id) == target);
+        let mut candidates = all_ids.iter().filter(|id| {
+            futo_notes_core::sync::collision_key(note_id_leaf(id)) == canonical_target
+        });
         let first = candidates.next()?;
         if candidates.next().is_none() {
             return Some(first.clone());
@@ -193,7 +206,8 @@ pub fn resolve_wikilink(target: &str, all_ids: &[String]) -> Option<String> {
         if id_parts.len() < target_parts.len() {
             continue;
         }
-        if id_parts[id_parts.len() - target_parts.len()..] == *target_parts.as_slice() {
+        let suffix = id_parts[id_parts.len() - target_parts.len()..].join("/");
+        if futo_notes_core::sync::collision_key(&suffix) == canonical_target {
             found = Some(id);
             count += 1;
         }
@@ -275,7 +289,14 @@ pub fn relink_note_references(
         // time the scan sees the note at whichever id currently exists on
         // disk (post-rename callers see `new_id`), so reading/writing
         // `note.id` always hits the file that exists.
-        let body = crate::crud::read_note(notes_root, &note.id);
+        let body = match crate::crud::read_note(notes_root, &note.id) {
+            Ok(Some(body)) => body,
+            Ok(None) => continue,
+            Err(e) => {
+                eprintln!("[wikilink-rewrite] failed to read {}: {e}", note.id);
+                continue;
+            }
+        };
         // Cheap pre-filter: no `[[` means no wikilinks, skip the rewrite.
         if !body.contains("[[") {
             continue;

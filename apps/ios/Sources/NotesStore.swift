@@ -1,5 +1,5 @@
-import Foundation
 import Combine
+import Foundation
 
 /// Off-main owner of the Rust `NoteStore` (UniFFI) handle. ALL filesystem I/O
 /// (scan/read/write/CRUD/folder ops) runs on this actor's executor, NEVER on
@@ -34,7 +34,7 @@ actor NoteVault {
         (core.scanNotes(), core.scanFolders())
     }
 
-    func read(_ id: String) -> String { core.read(id: id) }
+    func read(_ id: String) throws -> String? { try core.read(id: id) }
     func exists(_ id: String) -> Bool { core.exists(id: id) }
 
     /// Write content, returning the up-to-date preview/tags for an in-place row
@@ -121,6 +121,10 @@ final class NotesStore: ObservableObject {
     /// loading" apart from "genuinely empty".)
     @Published private(set) var hasBootstrapped: Bool = false
 
+    /// Persistent, user-visible storage failure. A failed read/write stays
+    /// visible until a later successful storage operation or explicit retry.
+    @Published private(set) var storageError: String?
+
     /// The notes root, created on first vault access (NOT in init — init must
     /// not touch disk).
     let notesRoot: URL
@@ -149,6 +153,10 @@ final class NotesStore: ObservableObject {
     /// `nil` when clean / closed.
     func setPendingDraft(_ draft: (id: String, content: String)?) {
         pendingDraft = draft
+    }
+
+    func reportStorageError(_ message: String) {
+        storageError = message
     }
 
     /// Flush the open editor's pending draft to disk if it has unsaved edits.
@@ -213,11 +221,16 @@ final class NotesStore: ObservableObject {
     // MARK: - Scan / reload (delegates to the off-main vault)
 
     func reload() {
-        Task {
-            let (metas, folders) = await vault.scan()
-            self.notes = metas.map(Self.item(from:))
-            self.folders = folders
-        }
+        Task { await reloadFromDisk() }
+    }
+
+    /// Awaitable foreground reconciliation: publish the external filesystem
+    /// snapshot before live sync resumes, so the open editor can adopt/park it
+    /// before any autosave or remote cycle acts on stale state.
+    func reloadFromDisk() async {
+        let (metas, folders) = await vault.scan()
+        self.notes = metas.map(Self.item(from:))
+        self.folders = folders
     }
 
     /// Resort the existing in-memory `notes` by most-recently-modified first,
@@ -252,15 +265,25 @@ final class NotesStore: ObservableObject {
 
     // MARK: - CRUD (delegates to the off-main vault)
 
-    /// Read a note's content off-main. Returns "" if missing.
-    func read(_ id: String) async -> String { await vault.read(id) }
+    /// Read a note's content off-main. Missing (`nil`), empty (`""`), and an
+    /// unreadable note (thrown error) are intentionally distinct outcomes.
+    func read(_ id: String) async throws -> String? {
+        do {
+            let content = try await vault.read(id)
+            storageError = nil
+            return content
+        } catch {
+            storageError = "Couldn’t read \(id). Your draft was not changed."
+            throw error
+        }
+    }
 
     /// Whether a note file currently exists on disk (off-main).
     func exists(_ id: String) async -> Bool { await vault.exists(id) }
 
     /// Write a note's content. `await`able so the editor can flush a pending
     /// save (on rename / background) and KNOW it landed before the file moves.
-    func write(_ id: String, content: String) async {
+    func write(_ id: String, content: String) async throws {
         do {
             let (preview, richPreview, tags) = try await vault.write(id, content: content)
             // Update the in-memory note in place instead of a full rescan +
@@ -286,8 +309,10 @@ final class NotesStore: ObservableObject {
             }
             search.noteChanged(id)
             onLocalChange?()
+            storageError = nil
         } catch {
-            print("write failed for \(id): \(error)")
+            storageError = "Couldn’t save \(id). Your draft is still pending."
+            throw error
         }
     }
 
@@ -339,10 +364,23 @@ final class NotesStore: ObservableObject {
     /// returns immediately. Re-checks existence inside the task so a note
     /// deleted while open is never resurrected. Mirrors Android's
     /// `NotesStore.flushAsync` (NoteEditorScreen.kt onDispose / onStop).
-    func flushAsync(_ id: String, content: String) {
+    @discardableResult
+    func flushAsync(_ id: String, content: String) -> Task<Void, Never> {
         Task {
-            guard await vault.exists(id) else { return }
-            await write(id, content: content)
+            guard await vault.exists(id) else {
+                storageError =
+                    "Couldn’t save \(id) because the file is missing. Your draft is still pending."
+                return
+            }
+            do {
+                try await write(id, content: content)
+                if pendingDraft?.id == id && pendingDraft?.content == content {
+                    pendingDraft = nil
+                }
+            } catch {
+                // `write` published the persistent failure. Keep pendingDraft
+                // intact so foreground/background retry paths retain the text.
+            }
         }
     }
 

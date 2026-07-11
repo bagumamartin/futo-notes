@@ -10,8 +10,8 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use futo_notes_core::files::{
-    file_mtime_ms, get_unique_note_id, rename_through_temp, safe_note_path, sanitize_title,
-    write_atomic_text,
+    file_mtime_ms, get_unique_note_id, rename_through_temp, safe_folder_path, safe_note_path,
+    sanitize_title, write_atomic_text,
 };
 use futo_notes_core::sync::collides_but_differs;
 use rayon::prelude::*;
@@ -405,12 +405,15 @@ fn collect_dirs(base: &Path, dir: &Path, out: &mut Vec<String>) {
 
 // ── CRUD ─────────────────────────────────────────────────────────────────
 
-/// Read a note's content. Returns `""` for a missing/unreadable note
-/// (matches the Swift `?? ""`).
-pub fn read_note(base: &Path, id: &str) -> String {
-    match safe_note_path(base, id) {
-        Ok(path) => std::fs::read_to_string(path).unwrap_or_default(),
-        Err(_) => String::new(),
+/// Read a note's content without collapsing missing or unreadable files into an
+/// empty note. `Ok(None)` means the file does not exist; every other path or I/O
+/// failure is returned to the caller so it cannot be mistaken for user content.
+pub fn read_note(base: &Path, id: &str) -> Result<Option<String>, String> {
+    let path = safe_note_path(base, id)?;
+    match std::fs::read_to_string(&path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{e} (reading {})", path.display())),
     }
 }
 
@@ -612,10 +615,7 @@ pub fn delete_folder_move_up(base: &Path, folder: &str) -> Result<u32, String> {
             return Err("invalid folder path".to_string());
         }
     }
-    let mut abs = base.to_path_buf();
-    for component in folder.split('/') {
-        abs.push(component);
-    }
+    let abs = safe_folder_path(base, folder)?;
     if !abs.exists() {
         return Ok(0);
     }
@@ -669,11 +669,7 @@ pub fn create_folder(base: &Path, path: &str) -> Result<String, String> {
     if clean.is_empty() {
         return Ok(String::new());
     }
-    // Each component is already sanitized; build the path safely.
-    let mut abs = base.to_path_buf();
-    for component in clean.split('/') {
-        abs.push(component);
-    }
+    let abs = safe_folder_path(base, &clean)?;
     std::fs::create_dir_all(&abs).map_err(|e| e.to_string())?;
     Ok(clean)
 }
@@ -693,17 +689,7 @@ pub fn delete_folder(base: &Path, path: &str) -> Result<(), String> {
     if clean.is_empty() {
         return Err("refusing to delete the notes root".to_string());
     }
-    // `sanitize_folder_path` preserves dots, so a literal `.`/`..` segment could
-    // survive — and `PathBuf::starts_with` is purely lexical (it would accept
-    // `base/..`). Reject traversal explicitly before building the path. This is
-    // a destructive, recursive op, so be conservative.
-    if clean.split('/').any(|c| c == "." || c == "..") {
-        return Err("path traversal blocked".to_string());
-    }
-    let mut abs = base.to_path_buf();
-    for component in clean.split('/') {
-        abs.push(component);
-    }
+    let abs = safe_folder_path(base, &clean)?;
     match std::fs::remove_dir_all(&abs) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

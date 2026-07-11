@@ -181,8 +181,10 @@ confirmation, not surfaced as a per-folder count. → NoteListView.swift
 - **The native title fields detect and reject illegal titles, matching desktop.**
   A forbidden filesystem char (`< > : " / \ | ? *` or a control char) is stripped
   in place as you type, with a transient (~2 s) warning "That character can't be
-  used in a note title"; a leading/trailing dot or a >200-char title shows a
-  persistent warning and blocks the rename; a title that duplicates another note
+  used in a note title"; a leading dot, trailing dot/space, Windows device name,
+  >200-UTF-16-unit title, or title whose UTF-8 bytes plus `.md` exceed the
+  portable 255-byte component budget shows a persistent warning and blocks the
+  rename; a title that duplicates another note
   in the same folder shows "A note with this name already exists" and blocks the
   rename; an empty title is left un-renamed. The rules + messages come from the
   shared `validate_title` exposed over FFI (futo-notes-ffi) — the same

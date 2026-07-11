@@ -61,12 +61,11 @@ describe('ensureSafeNoteId', () => {
     expect(() => ensureSafeNoteId('hello world')).not.toThrow();
     expect(() => ensureSafeNoteId('my-note')).not.toThrow();
     expect(() => ensureSafeNoteId('cafe\u0301')).not.toThrow(); // café with combining accent
-    expect(() => ensureSafeNoteId('.hidden')).not.toThrow();
   });
 
-  it('accepts whitespace-only IDs (Rust behavior)', () => {
-    expect(() => ensureSafeNoteId('   ')).not.toThrow();
-    expect(() => ensureSafeNoteId(' ')).not.toThrow();
+  it('rejects whitespace-only IDs', () => {
+    expect(() => ensureSafeNoteId('   ')).toThrow('invalid note id');
+    expect(() => ensureSafeNoteId(' ')).toThrow('invalid note id');
   });
 
   it('accepts unicode and emoji', () => {
@@ -75,9 +74,10 @@ describe('ensureSafeNoteId', () => {
     expect(() => ensureSafeNoteId('\u65E5\u672C\u8A9E\u30CE\u30FC\u30C8')).not.toThrow(); // 日本語ノート
   });
 
-  it('allows leading/trailing dots (unlike title validation)', () => {
-    expect(() => ensureSafeNoteId('trailing.')).not.toThrow();
-    expect(() => ensureSafeNoteId('...dots')).not.toThrow();
+  it('rejects hidden and trailing-dot components', () => {
+    expect(() => ensureSafeNoteId('trailing.')).toThrow('invalid note id');
+    expect(() => ensureSafeNoteId('...dots')).toThrow('invalid note id');
+    expect(() => ensureSafeNoteId('.hidden')).toThrow('invalid note id');
   });
 
   // Adversarial inputs matching Rust tests

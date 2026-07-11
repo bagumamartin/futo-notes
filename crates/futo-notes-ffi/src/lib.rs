@@ -107,9 +107,10 @@ impl NoteStore {
         model::scan_folders(&self.root)
     }
 
-    /// Read a note's content (`""` if missing).
-    pub fn read(&self, id: String) -> String {
-        model::read_note(&self.root, &id)
+    /// Read a note's content. `None` means missing; unreadable notes throw a
+    /// `NoteError` so native shells cannot display an I/O failure as empty text.
+    pub fn read(&self, id: String) -> Result<Option<String>, NoteError> {
+        model::read_note(&self.root, &id).map_err(NoteError::Io)
     }
 
     /// Whether a note exists on disk.

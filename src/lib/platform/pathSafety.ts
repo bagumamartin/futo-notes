@@ -11,7 +11,7 @@
  * the move to path-as-ID. Each component is validated as a filename.
  */
 
-import { MAX_FOLDER_DEPTH } from '$lib/rules';
+import { MAX_FOLDER_DEPTH, validateTitle } from '$lib/rules';
 
 const CONTROL_CHARS =
   Array.from({ length: 32 }, (_, i) => String.fromCharCode(i)).join('') + String.fromCharCode(127);
@@ -24,7 +24,7 @@ function componentInvalid(component: string): boolean {
   if (component === '' || component === '.' || component === '..') {
     return true;
   }
-  return FORBIDDEN_COMPONENT_TEST.test(component);
+  return FORBIDDEN_COMPONENT_TEST.test(component) || validateTitle(component).length > 0;
 }
 
 /**

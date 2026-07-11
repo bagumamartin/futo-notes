@@ -22,6 +22,7 @@ import type {
   FolderEntry,
   NotePreviewMeta,
 } from './types';
+import { NoteNotFoundError } from './types';
 import { noteParentDir, safeAppdataPath } from './pathSafety';
 import { writeAtomicText } from './atomicWrite';
 import type { AtomicWriteFS } from './atomicWrite';
@@ -267,10 +268,12 @@ export const tauriFS: PlatformFS = {
   },
 
   async readNote(id: string): Promise<string> {
-    // Rust command over futo-notes-model::read_note (missing = ""). The
+    // Rust command over futo-notes-model::read_note. The
     // command does notes_root() → create_dir_all itself, so this no longer
     // hits the iOS cold-sandbox plugin-fs hang class (no withTimeout needed).
-    return invoke<string>('notes_read', { id });
+    const content = await invoke<string | null>('notes_read', { id });
+    if (content === null) throw new NoteNotFoundError(id);
+    return content;
   },
 
   async writeNote(id: string, content: string, modifiedAtMs?: number): Promise<number> {

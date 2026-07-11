@@ -20,6 +20,9 @@ export const FORBIDDEN_CHARS_DISPLAY = '< > : " / \\ | ? *';
 /** Maximum title length (characters, before .md extension). */
 export const MAX_TITLE_LENGTH = 200;
 
+/** Portable component byte ceiling; note titles reserve `.md` (3 bytes). */
+export const MAX_PATH_COMPONENT_BYTES = 255;
+
 /** Fallback title when input is empty or all-invalid. */
 export const FALLBACK_TITLE = 'Untitled';
 
@@ -120,17 +123,27 @@ export function validateTitle(title: string): FilenameIssue[] {
     });
   }
 
-  if (/\.$/.test(title)) {
+  if (/[. ]$/.test(title)) {
     issues.push({
       kind: 'trailing_dots',
-      message: 'Title cannot end with a dot',
+      message: 'Title cannot end with a dot or space',
     });
   }
 
-  if (title.length > MAX_TITLE_LENGTH) {
+  if (
+    title.length > MAX_TITLE_LENGTH ||
+    new TextEncoder().encode(title).length + '.md'.length > MAX_PATH_COMPONENT_BYTES
+  ) {
     issues.push({
       kind: 'too_long',
       message: `Title cannot exceed ${MAX_TITLE_LENGTH} characters`,
+    });
+  }
+
+  if (isWindowsReservedName(title)) {
+    issues.push({
+      kind: 'reserved_name',
+      message: `"${title}" is reserved on Windows and cannot be used as a note title`,
     });
   }
 
@@ -152,14 +165,14 @@ export function isValidTitle(title: string): boolean {
  * depth) that this single-name check does not have.
  */
 export function validateFolderName(name: string): FilenameIssue[] {
-  const issues = validateTitle(name);
-  if (isWindowsReservedName(name)) {
-    issues.push({
-      kind: 'reserved_name',
-      message: `"${name}" is reserved on Windows and cannot be used as a folder name`,
-    });
-  }
-  return issues;
+  return validateTitle(name).map((issue) =>
+    issue.kind === 'reserved_name'
+      ? {
+          ...issue,
+          message: `"${name}" is reserved on Windows and cannot be used as a folder name`,
+        }
+      : issue,
+  );
 }
 
 /** Convenience: returns true if the folder name has no validation issues. */
@@ -178,9 +191,9 @@ export function hasCaseInsensitiveSiblingCollision(
   name: string,
   siblings: Iterable<string>,
 ): boolean {
-  const lower = name.toLowerCase();
+  const lower = name.normalize('NFC').toLowerCase();
   for (const sibling of siblings) {
-    if (sibling.toLowerCase() === lower) return true;
+    if (sibling.normalize('NFC').toLowerCase() === lower) return true;
   }
   return false;
 }
