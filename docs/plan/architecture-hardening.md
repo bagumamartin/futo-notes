@@ -460,10 +460,12 @@ registry size stable or shrinking after P1.
   (F13, F19's iOS test target, iOS halves of QA) is BLOCKED(needs-macOS)
   until a Mac host (local or fleet) is in the loop. Android + desktop +
   Rust verify fine here.
-- Base all code packets on `refactor-desktop-rust` (not main) while that
-  branch is the active integration target — it carries the adapter reorg
-  AND newer Android editor fixes (8cfed4a); branching off main risks
-  editing stale files.
+- Integration target is **main** again as of `e730aa8` (refactor-desktop-rust
+  merged 2026-07-10) + follow-ups (`618c67a`, incl. a mobile-era cleanup that
+  changed the justfile's build-android-native). Base new packets on main.
+  PKT-1/PKT-9 branches are based on `e2bac3b` (pre-merge refactor state,
+  contained in main's history) — expect small conflicts at merge time with
+  the post-merge cleanup commits.
 
 ### Branch / worktree policy
 - Docs branch = tracking only. Never put code on it.
@@ -494,7 +496,7 @@ Statuses: READY / IN_PROGRESS / BLOCKED(reason) / REVIEW / DONE / FAILED(notes).
 |---|---|---|---|---|---|
 | PKT-0 | Re-baseline every F1–F31 citation against `refactor-desktop-rust`; classify; update doc | Sonnet (read-only) | DONE | (docs branch) | 2026-07-10 @ `e2bac3b` → §1.5. F1–F9 all live; F12 split (auto-focus fixed by 8cfed4a, slash-menu not); F10/F21 partially helped by reorg; F22 worse (3 Rust copies); F27 stronger (packages/shared fully dead; images.ts/tauri.ts grew own image sets) |
 | PKT-1 | **Pilot**: F5 Android lifecycle flush — full pipeline shakedown (Opus fixer → 3-reviewer gate → adjudication) | Opus | FIX PASS IN_PROGRESS — all 3 reviewers done (A: 1 Crit/1 High/2 Med; B: 2 P1 refinements = compare-and-clear semantics; C adversarial: durability overclaim + pre-existing TOCTOU → PKT-12). **Approved consolidated fix set (D1):** (1) compare-and-clear on debounced-save completion, (2) clear in clean-adopt branch, (3) re-clear after conflict-adopt, (4) id-guarded onDispose clear, (5) rename/move unconditional clears → compare-and-clear of captured flushed draft, (6) spec wording → "best-effort flush" (no durability overclaim) + JUnit clearIf coverage | `fix/android-lifecycle-flush` | worktree `../futo-notes-fix-f5` off refactor-desktop-rust. **Reviewer-A punch list (validated by orchestrator):** CRITICAL R1 — stale pending draft clobbers adopted remote content: draft is not cleared (a) when the 400 ms debounced save completes (`NoteEditorScreen.kt:475-482`) nor (b) in the clean-adopt live-pull branch (`:203-209`); background flush then rewrites pre-adopt content over the peer's edit and pushes it fleet-wide. Confirmed; **same gap is PRE-EXISTING in production iOS** (`NoteEditorView.swift:384-391` + `scheduleSave`) → iOS sibling added to PKT-10. HIGH R2 — AnimatedContent screen-overlap (220 ms) lets old screen's `onDispose` `setPendingDraft(null)` wipe the NEW screen's just-published draft (global single-slot register, no ownership guard — unlike EditorHost's generation token). MEDIUM R3 — conflict-adopt branch clears the draft, then awaits two IO calls; a mid-window keystroke republishes and is never re-cleared after adopt. MEDIUM R4 (mostly pre-existing) — rename/move blocks double-read `content` around a suspending write and then unconditionally null the draft, closing the flush net for a mid-write keystroke; root is the pre-F5 double-read → deferred to derivation follow-up. STRUCTURAL R5 — register is hand-synced shadow state at 7 call sites + duplicates onDispose's on-demand dirty computation; class fix = snapshotFlow-derived register (kills R1-R4 by construction) — recorded as follow-up for BOTH platforms, not pilot scope. Proposed fix-now (Android, this PR): clear-on-save-completion + clear-in-clean-adopt + re-clear-after-conflict-adopt + id-guarded onDispose clear, with JUnit extensions. NOTE: clear-on-save diverges from current iOS semantics — iOS should adopt the FIXED semantics in PKT-10, not keep bug parity |
-| PKT-2 | F1 + F3 + F9 orchestrator chain (scenario-first, one agent, serialized) | Opus | READY — intent signed off (D2, §9) | `fix/sync-tombstone-safety` | citations re-verified live (§1.5) |
+| PKT-2 | F1 + F3 + F9 orchestrator chain (scenario-first, one agent, serialized) | Opus | IN_PROGRESS | `fix/sync-tombstone-safety` | worktree `../futo-notes-fix-sync-safety` off main @ 618c67a; launched 2026-07-10; D2 semantics quoted in brief; /sync-adversarial + 3-reviewer gate run by orchestrator afterwards |
 | PKT-3 | F2 `needsReload`/`localWritesApplied` through FFI + native gates | Opus | READY | `fix/native-merged-clean-reload` | wire struct now in `sync/frontend_contract.rs` — extend there too |
 | PKT-4 | F4 read-ambiguity: deletedIds branch in syncManager + webFS contract parity | Opus | READY — contract decided (§9 delegated calls) | `fix/deleted-open-note` | |
 | PKT-5 | F6 desktop password → OS keyring + migration | Opus | READY | `fix/desktop-password-keyring` | |
