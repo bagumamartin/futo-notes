@@ -105,16 +105,14 @@ export function createExternalChangeCoordinator(dependencies: ExternalChangeDepe
       dependencies.cancelAndClear();
       dependencies.showToast('Note was deleted externally');
     } else if (type === 'change' && id === activeId) {
-      try {
-        const content = await readNote(id);
+      const content = await readNote(id).catch(() => null);
+      if (content !== null) {
         // Replacing a focused CM6 document can corrupt an active selection or IME session.
         if (dependencies.isEditorFocused()) {
           pendingAdopt = { id, content };
         } else {
           dependencies.applyExternalContent(content);
         }
-      } catch {
-        return;
       }
     }
 
