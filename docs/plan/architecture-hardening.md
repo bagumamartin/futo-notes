@@ -5,7 +5,7 @@ are disposable; this file is not. Any session picking this up: read §10
 (execution playbook) first, then act on the packet table in §11. Update this
 file and commit on the docs branch after **every** packet state change.
 
-Status: EXECUTING — P0 in progress (see §11 packet table)
+Status: EXECUTING — P0 shipped scope fully in review: ALL FIVE MRs GREEN (2026-07-11). !58 docs · !59 desktop-trash (+2 harness-flake fixes) · !60 android-flush · !61 arch-gates (test:arch-gates proven on real pipelines) · !62 sync-tombstone-safety (F1/F3/F9, 5-round gate). Merge order: !58 → !59 → !60/!61/!62. Remaining P0: PKT-3/4/5/6 briefs ready; PKT-8 after !61 merges; PKT-10 needs macOS.
 Origin: full-repo architecture audit, 2026-07-10 (six parallel read-only tracing/audit
 passes + independent verification + a Codex cross-check). Findings were verified
 against main @ `eac8dde`; line numbers cite that tree and drift fast —
