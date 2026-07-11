@@ -509,11 +509,29 @@ Statuses: READY / IN_PROGRESS / BLOCKED(reason) / REVIEW / DONE / FAILED(notes).
 | PKT-12 | Flush durability/ordering follow-ups from Codex adversarial (PKT-1): Rust atomic `write_if_exists` primitive (kills flushAsync TOCTOU, both platforms); queued-flush invalidation vs sync adoption (vault op-queue or revision-aware flush); snapshot-derived draft register refactor (R5); **keystrokes typed during the conflict-park IO window are discarded** (pre-existing; Codex re-review P1 on `c23daa8` adjudicated not-a-regression — the editor buffer adopts remote either way; fold mid-window deltas into the conflict copy here); evaluate crash-safe journal ONLY if device QA shows real losses | Opus | BLOCKED(PKT-1 merge; design sketch first) | `feat/flush-durability` | pre-existing TOCTOU (flushAsync predates PKT-1); best-simple-system: primitive + derivation first, journal last resort |
 | P1/P2 packets | define after P0 exit criterion met (§7) | — | NOT_CUT | — | L1-1..L1-6, L2-1..L2-3, R3–R5. L1-1 priority raised (F22 now 3 Rust copies) |
 
+### PKT-2 review-gate punch list (consolidated 2026-07-11; 6 of 7 reviewers — angle-C tracer lost to session limit; coverage gap accepted: its unique items were independently verified by orchestrator + angle-A clean-checks)
+
+Approved fix set for the PKT-2 fix pass (all on `fix/sync-tombstone-safety`):
+1. **S1 (Critical, confirmed)** — tombstone TOCTOU: file hashed at inspect (`orchestrator.rs:~3550`), deleted unconditionally at apply. Fix: expected-hash compare-and-delete in the delete-apply path; regression test mutates the file between inspect and apply.
+2. **S9 (Critical, confirmed)** — merge-onto-tombstone repost (`:2057`) returns `Wrote`, which never writes locally (`checkpointable_upsert` comment proves the invariant); when merged ≠ local, the peer's pre-delete edit reaches the server but never this disk; next cycle re-uploads local over merged → peer edit erased fleet-wide. Fix: this call site must yield a MergedClean-shaped outcome (batched local write of `merged` + fresh-object entry); regression test with remote ≠ base (existing test hides this via remote==base).
+3. **S2 (High, confirmed)** — `let _ = std::fs::remove_file` (`:294`) + unconditional cursor advance + unconditional `delete_ancestry_file` (`:3607`): a failed local delete → same-cycle push resurrects fleet-wide. Fix: verify absence per tombstone; failures → `summary.failures`; no cursor advance / ancestry consumption for failed items.
+4. **S5 (High, confirmed)** — `read_local_note Err(_) => continue` treats transient errors as file-gone while the cursor already advanced + ancestry is consumed unconditionally. Fix: distinguish NotFound from other errors; on error record a failure, cap the cursor below that tombstone's change_seq (`cap_cursor` idiom), retain that ancestry entry (selective consumption).
+5. **S3 (High, plausible — fixer must adjudicate with a regression test)** — object-identity dedup losers still issue a server DELETE on the object SHARED with the winner (`:2991-2994` per Codex review): may tombstone the winner. Fix direction: same-object losers = local file/map cleanup only, no server DELETE; test that the winner survives a subsequent pull.
+6. **S7 (Med-High, confirmed)** — `repost_as_fresh_object` duplicated `push_one_file`'s POST arm and dropped the image size special-case (`file.size_bytes` for images vs base64 length) → an image on this path re-uploads every cycle forever. Fix: share the arm or thread the on-disk size; do not patch the copy.
+7. **S10 (Medium)** — F9 has no spec line (M19/§7.5): add the sync.md bullet naming `dup_losers_keeps_distinct_objects_sharing_basename_and_content` + the "distinct same basename survives move dedup" scenario.
+8. **S6/S8 (Low)** — stale `orchestrator.rs:614` comment referencing the removed UnresolvedConflict; extract the fold_reconcile_summary dedup-append helper.
+
+Deferred to PKT-12 (recorded): **S4/S11** — ambiguous-POST idempotency + no checkpoint between the zombie-PUT and fresh-POST (crash mints cross-cycle duplicate fresh objects; pre-existing class; durable intent or a server idempotency key — server change = §11.6 territory). Also: `conflicts` counter is dead telemetry (no consumer) → dead-code inventory.
+
+Gate steps after the fix pass: re-run full verification (sync tests + cross-platform harness), then `/sync-adversarial` against the FIXED tree, then Codex re-review scoped to the fix commits. PKT-2 does not merge before all three.
+
 ### Session hand-off state (update every session end)
-- 2026-07-10 (originating session, cont.): PKT-0 DONE (§1.5 is authoritative).
-  Codex readiness VERIFIED (`codex-cli 0.144.1`, authenticated, direct runtime;
-  stop-time review gate deliberately OFF). PKT-1 launched (Opus fixer,
-  worktree `../futo-notes-fix-f5`, branch `fix/android-lifecycle-flush` off
-  main). Next after PKT-1: `/slow-review` its diff, adjudicate, then PKT-7 /
-  PKT-9 (Sonnet, parallel-safe) and PKT-3/PKT-5 (Opus). PKT-2 awaits Justin's
-  sign-off; PKT-4/PKT-6 await §8 decisions.
+- 2026-07-10 (originating session): PKT-0 DONE (§1.5 authoritative); Codex
+  verified + model-fired reviews authorized; D1–D4 decided (§9).
+- 2026-07-11 (same session, cont.): PKT-1 DONE (merge-ready). PKT-9, PKT-11,
+  PKT-7 adjudicated APPROVED (merge queue: stale-docs → trash → android-flush
+  → arch-gates). PKT-2 fixer done; review gate closed at 6/7 reviewers
+  (punch list above) — **fix pass dispatch is the next action**; then
+  /sync-adversarial + Codex re-review. SESSION-LIMIT WARNING: two review
+  agents died at the limit (resets 2am America/Chicago) — if agent spawns
+  fail, wait for reset; everything needed to resume is in this doc.
