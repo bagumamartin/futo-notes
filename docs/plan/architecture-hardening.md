@@ -525,6 +525,14 @@ Deferred to PKT-12 (recorded): **S4/S11** — ambiguous-POST idempotency + no ch
 
 Gate steps after the fix pass: re-run full verification (sync tests + cross-platform harness), then `/sync-adversarial` against the FIXED tree, then Codex re-review scoped to the fix commits. PKT-2 does not merge before all three.
 
+### MR state (2026-07-11)
+- !58 fix/stale-docs (PKT-9) — https://gitlab.futo.org/futo-notes/futo-notes/-/merge_requests/58
+- !59 feat/desktop-note-trash (PKT-11, stacked on !58) — .../merge_requests/59
+- !60 fix/android-lifecycle-flush (PKT-1) — .../merge_requests/60
+- !61 feat/arch-gates (PKT-7; its pipeline is the first real run of test:arch-gates) — .../merge_requests/61
+- GOTCHA discovered: refactor-desktop-rust was SQUASH-merged, so e2bac3b is NOT in main's history — all three branches based on it were rebased with `git rebase --onto origin/main e2bac3b <branch>` (clean, no conflicts; diffs verified identical; Android JVM suite re-run green post-rebase) and force-pushed. Any other branch based on e2bac3b needs the same treatment (PKT-2's fix/sync-tombstone-safety is based on main @ 618c67a — unaffected).
+- Pipeline monitor armed in-session; merge order: !58 → !59 → !60/!61 any order.
+
 ### Session hand-off state (update every session end)
 - 2026-07-10 (originating session): PKT-0 DONE (§1.5 authoritative); Codex
   verified + model-fired reviews authorized; D1–D4 decided (§9).
