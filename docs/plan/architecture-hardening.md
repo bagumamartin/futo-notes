@@ -544,7 +544,7 @@ Gate progress: Codex re-review of fix commits DONE → 2 further P1s, both verif
 
 ### Active dispatches (2026-07-11, post-session-restart)
 - pkt2-round3 (Opus, fresh agent — prior fixer died at limit): claim crash-recovery (3 P1s) + pull-collision guard (C) + direct-PUT-tombstone repost (A). Worktree ../futo-notes-fix-sync-safety @ 9bd7502.
-- fix59-deletevsedit (Opus): MR !59 pipeline failed test:cross-platform-sync "delete vs edit" at 3001ms — likely real trash-wiring regression (suspect: trash crate DBus hang in headless CI). Worktree ../futo-notes-trash.
+- fix59-deletevsedit DONE, adjudicated APPROVED: trash commit INNOCENT (scenario deletes via raw deleteNoteFile, never the trash path) — real cause is a latent harness flake: the scenario's retry try/catch expected readNote to THROW for missing files, but it returns \"\" (crud.rs unwrap_or_default) — **the F4 contract lie living in the test suite**. Fix `3a0fdd2` = bounded condition-poll (M15-clean), pushed to !59. RESIDUAL → folded into PKT-4 scope: sweep the harness for other readNote-throws assumptions when fixing the contract.
 - Pipelines: !58 ✅ !60 ✅ !61 ✅ (all mergeable — Justin can merge these three now; !61's green includes the first real test:arch-gates run). !59 ❌ pending fix.
 
 ### Session hand-off state (update every session end)
