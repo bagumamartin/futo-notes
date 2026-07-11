@@ -56,12 +56,20 @@ struct NoteEditorView: View {
         colorScheme == .dark ? "dark" : "light"
     }
 
+    private var useNativeEditor: Bool {
+        #if FUTO_WEBVIEW_VARIANT
+            return false
+        #else
+            return nativeEditorEnabled
+        #endif
+    }
+
     var body: some View {
         // Full-screen editor: no native title header / tag bar / divider — the
         // note's heading and #tags already render inside the editor. Only the
         // standard (inline) nav bar remains for Back + the Rename menu.
         Group {
-            if nativeEditorEnabled {
+            if useNativeEditor {
                 // TextKit 2 native editor POC (plan D6 runtime toggle). Same
                 // closure contract as EditorWebView. The note universe rides
                 // a plain prop (the core dedupes): the native editor only
@@ -214,7 +222,7 @@ struct NoteEditorView: View {
     private func scheduleSave(_ newContent: String) {
         saveTask?.cancel()
         saveTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 400_000_000) // 0.4s debounce
+            try? await Task.sleep(nanoseconds: 400_000_000)  // 0.4s debounce
             if Task.isCancelled { return }
             // Re-read `noteId` at FIRE time (not schedule time) so a save that
             // lands after a rename writes to the renamed note, not the stale id.
@@ -323,7 +331,8 @@ struct NoteEditorView: View {
                 "tags": note.tags,
             ]
         }
-        let data = (try? JSONSerialization.data(withJSONObject: items, options: [.sortedKeys]))
+        let data =
+            (try? JSONSerialization.data(withJSONObject: items, options: [.sortedKeys]))
             ?? Data("[]".utf8)
         EditorHost.shared.setNotes(String(data: data, encoding: .utf8) ?? "[]")
     }
