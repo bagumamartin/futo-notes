@@ -33,7 +33,6 @@
     notes: NotePreview[];
     activeNoteId: string | null;
     drawerOpen: boolean;
-    sidebarCollapsed: boolean;
     sidebarWidth: number;
     onselect: (id: string, event?: MouseEvent) => void;
     onsearch: () => void;
@@ -50,7 +49,6 @@
     notes,
     activeNoteId,
     drawerOpen,
-    sidebarCollapsed,
     sidebarWidth = $bindable(280),
     onselect,
     onsearch,

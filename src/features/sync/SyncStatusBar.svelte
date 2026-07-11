@@ -65,7 +65,7 @@
     </svg>
   </button>
 {:else if indicatorVisible}
-  <div class="sync-indicator">
+  <div class="sync-indicator" role="status" aria-label={statusMessage || 'Syncing'}>
     <svg
       class="sync-spinner"
       width="20"

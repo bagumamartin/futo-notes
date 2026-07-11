@@ -8,7 +8,6 @@
     toggleFolderOpen,
     setDragHoverExpanded,
     clearDragHoverExpanded,
-    type TreeNode,
     type FolderNode,
   } from './folders.svelte';
   import { isLinux } from '$lib/platform';

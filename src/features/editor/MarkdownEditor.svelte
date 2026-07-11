@@ -25,7 +25,6 @@
     buildSetContentTransaction,
     readDocContent,
     type SetEditorContentOptions,
-    type SetContentResult,
   } from './editorContentSync';
   import { hasFileSystem, isIOS } from '$lib/platform';
   import { toggleBold, toggleItalic, toggleStrikethrough, isListLine } from './markdownToolbar';
@@ -964,7 +963,6 @@
 
   export function warmScroll(): { grew: number; steps: number } | null {
     if (!view) return null;
-    view.measure();
     return warmHeightMap(view);
   }
 

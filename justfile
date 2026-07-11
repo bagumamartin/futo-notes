@@ -445,6 +445,7 @@ clean:
 
 check: spec-gaps-check toolbar-spec-check arch-gate test-rust
   pnpm run lint
+  pnpm run check:svelte
   pnpm run format:check
   pnpm run test:minimal
   pnpm exec tsc --noEmit | head -30

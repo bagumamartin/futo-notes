@@ -1,15 +1,10 @@
 <script lang="ts">
   import { isDesktop } from '$lib/platform';
-  import type { NotePreview } from '$shared/types/note';
 
   interface Props {
     open: boolean;
-    currentNoteId: string | null;
     graphSidebarWidth: number;
-    notes: NotePreview[];
     onclose: () => void;
-    onnavigate: (noteId: string, event?: MouseEvent) => void;
-    onopen: () => void;
     ontoast: (message: string) => void;
     resizing?: boolean;
     loading?: boolean;
@@ -17,12 +12,8 @@
 
   let {
     open,
-    currentNoteId,
     graphSidebarWidth = $bindable(320),
-    notes,
     onclose,
-    onnavigate,
-    onopen,
     ontoast,
     resizing = $bindable(false),
     loading = $bindable(false),

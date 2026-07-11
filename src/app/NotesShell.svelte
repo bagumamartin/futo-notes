@@ -51,7 +51,6 @@
   let editor: ReturnType<typeof MarkdownEditor> | null = $state(null);
   let graphPanel: ReturnType<typeof GraphSidebarPanel> | null = $state(null);
   let editorFocused = $state(false);
-  let shell: HTMLElement | undefined = $state(undefined);
   let drawer: HTMLElement | undefined = $state(undefined);
   let noteBody: HTMLElement | undefined = $state(undefined);
   let titleTextarea: HTMLTextAreaElement | undefined = $state(undefined);
@@ -94,7 +93,6 @@
   let deleteConfirmOpen = $state(false);
 
   let graphSidebarOpen = $state(false);
-  let graphLoading = $state(false);
   let graphPanelResizing = $state(false);
 
   let prevNoteId: string | null | undefined = undefined;
@@ -362,10 +360,6 @@
     graphSidebarOpen = false;
   }
 
-  function handleGraphNavigate(targetNoteId: string, event?: MouseEvent): void {
-    openFromEvent(targetNoteId, event);
-  }
-
   function handleWikilinkOpen(title: string, event: MouseEvent): void {
     openFromEvent(title, event);
   }
@@ -580,7 +574,6 @@
 
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div
-  bind:this={shell}
   class="notes-shell desktop-layout"
   class:sidebar-collapsed={sidebarCollapsed}
   class:sidebar-resizing={sidebarResizing}
@@ -594,7 +587,6 @@
     {notes}
     activeNoteId={noteId}
     {drawerOpen}
-    {sidebarCollapsed}
     bind:sidebarWidth
     onselect={handleDrawerSelect}
     onsearch={() => {
@@ -719,17 +711,10 @@
   <GraphSidebarPanel
     bind:this={graphPanel}
     open={graphSidebarOpen}
-    currentNoteId={noteId}
     bind:graphSidebarWidth
-    {notes}
     onclose={closeGraphSidebar}
-    onnavigate={handleGraphNavigate}
-    onopen={() => {
-      graphSidebarOpen = true;
-    }}
     ontoast={showToast}
     bind:resizing={graphPanelResizing}
-    bind:loading={graphLoading}
   />
 </div>
 
