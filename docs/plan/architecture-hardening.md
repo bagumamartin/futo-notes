@@ -536,6 +536,17 @@ Gate progress: Codex re-review of fix commits DONE → 2 further P1s, both verif
 - GOTCHA discovered: refactor-desktop-rust was SQUASH-merged, so e2bac3b is NOT in main's history — all three branches based on it were rebased with `git rebase --onto origin/main e2bac3b <branch>` (clean, no conflicts; diffs verified identical; Android JVM suite re-run green post-rebase) and force-pushed. Any other branch based on e2bac3b needs the same treatment (PKT-2's fix/sync-tombstone-safety is based on main @ 618c67a — unaffected).
 - Pipeline monitor armed in-session; merge order: !58 → !59 → !60/!61 any order.
 
+### /sync-adversarial verdicts (workflow complete 2026-07-11; 9 agents, 1 refuter lost to session limit)
+- Baseline green (129 unit; 26/26 cross-platform). Conflict-preservation + checkpoint mechanics + move-pairing PASS as implemented.
+- **NEW FINDING A (Critical, pre-existing, deterministic): rename-vs-edit silent data loss.** Title rename = tombstone(old-id)+create(new-id). Concurrent peer edit: the server's DELETE version-bump makes the peer's expected_version+1 MATCH → direct PUT SUCCEEDS into the deleted row (no 409 → none of PKT-2's 409-path guards fire) → peer's own pull applies the tombstone and deletes the edited file. Both orderings fail (order-2 = permanent two-note fork instead). Repro test archived at scratchpad/adv_rename_vs_edit.rs. Fix (silent-loss half) = check resp.deleted on the direct-PUT success arm → repost-as-fresh; folded into round-3 item 5. Order-2 fork = rename-aware identity design → L1-2/PKT-12 family, new backlog item.
+- **NEW FINDING B (Medium): legacy-state migration is dead on arrival** — connect()/resume() → load_for_collection resets untagged legacy imports (deliberate, commit 46374b9); outcome mostly survives via reconcile dedup, but pre-port offline edits take a degraded path and no ancestry is written. Backlog: decide whether to tag-and-keep legacy imports or delete the dead import code.
+- **NEW FINDING C (Med-High): resolve_pull_collisions has NO identical-content guard** (push 409 path has one) → crash-window orphan objects mint fleet-wide "(conflict <oid8>)" copies — the twice-postmortemed spam class. Folded into round-3 item 4.
+
+### Active dispatches (2026-07-11, post-session-restart)
+- pkt2-round3 (Opus, fresh agent — prior fixer died at limit): claim crash-recovery (3 P1s) + pull-collision guard (C) + direct-PUT-tombstone repost (A). Worktree ../futo-notes-fix-sync-safety @ 9bd7502.
+- fix59-deletevsedit (Opus): MR !59 pipeline failed test:cross-platform-sync "delete vs edit" at 3001ms — likely real trash-wiring regression (suspect: trash crate DBus hang in headless CI). Worktree ../futo-notes-trash.
+- Pipelines: !58 ✅ !60 ✅ !61 ✅ (all mergeable — Justin can merge these three now; !61's green includes the first real test:arch-gates run). !59 ❌ pending fix.
+
 ### Session hand-off state (update every session end)
 - 2026-07-10 (originating session): PKT-0 DONE (§1.5 authoritative); Codex
   verified + model-fired reviews authorized; D1–D4 decided (§9).
