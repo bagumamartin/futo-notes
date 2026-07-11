@@ -4,9 +4,6 @@ import os from 'node:os';
 import type { DirFileEntry, FolderEntry, PlatformFS, NoteFile, NotePreviewMeta } from '../types';
 import { extractTags } from '$lib/rules';
 
-// Mirror futo-notes-model::{make_preview, note_tags} inline rather than
-// importing from $lib/notesIndex — that module pulls in searchIndex, which
-// imports `./platform` and forms an init cycle under `vi.mock('$lib/platform')`.
 function makePreview(content: string): string {
   return content.slice(0, 100).replace(/\n/g, ' ');
 }
@@ -122,7 +119,6 @@ export function createNodeFS(): TestPlatformFS {
       if (fs.existsSync(filePath)) {
         fs.unlinkSync(filePath);
       }
-      // Best-effort: prune now-empty parent dirs.
       let cursor = path.dirname(filePath);
       while (cursor.startsWith(tmpDir) && cursor !== tmpDir) {
         try {
@@ -142,9 +138,6 @@ export function createNodeFS(): TestPlatformFS {
       return fs.existsSync(path.join(tmpDir, `${id}.md`));
     },
 
-    // Tests control their vault contents explicitly, so seeding is a no-op
-    // here (the real welcome-note seed lives in tauri.ts/web.ts). Present so
-    // `initNotes()` — which now calls `fs.seedIfEmpty()` — doesn't throw.
     async seedIfEmpty(): Promise<number> {
       return 0;
     },

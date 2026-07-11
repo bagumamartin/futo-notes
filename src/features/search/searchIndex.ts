@@ -1,8 +1,6 @@
 import MiniSearch from 'minisearch';
-import type { SnippetSegment } from '../../types';
+import type { SnippetSegment } from '$shared/types/search';
 import { getFS } from '$lib/platform';
-
-// --- Types ---
 
 export interface NoteDocument {
   id: string;
@@ -27,8 +25,6 @@ export interface AddDocInput {
   mtime: number;
 }
 
-// --- MiniSearch configuration ---
-
 const MINISEARCH_OPTIONS = {
   fields: ['title', 'headings', 'body'],
   storeFields: ['title', 'body', 'mtime'],
@@ -45,12 +41,8 @@ const MINISEARCH_OPTIONS = {
   },
 };
 
-// --- State ---
-
 let searchIndex: MiniSearch<NoteDocument> | null = null;
 let mtimeMap: Record<string, number> = {};
-
-// --- Persistence ---
 
 const PERSIST_PATH = '.search-index-v1.json';
 const PERSIST_VERSION = 1;
@@ -71,8 +63,6 @@ export async function loadPersistedIndex(): Promise<boolean> {
   }
 }
 
-// Trailing-edge debounce. Safe to drop the last write: next launch
-// rebuilds the index from file mtimes.
 const PERSIST_DEBOUNCE_MS = 1_000;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let persistInFlight = false;
@@ -118,7 +108,6 @@ export function persistIndex(): void {
   }, PERSIST_DEBOUNCE_MS);
 }
 
-/** Force-flush any pending persist. Use before app exit / test teardown. */
 export async function flushPersistIndex(): Promise<void> {
   if (persistTimer !== null) {
     clearTimeout(persistTimer);
@@ -131,8 +120,6 @@ export function getMtimeMap(): Record<string, number> {
   return { ...mtimeMap };
 }
 
-// --- Helpers ---
-
 export function extractHeadings(content: string): string {
   const lines = content.split('\n');
   const headings: string[] = [];
@@ -142,8 +129,6 @@ export function extractHeadings(content: string): string {
   }
   return headings.join(' ');
 }
-
-// --- Index operations ---
 
 export function initSearchIndex(): void {
   searchIndex = new MiniSearch<NoteDocument>(MINISEARCH_OPTIONS);
@@ -157,7 +142,7 @@ export function addToSearchIndex(doc: AddDocInput): void {
   try {
     searchIndex.discard(doc.id);
   } catch {
-    // Entry didn't exist
+    /* Intentionally ignored: the operation is best-effort. */
   }
   const headings = extractHeadings(doc.body);
   searchIndex.add({ id: doc.id, title: doc.title, headings, body: doc.body, mtime: doc.mtime });
@@ -169,7 +154,7 @@ export function removeFromSearchIndex(id: string): void {
   try {
     searchIndex.discard(id);
   } catch {
-    // Entry didn't exist
+    /* Intentionally ignored: the operation is best-effort. */
   }
   delete mtimeMap[id];
 }
@@ -195,8 +180,6 @@ export function clearSearchIndex(): void {
   mtimeMap = {};
 }
 
-// --- Stored fields access ---
-
 export function getStoredBody(id: string): string | null {
   if (!searchIndex) return null;
   try {
@@ -207,8 +190,6 @@ export function getStoredBody(id: string): string | null {
     return null;
   }
 }
-
-// --- Snippet extraction ---
 
 export function extractSnippet(hit: SearchHit): SnippetSegment[] {
   const body = getStoredBody(hit.noteId);
@@ -224,7 +205,6 @@ export function extractSnippet(hit: SearchHit): SnippetSegment[] {
     ];
   }
 
-  // Find first occurrence of any matched term in body
   const bodyLower = body.toLowerCase();
   let bestPos = -1;
   let bestTerm = '';
@@ -237,20 +217,17 @@ export function extractSnippet(hit: SearchHit): SnippetSegment[] {
     }
   }
 
-  // If match was title/headings-only (not in body), fall back to first 120 chars
   if (bestPos === -1) {
     const fallback = body.slice(0, 120).replace(/\n/g, ' ');
     return [{ text: fallback + (body.length > 120 ? '...' : ''), highlight: false }];
   }
 
-  // Extract ~120-char window centered on match, snap to word boundaries
   const windowSize = 120;
   const halfWindow = Math.floor((windowSize - bestTerm.length) / 2);
 
   let start = Math.max(0, bestPos - halfWindow);
   let end = Math.min(body.length, bestPos + bestTerm.length + halfWindow);
 
-  // Snap to word boundaries
   if (start > 0) {
     const spaceAfter = body.indexOf(' ', start);
     if (spaceAfter !== -1 && spaceAfter < bestPos) {
@@ -277,7 +254,6 @@ export function buildHighlightedSegments(text: string, terms: string[]): Snippet
 
   const textLower = text.toLowerCase();
 
-  // Find all term positions
   const ranges: { start: number; end: number }[] = [];
   for (const term of terms) {
     const termLower = term.toLowerCase();
@@ -292,7 +268,6 @@ export function buildHighlightedSegments(text: string, terms: string[]): Snippet
 
   if (ranges.length === 0) return [{ text, highlight: false }];
 
-  // Sort and merge overlapping ranges
   ranges.sort((a, b) => a.start - b.start);
   const merged: { start: number; end: number }[] = [ranges[0]];
   for (let i = 1; i < ranges.length; i++) {
@@ -304,7 +279,6 @@ export function buildHighlightedSegments(text: string, terms: string[]): Snippet
     }
   }
 
-  // Build alternating segments
   const segments: SnippetSegment[] = [];
   let cursor = 0;
   for (const range of merged) {

@@ -6,7 +6,14 @@
    deleting VirtualList.svelte dropped `.h-full` and collapsed the app
    shell to zero height in both dev and the production build). */
 @source '../../index.html';
-@import './components.css' layer(components);
+@import './app-shell.css' layer(components);
+@import './sidebar.css' layer(components);
+@import './editor-shell.css' layer(components);
+@import './feedback.css' layer(components);
+@import './desktop-shell.css' layer(components);
+@import './graph.css' layer(components);
+@import './note-tags.css' layer(components);
+@import './sidebar-views.css' layer(components);
 @import './markdown.css' layer(components);
 @import './editor-ux.css';
 
@@ -235,6 +242,17 @@
     overflow: hidden;
     position: fixed;
     inset: 0;
+  }
+
+  #app {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    background: var(--color-bg);
   }
 
   button,

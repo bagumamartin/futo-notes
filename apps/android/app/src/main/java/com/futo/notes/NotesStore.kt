@@ -428,7 +428,7 @@ class NotesStore(notesRoot: File) {
 
     /** Full reset [settings.md:43]: delete every note, folder, and `.crashlogs`
      *  under the vault root. Parity model: desktop `deleteAllNotes`
-     *  (src/lib/notes.svelte.ts). Callers pause sync + set [suppressAutoPush]
+     *  (src/features/notes/notes.svelte.ts). Callers pause sync + set [suppressAutoPush]
      *  for the duration and disconnect sync afterwards. */
     suspend fun deleteAll() {
         withContext(Dispatchers.IO) {

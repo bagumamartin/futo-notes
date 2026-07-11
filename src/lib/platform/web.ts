@@ -1,7 +1,6 @@
 import type { PlatformFS, NoteFile, FolderEntry, NotePreviewMeta } from './types';
-import { makePreview, noteTags } from '$lib/notesIndex';
+import { extractTags, makePreview } from '@futo-notes/editor';
 
-// In-memory note store for web platform (persists within a page session)
 const noteStore = new Map<string, { content: string; mtime: number }>();
 
 // Web has no Rust core, so the note-id collision probe that the desktop/native
@@ -23,8 +22,6 @@ function uniqueNoteId(baseId: string, excludeId?: string): string {
 // are also implied by note IDs containing `/`.
 const emptyFolders = new Set<string>();
 
-// Web platform: notes stored in memory only (cleared on page reload).
-// This allows the UI to render in a plain browser and supports dev/test workflows.
 export const webFS: PlatformFS = {
   async listNoteFiles(): Promise<NoteFile[]> {
     return Array.from(noteStore.entries()).map(([id, { content, mtime }]) => ({
@@ -43,16 +40,13 @@ export const webFS: PlatformFS = {
           title: slash === -1 ? id : id.slice(slash + 1),
           preview: makePreview(content),
           modificationTime: mtime,
-          tags: noteTags(content),
+          tags: extractTags(content).map((tag) => tag.slice(1)),
         };
       })
       .sort((a, b) => b.modificationTime - a.modificationTime || a.id.localeCompare(b.id));
   },
 
   async seedIfEmpty(): Promise<number> {
-    // No-op on web: this shell is dev/test only, and the E2E suites assume an
-    // empty in-memory vault. First-run seeding is a real-install concern, owned
-    // by the Tauri desktop + native iOS/Android shells.
     return 0;
   },
 
@@ -109,13 +103,9 @@ export const webFS: PlatformFS = {
     return null;
   },
 
-  async writeAppData(_path: string, _content: string): Promise<void> {
-    // no-op
-  },
+  async writeAppData(_path: string, _content: string): Promise<void> {},
 
-  async deleteAppData(_path: string): Promise<void> {
-    // no-op
-  },
+  async deleteAppData(_path: string): Promise<void> {},
 
   async listAppData(_dir: string): Promise<string[]> {
     return [];
@@ -125,9 +115,7 @@ export const webFS: PlatformFS = {
     return [];
   },
 
-  async deleteFile(_filename: string): Promise<void> {
-    // no-op in web mode
-  },
+  async deleteFile(_filename: string): Promise<void> {},
 
   async saveImage(_sourcePath: string): Promise<string> {
     throw new Error('Image saving not available in web mode');
@@ -144,8 +132,6 @@ export const webFS: PlatformFS = {
   getPlatformName(): string {
     return 'web';
   },
-
-  // ── Folder ops (in-memory) ──────────────────────────────────────────
 
   async listFolders(): Promise<FolderEntry[]> {
     const set = new Set<string>(emptyFolders);
@@ -182,7 +168,6 @@ export const webFS: PlatformFS = {
       noteStore.set(newId, v);
       noteStore.delete(oldId);
     }
-    // Move any sub-folder records too
     const folderMoves: Array<[string, string]> = [];
     for (const f of emptyFolders) {
       if (f === fromPath) continue;

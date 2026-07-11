@@ -471,8 +471,8 @@ async function clientWatch(): Promise<never> {
   }
   const opts = parseRunOptions();
   const watchPaths = [
-    path.join(REPO, 'src/lib/liveMarkdownTransform.ts'),
-    path.join(REPO, 'src/components/MarkdownEditor.svelte'),
+    path.join(REPO, 'src/features/editor/liveMarkdownTransform.ts'),
+    path.join(REPO, 'src/features/editor/MarkdownEditor.svelte'),
     path.join(REPO, 'src/styles/markdown.css'),
     path.join(REPO, 'factory/driver/futoNotes.ts'),
     path.join(REPO, 'factory/driver/semanticKind.ts'),

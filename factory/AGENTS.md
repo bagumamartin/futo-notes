@@ -17,7 +17,7 @@ A judge that compares FUTO Notes's CodeMirror 6 editor to Obsidian's, scenario b
 
 ## Why this exists
 
-Milkdown's Prosemirror round-trip didn't work for our content model, and we've been rebuilding an Obsidian-style live-preview editor on plain CM6 (`src/components/MarkdownEditor.svelte`, `src/lib/liveMarkdownTransform.ts`). Obsidian is the oracle — same input, same expected behavior. The factory drives both editors with identical scenarios, captures editor state, and diffs.
+Milkdown's Prosemirror round-trip didn't work for our content model, and we've been rebuilding an Obsidian-style live-preview editor on plain CM6 (`src/features/editor/MarkdownEditor.svelte`, `src/features/editor/liveMarkdownTransform.ts`). Obsidian is the oracle — same input, same expected behavior. The factory drives both editors with identical scenarios, captures editor state, and diffs.
 
 ## Topology
 
@@ -59,7 +59,7 @@ Both editors expose the same `__driver` API on their `window`, so the runner is 
 |---|---|
 | `factory/driver/protocol.ts` | TS types for `Driver`, `DriverState`, `DriverEvent`, `DecoratedRange`, `ElementKind` |
 | `factory/driver/semanticKind.ts` | Maps raw CSS classes → canonical `ElementKind`. Order matters: marker classes (cm-formatting-*, cm-md-inline-marker) win over text classes (cm-em, cm-strong) |
-| `factory/driver/futoNotes.ts` | Installs `window.__driver` against the live CM6 view in dev builds. Wired from `src/components/MarkdownEditor.svelte` inside the existing `if (import.meta.env.DEV)` block |
+| `factory/driver/futoNotes.ts` | Installs `window.__driver` against the live CM6 view in dev builds. Wired from `src/features/editor/MarkdownEditor.svelte` inside the existing `if (import.meta.env.DEV)` block |
 | `factory/judge/run.ts` | The whole show. Mutates Obsidian's vault registry, launches flatpak Obsidian with CDP, connects via Playwright, installs the Obsidian-side `__driver` in-page, runs the scenario loop, restores the registry on exit |
 | `factory/judge/diff.ts` | `diffStates(sf, ob) → Divergence[]` plus `summarize(reports)` |
 | `factory/judge/layoutInvariants.ts` | SF-only geometric / computed-style assertions — runs in one `page.evaluate` per scenario, surfaces `layout-violation` divergences |

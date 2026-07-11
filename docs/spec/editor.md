@@ -52,7 +52,7 @@ this file states the behaviors a human cares about.
   into the line box — never the line-rect midpoint, which yanked the caret
   to the middle row and made repeated corrective taps read as
   double/triple-tap selections). Double/triple-tap word/line selection stays
-  native on both shells. → src/lib/iosTapFocus.ts, MarkdownEditor.svelte
+  native on both shells. → src/features/editor/iosTapFocus.ts, MarkdownEditor.svelte
 - Arrow up/down on a wrapped line moves by visual row, not logical line.
   Arrowing past a block widget (HR) lands in the adjacent paragraph, not inside
   the widget. → markdown-spec/cases/10-cursor-reveal
@@ -107,7 +107,7 @@ this file states the behaviors a human cares about.
   anchor correction that cancels native touch momentum — the note "jumps forward
   and stops, no bounce" (measured up to 1436px on Android). Native overscroll
   affordance (`overscroll-behavior: contain` — iOS bounce / Android stretch) must
-  be preserved. → src/lib/heightMapWarm.ts, docs/learnings/hr-scroll-jank.md
+  be preserved. → src/features/editor/heightMapWarm.ts, docs/learnings/hr-scroll-jank.md
 - Wikilinks `[[Title]]`.
 
 ## Tags
@@ -281,7 +281,7 @@ EditorWebView.swift, EditorWebView.kt
   `@futo-notes/editor` manifest, and the editing BEHAVIOR behind every
   button is defined once in markdownToolbar.ts (`TOOLBAR_EXEC`). Toolbars
   are dumb dispatchers: no platform restates the item list or reimplements
-  a command. → packages/editor/src/toolbar.ts, src/lib/markdownToolbar.ts
+  a command. → packages/editor/src/toolbar.ts, src/features/editor/markdownToolbar.ts
 - Native shells, toolbar chrome is NATIVE, commands are shared (bridge v3):
   the host renders its own toolbar from a GENERATED copy of the manifest and
   drives the editor over the bridge — `exec(id)` runs the shared command,

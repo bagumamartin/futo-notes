@@ -1,7 +1,7 @@
 <script lang="ts">
-  import type { SearchResultItem } from '../../types';
-  import { searchKeyword } from '$lib/notes.svelte';
-  import { shouldPreventScrollChaining } from '$lib/touchScrollContain';
+  import type { SearchResultItem } from '$shared/types/search';
+  import { searchKeyword } from '$features/notes/notes.svelte';
+  import { shouldPreventScrollChaining } from '$shared/dom/shouldPreventScrollChaining';
 
   interface Props {
     onclose: () => void;
@@ -21,7 +21,6 @@
 
   let keywordRequestId = 0;
 
-  // Debounced keyword search — instant local results via MiniSearch
   $effect(() => {
     const q = query;
     const requestId = ++keywordRequestId;
@@ -29,8 +28,6 @@
     if (!q.trim()) {
       searchKeyword('')
         .then((r) => {
-          // Empty query shows the 8 most-recent notes (search.md), not the
-          // whole vault — search('') returns all notes most-recent-first.
           if (requestId === keywordRequestId) results = r.slice(0, 8);
         })
         .catch(() => {
@@ -52,13 +49,11 @@
     return () => clearTimeout(timer);
   });
 
-  // Reset selection when results change
   $effect(() => {
     results; // track
     selectedIndex = -1;
   });
 
-  // Scroll selected item into view
   $effect(() => {
     if (selectedIndex >= 0 && resultEls[selectedIndex]) {
       resultEls[selectedIndex].scrollIntoView({ block: 'nearest' });
@@ -379,10 +374,6 @@
     white-space: nowrap;
   }
 
-  /** Folder-membership badge — shows the immediate parent folder of a
-   *  note returned by search. Per spec §UI/Search the older "outside
-   *  the main vault" wording is gone; this is now a flat badge that
-   *  applies to any note inside any folder. */
   .search-result-folder-badge {
     font-size: 10px;
     font-weight: 600;

@@ -67,7 +67,6 @@ describe('buildHighlightedSegments', () => {
   });
 
   it('merges overlapping ranges', () => {
-    // "foobar" matches both "foo" and "foob" — they overlap
     const segments = buildHighlightedSegments('xfoobarx', ['foo', 'foob']);
     expect(segments).toEqual([
       { text: 'x', highlight: false },
@@ -178,7 +177,6 @@ describe('Unicode snippet boundaries', () => {
   });
 
   it('handles combining characters', () => {
-    // e + combining acute accent = é
     const text = 'caf\u0065\u0301 au lait';
     const segments = buildHighlightedSegments(text, ['lait']);
     expect(segments).toEqual([
@@ -213,7 +211,6 @@ describe('persistence', () => {
     persistIndex();
     await flushPersistIndex();
 
-    // Reinitialize and load from persisted data
     initSearchIndex();
     expect(searchNotes('persisted')).toHaveLength(0); // fresh index is empty
 
@@ -223,7 +220,6 @@ describe('persistence', () => {
     const results = searchNotes('persisted');
     expect(results).toHaveLength(2);
 
-    // mtime map should be restored
     const mtimes = getMtimeMap();
     expect(mtimes['note1']).toBe(1000);
     expect(mtimes['note2']).toBe(2000);
@@ -235,7 +231,6 @@ describe('persistence', () => {
   });
 
   it('returns false on version mismatch', async () => {
-    // Write a file with wrong version
     await testFS.writeAppData(
       '.search-index-v1.json',
       JSON.stringify({ version: 999, indexJSON: '{}', mtimeMap: {} }),

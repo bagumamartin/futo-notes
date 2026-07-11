@@ -14,8 +14,6 @@ function platformFSContractTests(name: string, createFS: () => TestPlatformFS) {
       fs._cleanup();
     });
 
-    // ── Notes CRUD ──────────────────────────────────────
-
     it('listNoteFiles returns empty initially', async () => {
       expect(await fs.listNoteFiles()).toEqual([]);
     });
@@ -63,7 +61,6 @@ function platformFSContractTests(name: string, createFS: () => TestPlatformFS) {
     it('mtime preservation via modifiedAtMs', async () => {
       const targetMs = 1700000000000;
       const returnedMtime = await fs.writeNote('timed', 'content', targetMs);
-      // File system mtime may have limited precision, allow 1s tolerance
       expect(Math.abs(returnedMtime - targetMs)).toBeLessThan(1000);
 
       const files = await fs.listNoteFiles();
@@ -71,8 +68,6 @@ function platformFSContractTests(name: string, createFS: () => TestPlatformFS) {
       expect(timedFile).toBeDefined();
       expect(Math.abs(timedFile!.mtime - targetMs)).toBeLessThan(1000);
     });
-
-    // ── AppData CRUD ────────────────────────────────────
 
     it('readAppData returns null for missing', async () => {
       expect(await fs.readAppData('.nonexistent.json')).toBeNull();
@@ -163,5 +158,4 @@ function platformFSContractTests(name: string, createFS: () => TestPlatformFS) {
   });
 }
 
-// Run against nodeFS
 platformFSContractTests('nodeFS', createNodeFS);

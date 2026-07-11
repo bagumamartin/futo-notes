@@ -1,9 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
 
 vi.mock('$lib/platform');
-// Spy on the Rust-engine shim so we can assert mutations keep it fresh.
-// engineQuery/engineStatus default to undefined here, which is falsy, so
-// search() cleanly falls through to MiniSearch — matching the !isTauri path.
 vi.mock('./searchEngine', () => ({
   engineNotify: vi.fn(async () => {}),
   engineQuery: vi.fn(async () => null),
@@ -17,10 +14,9 @@ import { engineNotify } from './searchEngine';
 
 const notify = engineNotify as unknown as ReturnType<typeof vi.fn>;
 
-// notes.svelte.ts holds module-level state; reset modules for a clean cache.
 async function freshNotes() {
   vi.resetModules();
-  return import('$lib/notes.svelte');
+  return import('$features/notes/notes.svelte');
 }
 
 beforeEach(() => {
@@ -111,7 +107,6 @@ describe('search engine staleness: local mutations notify the Rust engine', () =
 
     await moveNote('Specs/folder-support', 'Specs/folders');
 
-    // The other note's wikilink body changed → engine must be told.
     expect(notify.mock.calls).toContainEqual(['change', 'Other/note.md']);
   });
 });

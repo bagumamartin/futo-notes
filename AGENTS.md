@@ -114,7 +114,7 @@ Ask, in order:
 that line belongs in infrastructure. Existing examples: filename/path safety
 (`packages/editor/src/filename.ts`, `src/lib/platform/pathSafety.ts`,
 `futo_notes_core::files`), platform I/O behind `src/lib/platform/index.ts`, E2EE fetch/auth/
-persistence centralized in `src/lib/syncServiceE2ee.ts`. Before copying a pattern from another
+persistence centralized in `src/features/sync/syncServiceE2ee.ts`. Before copying a pattern from another
 file (auth headers, try/parse/catch, validation), check whether a shared helper exists or should.
 
 ## 5. Conventions
@@ -135,7 +135,7 @@ file (auth headers, try/parse/catch, validation), check whether a shared helper 
   (`searchEngine.ts`). User-facing sync errors funnel through `getSyncErrorMessage()`.
 - Never hand-build note paths: `pathSafety.ts` (TS) / `futo_notes_core::files::safe_note_path`
   (Rust).
-- New persisted setting: add the field to `AppState` (`src/lib/appState.ts`), guard it in
+- New persisted setting: add the field to `AppState` (`src/shared/state/appState.ts`), guard it in
   `sanitize()`, default it in `defaultState()`, thread through the `AppPreferences` facade.
   UI-layout state (sidebar width, open folders, tabs) goes in `.app-config.json` via
   `getConfig`/`saveConfig`.
