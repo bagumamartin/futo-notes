@@ -94,6 +94,7 @@ fun SettingsScreen(
     val prefs = remember { context.getSharedPreferences(Prefs.FILE, Context.MODE_PRIVATE) }
     var crashEnabled by remember { mutableStateOf(prefs.getBoolean(Prefs.CRASH_ENABLED, true)) }
     var crashAlwaysSend by remember { mutableStateOf(prefs.getBoolean(Prefs.CRASH_ALWAYS_SEND, false)) }
+    var nativeEditor by remember { mutableStateOf(prefs.getBoolean(Prefs.NATIVE_EDITOR_ENABLED, false)) }
     var confirmReset by remember { mutableStateOf(false) }
     var resetting by remember { mutableStateOf(false) }
 
@@ -213,6 +214,23 @@ fun SettingsScreen(
 
             if (BuildConfig.DEBUG) {
                 SettingsGroup("Debug") {
+                    // Native-editor spike toggle (editor-decision.md E1 / P0-4).
+                    // Reopen the note after flipping — the branch is chosen at
+                    // editor-screen composition time.
+                    SettingsRow(
+                        title = "Native editor (spike)",
+                        subtitle = "Use the Rust/EditText editor instead of the WebView",
+                    ) {
+                        Switch(
+                            checked = nativeEditor,
+                            onCheckedChange = {
+                                nativeEditor = it
+                                prefs.edit().putBoolean(Prefs.NATIVE_EDITOR_ENABLED, it).apply()
+                            },
+                            colors = SwitchDefaults.colors(checkedTrackColor = c.accent),
+                        )
+                    }
+                    Divider()
                     SettingsRow(
                         title = "Test crash",
                         subtitle = "Throws RuntimeException to exercise the crash pipeline",

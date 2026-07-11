@@ -24,4 +24,9 @@ object Prefs {
     // Crash reporting [settings.md:43]. Enabled defaults ON; always-send OFF.
     const val CRASH_ENABLED = "crash_reporting_enabled"
     const val CRASH_ALWAYS_SEND = "crash_always_send"
+
+    // DEBUG-ONLY: use the native-editor spike (NativeEditorView) instead of the
+    // WebView editor (docs/plan/editor-decision.md E1 / P0-4). Default OFF; the
+    // WebView stays the shipping editor. Gated behind BuildConfig.DEBUG in the UI.
+    const val NATIVE_EDITOR_ENABLED = "native_editor_enabled"
 }

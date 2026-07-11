@@ -50,8 +50,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.futo.notes.BuildConfig
 import com.futo.notes.ImagePicker
 import com.futo.notes.NotesStore
+import com.futo.notes.Prefs
+import com.futo.notes.editor.NativeEditorView
 import com.futo.notes.saveImageDataIntoVault
 import com.futo.notes.saveImageIntoVault
 import com.futo.notes.ui.components.ConfirmDialog
@@ -95,6 +99,13 @@ fun NoteEditorScreen(
     // EditorWebView props) for the bridge-v2 imperative calls:
     // applyExternalContent (sync adopt) and insertImage (picker round-trip).
     val host = remember { EditorHost.get(context) }
+    // DEBUG-ONLY native-editor spike (editor-decision.md E1 / P0-4). Read once
+    // at screen composition; flipping the pref takes effect on the next open.
+    val nativeEditor = remember(initialNoteId) {
+        BuildConfig.DEBUG && context
+            .getSharedPreferences(Prefs.FILE, android.content.Context.MODE_PRIVATE)
+            .getBoolean(Prefs.NATIVE_EDITOR_ENABLED, false)
+    }
 
     var noteId by remember(initialNoteId) { mutableStateOf(initialNoteId) }
     var title by remember(initialNoteId) { mutableStateOf(splitId(initialNoteId).title) }
@@ -337,39 +348,63 @@ fun NoteEditorScreen(
             )
             Spacer(Modifier.size(8.dp))
 
+            // Data-loss guard: ignore editor change events until the off-main
+            // initial read has landed (`loaded`). Either editor mounts with ""
+            // and can emit a setContent echo before the real body loads; saving
+            // that empty echo would clobber the note on disk. Once loaded, all
+            // edits flow through the same debounced save.
+            val handleChange: (String) -> Unit = { newContent ->
+                if (loaded) {
+                    content = newContent
+                    saveJob?.cancel()
+                    saveJob = scope.launch {
+                        delay(400)
+                        // Re-read noteId at fire time so a save that lands after a
+                        // rename writes to the renamed note, not the stale id.
+                        store.write(noteId, newContent)
+                        savedContent = newContent
+                    }
+                }
+            }
+
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                EditorWebView(
-                    content = content,
-                    theme = theme,
-                    autoFocus = false,
-                    notesJson = notesJson,
-                    // Local ![](image.png) resolves against the vault root
-                    // [editor.md:121] (allowFileAccess stays on, see EditorHost).
-                    imageBaseUrl = "file://${store.rootPath}/",
-                    modifier = Modifier.fillMaxSize(),
-                    onOpenNote = onOpenNote,
-                    onPickImage = pickImage,
-                    onSaveImageData = saveImageData,
-                    onChange = { newContent ->
-                        // Data-loss guard: ignore editor change events until the
-                        // off-main initial read has landed (`loaded`). The WebView
-                        // mounts with "" and can emit a setContent echo before the
-                        // real body loads; saving that empty echo would clobber the
-                        // note on disk. Once loaded, all edits flow through.
-                        if (loaded) {
-                            content = newContent
-                            saveJob?.cancel()
-                            saveJob = scope.launch {
-                                delay(400)
-                                // Re-read noteId at fire time so a save that lands
-                                // after a rename writes to the renamed note, not the
-                                // stale id.
-                                store.write(noteId, newContent)
-                                savedContent = newContent
+                if (nativeEditor) {
+                    // Native-editor spike: the Rust engine + AppCompatEditText
+                    // path (editor-decision.md E1). Content flows via the same
+                    // `content` state; sync-adopt updates it and the update block
+                    // pushes it in (deduped inside setContent).
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            NativeEditorView(ctx).apply {
+                                applyTheme(theme == "dark")
+                                onChange = handleChange
+                                setContent(content)
+                                setNoteIds(store.notes.map { it.id })
                             }
-                        }
-                    },
-                )
+                        },
+                        update = { view ->
+                            view.applyTheme(theme == "dark")
+                            view.onChange = handleChange
+                            view.setContent(content)
+                        },
+                    )
+                } else {
+                    EditorWebView(
+                        content = content,
+                        theme = theme,
+                        autoFocus = false,
+                        notesJson = notesJson,
+                        // Local ![](image.png) resolves against the vault root
+                        // [editor.md:121] (allowFileAccess stays on, see EditorHost).
+                        imageBaseUrl = "file://${store.rootPath}/",
+                        modifier = Modifier.fillMaxSize(),
+                        onOpenNote = onOpenNote,
+                        onPickImage = pickImage,
+                        onSaveImageData = saveImageData,
+                        onChange = handleChange,
+                    )
+                }
             }
 
             // Native markdown toolbar [editor.md]: rendered from the generated

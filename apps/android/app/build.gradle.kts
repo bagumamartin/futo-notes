@@ -36,6 +36,9 @@ android {
         versionCode = (System.getenv("VERSION_CODE") ?: "1").toInt()
         versionName = System.getenv("VERSION_NAME") ?: "0.1.0"
         manifestPlaceholders["appLabel"] = "FUTO Notes"
+        // Instrumented (androidTest) runner for the native-editor layer-2
+        // conformance harness (editor-decision.md E1).
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     signingConfigs {
@@ -132,6 +135,10 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.2")
     // FileProvider (camera capture staging for the editor image picker).
     implementation("androidx.core:core-ktx:1.13.1")
+    // AppCompatEditText — the classic platform text stack the native-editor
+    // spike (docs/plan/editor-decision.md E1) subclasses. Present transitively
+    // via the Material lib, declared here because we depend on it directly.
+    implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
@@ -153,4 +160,10 @@ dependencies {
 
     // JVM unit tests (pure logic only — e.g. SyncManager's seed-URL selection).
     testImplementation("junit:junit:4.13.2")
+
+    // Instrumented tests: the native-editor layer-2 conformance runner drives a
+    // real NativeEditorView on-device against the exported markdown-spec corpus.
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test:core-ktx:1.6.1")
 }
