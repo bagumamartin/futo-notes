@@ -1,21 +1,27 @@
 package com.futo.notes.editor
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Typeface
 import android.text.Editable
 import android.text.Spannable
+import android.text.TextPaint
 import android.text.TextWatcher
 import android.text.style.CharacterStyle
 import android.util.Log
 import android.view.inputmethod.BaseInputConnection
 import androidx.appcompat.widget.AppCompatEditText
 import com.futo.notes.BuildConfig
+import java.io.File
 import uniffi.futo_notes_ffi.BlockRole
 import uniffi.futo_notes_ffi.EditorEngine
 import uniffi.futo_notes_ffi.LineRender
 import uniffi.futo_notes_ffi.LineStyle
 import uniffi.futo_notes_ffi.StyleKind
+import uniffi.futo_notes_ffi.TableData
+import uniffi.futo_notes_ffi.WidgetKind
 import uniffi.futo_notes_ffi.hashText
 
 /**
@@ -42,10 +48,12 @@ import uniffi.futo_notes_ffi.hashText
  *     → post → flush: for each damaged line, engine.lineDecor(line) → spans
  *   selection change → onSelectionChanged → engine.setSelection → reveal damage
  *
- * Widgets (bullets, checkboxes, images, tables) render as their RAW SOURCE
- * markers in this spike — no overlay views (iOS's hard-learned lesson; overlay
- * widgets are a later experiment). Only `concealed` ranges and styled `spans`
- * are applied.
+ * Widgets: images and tables render as ReplacementSpans (E4 / criterion P0-5),
+ * NOT overlay views (iOS's hard-learned 1.5s/keystroke lesson). The concealed
+ * source stays in the Editable, so tapping a widget line reveals its raw
+ * markdown for editing through the ordinary mirror loop (the engine's reveal
+ * semantics do the omission — Kotlin parses no pipes or `![](...)`). Bullets and
+ * checkboxes still render as raw source markers in this spike.
  */
 class NativeEditorView(context: Context) : AppCompatEditText(context) {
 
@@ -75,6 +83,19 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
     /** Debug divergence assertion state (headline experiment result). */
     var divergenceCount = 0
         private set
+
+    /** Vault root for resolving vault-relative image `src` (E4). Set by the
+     *  shell from `store.rootPath`; empty until then (images fall back to raw). */
+    var imageBasePath: String = ""
+
+    /** Decoded + width-scaled bitmaps keyed by `src@availWidth`. A note's images
+     *  are decoded once, not per restyle (reveal/blur re-runs applyLine). */
+    private val bitmapCache = HashMap<String, Bitmap?>()
+
+    /** Per-flush map: table CONTINUATION line index → the row it renders, built
+     *  when the TableFirst line is styled (its widget carries the whole table).
+     *  Region-scoped reveal damage keeps a table's lines in one restyle pass. */
+    private val tablePlans = HashMap<Int, TableRowPlan>()
 
     private var palette = EditorPalette.of(dark = false)
 
@@ -115,6 +136,8 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         val engine = EditorEngine(markdown)
         this.engine = engine
         pendingDamage.clear()
+        tablePlans.clear()
+        bitmapCache.clear()
         suppressWatcher = true
         setText(markdown)
         suppressWatcher = false
@@ -222,6 +245,7 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         val lineCount = engine.lineCount().toInt()
         val ranges = mergedRanges(pendingDamage, lineCount)
         pendingDamage.clear()
+        tablePlans.clear()
         if (BuildConfig.DEBUG) Log.d(TAG, "flush applied ${ranges.size} range(s); divergences=$divergenceCount")
         for (range in ranges) applyStyles(range)
     }
@@ -266,14 +290,14 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
                 if (line < 0 || line >= lineCount) continue
                 val lineStart = starts[line]
                 val lineEnd = if (line + 1 < lineCount) starts[line + 1] - 1 else editable.length
-                applyLine(editable, engine.lineDecor(line.toUInt()), lineStart, lineEnd)
+                applyLine(editable, engine.lineDecor(line.toUInt()), lineStart, lineEnd, line)
             }
         } finally {
             isApplyingSpans = false
         }
     }
 
-    private fun applyLine(editable: Editable, render: LineRender, lineStart: Int, lineEnd: Int) {
+    private fun applyLine(editable: Editable, render: LineRender, lineStart: Int, lineEnd: Int, line: Int) {
         // Reset: drop every FutoSpan overlapping this line, then reapply from
         // scratch (idempotent per line — a conceal↔reveal swap can't leave a
         // stale span behind). Our spans are line-local, so they never cross a
@@ -282,6 +306,10 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
             editable.removeSpan(span)
         }
         if (lineEnd <= lineStart) return
+
+        // Table lines are whole-line grid-row widgets (E4): they own the line,
+        // so short-circuit the normal styling/conceal path.
+        if (applyTableLine(editable, render, lineStart, lineEnd, line)) return
 
         // Line-style base: heading size + weight over the whole line.
         for (style in render.lineStyles) {
@@ -305,6 +333,19 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
             for (kind in span.styles) applyKind(editable, kind, s, e)
         }
 
+        // Image widgets (E4): a bitmap ReplacementSpan over the `![alt](src)`
+        // source range — block (sole-image line) OR inline (mid-paragraph). A
+        // missing/undecodable file stamps nothing, so the raw source shows
+        // (and stays editable). Bullets/checkboxes remain raw source markers.
+        for (widget in render.widgets) {
+            val kind = widget.kind
+            if (kind !is WidgetKind.Image) continue
+            val bmp = loadBitmap(kind.src) ?: continue
+            val s = (lineStart + widget.start.toInt()).coerceIn(lineStart, lineEnd)
+            val e = (lineStart + widget.end.toInt()).coerceIn(s, lineEnd)
+            if (e > s) add(editable, FutoImageSpan(bmp), s, e)
+        }
+
         // Concealed marker ranges (plan D5.1): ~1px + transparent, applied
         // LAST so the transparent foreground wins over any marker styling.
         for (span in render.concealed) {
@@ -314,8 +355,142 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
             add(editable, FutoConcealSpan(), s, e)
             add(editable, FutoFgSpan(Color.TRANSPARENT), s, e)
         }
-        // NOTE: widgets are intentionally left as raw source in this spike.
     }
+
+    /**
+     * Table widget (E4): the engine emits ONE `WidgetKind.Table` (with the whole
+     * `TableData`) on the TableFirst line and marks the rest TableCont. We render
+     * a per-line grid: measure column widths once from the TableFirst data, stamp
+     * a header-row span here, and register each continuation line's row (separator
+     * + body rows) in [tablePlans] for when the flush loop reaches it (region
+     * damage keeps the whole table in one restyle pass, ascending). Returns true
+     * when this line was a table line (styling short-circuits).
+     */
+    private fun applyTableLine(
+        editable: Editable,
+        render: LineRender,
+        lineStart: Int,
+        lineEnd: Int,
+        line: Int,
+    ): Boolean {
+        when (render.blockRole) {
+            BlockRole.TABLE_FIRST -> {
+                val table = render.widgets.firstNotNullOfOrNull { it.kind as? WidgetKind.Table }?.table
+                    ?: return false
+                val metrics = buildTableMetrics(table)
+                tablePlans[line + 1] = TableRowPlan(metrics, emptyList(), TableRowKind.SEPARATOR)
+                for (i in table.rows.indices) {
+                    tablePlans[line + 2 + i] = TableRowPlan(metrics, table.rows[i], TableRowKind.BODY)
+                }
+                add(editable, FutoTableRowSpan(metrics, table.headers, TableRowKind.HEADER), lineStart, lineEnd)
+                return true
+            }
+            BlockRole.TABLE_CONT -> {
+                val plan = tablePlans[line]
+                if (plan != null) {
+                    add(editable, FutoTableRowSpan(plan.metrics, plan.cells, plan.kind), lineStart, lineEnd)
+                    return true
+                }
+                // TableFirst wasn't in this restyle range (shouldn't happen given
+                // region-scoped reveal damage). Fall back to raw concealed text.
+                if (BuildConfig.DEBUG) Log.w(TAG, "table cont line $line without metrics; raw fallback")
+                return false
+            }
+            else -> return false
+        }
+    }
+
+    /** Measure a table's shared geometry once (column widths = max cell width per
+     *  column across header + all body rows), capped to the content width. */
+    private fun buildTableMetrics(table: TableData): TableMetrics {
+        val density = resources.displayMetrics.density
+        val padH = 10f * density
+        val padV = 6f * density
+        val bodyPaint = TextPaint(paint).apply {
+            textSize = this@NativeEditorView.textSize
+            color = palette.text
+        }
+        val headerPaint = TextPaint(bodyPaint).apply {
+            typeface = Typeface.create(bodyPaint.typeface, Typeface.BOLD)
+        }
+        val cols = table.headers.size.coerceAtLeast(1)
+        val widths = FloatArray(cols)
+        fun consider(cells: List<String>, p: TextPaint) {
+            for (i in 0 until cols) {
+                val w = p.measureText(cells.getOrNull(i).orEmpty()) + 2 * padH
+                if (w > widths[i]) widths[i] = w
+            }
+        }
+        consider(table.headers, headerPaint)
+        for (r in table.rows) consider(r, bodyPaint)
+        for (i in widths.indices) widths[i] = widths[i].coerceAtLeast(24f * density)
+        var total = widths.sum()
+        val avail = (width - paddingLeft - paddingRight).toFloat()
+        if (avail > 0 && total > avail) {
+            val k = avail / total
+            for (i in widths.indices) widths[i] *= k
+            total = avail
+        }
+        val fm = bodyPaint.fontMetrics
+        return TableMetrics(
+            colWidths = widths,
+            alignments = table.alignments,
+            rowHeight = (fm.descent - fm.ascent) + 2 * padV,
+            separatorHeight = 2f * density,
+            cellPadH = padH,
+            totalWidth = total,
+            headerBg = palette.tableHeaderBg,
+            border = palette.tableBorder,
+            bodyPaint = bodyPaint,
+            headerPaint = headerPaint,
+        )
+    }
+
+    /** Decode + width-scale a vault-relative image `src`, cached by `src@width`.
+     *  Returns null (→ raw-source fallback) for a blank src or a missing/
+     *  undecodable file. Decode is synchronous on the flush (spike simplicity);
+     *  the per-note cache keeps it off the per-keystroke path. */
+    private fun loadBitmap(src: String): Bitmap? {
+        if (src.isBlank()) return null
+        val avail = (width - paddingLeft - paddingRight)
+            .let { if (it > 0) it else resources.displayMetrics.widthPixels }
+        val key = "$src@$avail"
+        bitmapCache[key]?.let { return it }
+        if (bitmapCache.containsKey(key)) return null
+        val file = File(imageBasePath, src)
+        if (imageBasePath.isBlank() || !file.isFile) {
+            bitmapCache[key] = null
+            return null
+        }
+        val decoded = runCatching { BitmapFactory.decodeFile(file.absolutePath) }.getOrNull()
+        val scaled = decoded?.let { scaleToWidth(it, avail) }
+        bitmapCache[key] = scaled
+        return scaled
+    }
+
+    private fun scaleToWidth(bmp: Bitmap, avail: Int): Bitmap {
+        val maxH = (resources.displayMetrics.heightPixels * 0.5f)
+        val w = bmp.width.toFloat()
+        val h = bmp.height.toFloat()
+        if (w <= 0f || h <= 0f) return bmp
+        var scale = 1f
+        if (w > avail) scale = avail / w
+        if (h * scale > maxH) scale = maxH / h
+        if (scale >= 1f) return bmp
+        return Bitmap.createScaledBitmap(
+            bmp,
+            (w * scale).toInt().coerceAtLeast(1),
+            (h * scale).toInt().coerceAtLeast(1),
+            true,
+        )
+    }
+
+    /** A table's shared geometry + one row's cells (a [tablePlans] entry). */
+    private class TableRowPlan(
+        val metrics: TableMetrics,
+        val cells: List<String>,
+        val kind: TableRowKind,
+    )
 
     private fun applyKind(editable: Editable, kind: StyleKind, s: Int, e: Int) {
         when (kind) {
@@ -361,6 +536,21 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
             else -> 0.95f
         }
 
+    /** Widget geometry depends on the view width (image scale, table column
+     *  cap). The initial restyle runs pre-layout (width 0), so re-run the full
+     *  restyle the first time we get a real width, and on width changes. */
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val engine = engine ?: return
+        if (w > 0 && w != oldw && (text?.isNotEmpty() == true)) {
+            bitmapCache.clear()
+            post {
+                tablePlans.clear()
+                applyStyles(0 until engine.lineCount().toInt())
+            }
+        }
+    }
+
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         runCatching { engine?.close() }
@@ -384,6 +574,8 @@ private data class EditorPalette(
     val quote: Int,
     val inlineCodeBg: Int,
     val tagBg: Int,
+    val tableHeaderBg: Int,
+    val tableBorder: Int,
 ) {
     companion object {
         fun of(dark: Boolean): EditorPalette {
@@ -395,6 +587,8 @@ private data class EditorPalette(
                 quote = if (dark) Color.rgb(0xA8, 0xA8, 0xA8) else Color.rgb(0x66, 0x66, 0x66),
                 inlineCodeBg = if (dark) Color.argb(0x30, 0xFF, 0xFF, 0xFF) else Color.argb(0x18, 0x00, 0x00, 0x00),
                 tagBg = Color.argb(0x26, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                tableHeaderBg = if (dark) Color.argb(0x24, 0xFF, 0xFF, 0xFF) else Color.argb(0x14, 0x00, 0x00, 0x00),
+                tableBorder = if (dark) Color.rgb(0x55, 0x55, 0x55) else Color.rgb(0xC8, 0xC8, 0xC8),
             )
         }
     }

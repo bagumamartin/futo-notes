@@ -377,6 +377,7 @@ fun NoteEditorScreen(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
                             NativeEditorView(ctx).apply {
+                                imageBasePath = store.rootPath
                                 applyTheme(theme == "dark")
                                 onChange = handleChange
                                 setContent(content)
@@ -384,6 +385,7 @@ fun NoteEditorScreen(
                             }
                         },
                         update = { view ->
+                            view.imageBasePath = store.rootPath
                             view.applyTheme(theme == "dark")
                             view.onChange = handleChange
                             view.setContent(content)
