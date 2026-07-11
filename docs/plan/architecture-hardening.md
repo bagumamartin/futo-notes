@@ -525,6 +525,8 @@ Deferred to PKT-12 (recorded): **S4/S11** — ambiguous-POST idempotency + no ch
 
 Gate steps after the fix pass: re-run full verification (sync tests + cross-platform harness), then `/sync-adversarial` against the FIXED tree, then Codex re-review scoped to the fix commits. PKT-2 does not merge before all three.
 
+**Fix-pass state (2026-07-11):** DONE — 4 commits `0a55c91` (S1/S2/S5: collect-then-verify apply_tombstone_reconcile, checked removes, NotFound-vs-transient + cursor cap + selective ancestry), `8833437` (S9/S7: MergedClean-shaped merge-onto-tombstone outcome + shared post_new_blob_object arm), `ebe177a` (S3 CONFIRMED + fixed: dedup losers local-only, no server DELETE, winner survives), `a56b715` (S10/S6/S8). 138 sync tests, 29/29 harness, clippy clean. S4/S11 untouched (PKT-12). Remaining gate: /sync-adversarial + Codex re-review (in flight).
+
 ### MR state (2026-07-11)
 - !58 fix/stale-docs (PKT-9) — https://gitlab.futo.org/futo-notes/futo-notes/-/merge_requests/58
 - !59 feat/desktop-note-trash (PKT-11, stacked on !58) — .../merge_requests/59
