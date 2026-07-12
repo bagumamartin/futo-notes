@@ -7,6 +7,8 @@
 mod keymap;
 mod menus;
 mod paths;
+#[cfg(debug_assertions)]
+mod perf_probe;
 mod persist;
 mod services;
 mod store;
@@ -244,5 +246,9 @@ fn main() {
         // later launch pings us (no-op if the guard is disabled/secondary).
         instance.listen_if_primary(window, cx);
         cx.activate(true);
+        // DEBUG-only large-note feel probe (editor-decision P1-7/P2-9). No-op
+        // unless FUTO_PERF_PROBE=1; drives the real editor + quits when done.
+        #[cfg(debug_assertions)]
+        perf_probe::maybe_start(window, cx);
     });
 }

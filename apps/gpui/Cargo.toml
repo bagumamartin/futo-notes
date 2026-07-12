@@ -56,3 +56,8 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 
 [dev-dependencies]
 tempfile = "3"
+# Headless large-note render bench (tests/perf_headless.rs): drives the real
+# MarkdownEditor entity through gpui's test window (deterministic fake shaper,
+# no compositor) so per-keystroke/scroll render cost is measurable without a
+# frame-callback-throttled real surface. `#[ignore]` — run explicitly.
+gpui = { version = "0.2.2", features = ["runtime_shaders", "test-support"] }
