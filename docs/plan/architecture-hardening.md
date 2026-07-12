@@ -538,7 +538,7 @@ Gate progress: Codex re-review of fix commits DONE → 2 further P1s, both verif
 - MERGED: !59 (PKT-11 trash — its squash also carried PKT-9's doc fixes), !60 (PKT-1 android-flush).
 - CLOSED: !58 (PKT-9) — zero-commit rebase after !59's squash; the one conflicting hunk (types.ts) would have REGRESSED main's now-correct trash comment; closed with explanation, not merged. PKT-9 content is fully on main.
 - OPEN: !61 feat/arch-gates (PKT-7) · !62 fix/sync-tombstone-safety (PKT-2) · !63 drift-registry (PKT-8, after !61) · !64 merged-clean-reload (PKT-3, after !62) · !65 password-keyring (PKT-5, independent).
-- Codex backfills running on !61/!63 + retro on merged !59 (per the 2026-07-12 every-MR-Codex rule) — hold !61/!63 merges until verdicts land.
+- Codex backfills (2026-07-12 every-MR rule) PAID OFF: !63 → 2 P2s (invoke ratchet counts files not call sites; registry omits canonical orchestrator SyncSummary) — pkt8 agent fixing+pushing. !61 → 2 P2s (commented-out invoke counts as live caller; platform-discipline regex misses side-effect + multiline dynamic imports) — mr61-gatefix agent fixing+pushing. **HOLD !61/!63 merges until both fix commits are pushed + pipelines green.** Retro !59 review still running.
 - GOTCHA discovered: refactor-desktop-rust was SQUASH-merged, so e2bac3b is NOT in main's history — all three branches based on it were rebased with `git rebase --onto origin/main e2bac3b <branch>` (clean, no conflicts; diffs verified identical; Android JVM suite re-run green post-rebase) and force-pushed. Any other branch based on e2bac3b needs the same treatment (PKT-2's fix/sync-tombstone-safety is based on main @ 618c67a — unaffected).
 - Pipeline monitor armed in-session; merge order: !58 → !59 → !60/!61 any order.
 
