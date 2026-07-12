@@ -451,6 +451,10 @@ registry size stable or shrinking after P1.
   fails twice (AGENTS.md two-strikes rule); (c) optional executor for
   self-contained scaffolds (e.g. L2-1 `BlobServer` trait-out). Run
   `/codex:setup` once per session before first Codex use.
+  **(d) EVERY MR gets at least one plain Codex review before merge — no
+  exceptions for mechanical/docs packets (Justin, 2026-07-12; !58/!59/!61/!63
+  initially shipped on orchestrator adjudication alone — !61/!63 backfilled,
+  !59 retro-reviewed post-merge).**
 - **Rationale (empirical, from the originating audit):** same-model fan-out
   missed 4 seam bugs that Codex caught — cross-model diversity goes where
   judgment is (review/diagnosis), harness-integrated Claude models go where
