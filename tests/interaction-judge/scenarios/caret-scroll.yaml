@@ -1,0 +1,20 @@
+name: caret-scroll
+kind: caret-scroll
+description: >
+  Place the caret on line 10 with a real tap, dismiss the keyboard, then fling
+  down twice and back up. Three invariants, diffed native vs CM6:
+    (a) the caret's SOURCE offset must not change while scrolling;
+    (b) when the caret's line scrolls off-screen, the caret rect must go
+        off-screen with it (native: rect outside the view band; CM6: coordsAtPos
+        returns null) — never float at a stale on-screen position;
+    (c) scrolling back up, the caret rect must re-anchor to its line.
+  Reproduces the "caret misbehaves on scroll" report.
+generate: prose-2500
+setup:
+  caretLine: 10 # 1-based human line
+gesture:
+  swipe: { x: 540, y1: 1700, y2: 400, durationMs: 200 }
+  downSwipes: 2
+  upSwipes: 2
+  gapMs: 500
+  settleMs: 700

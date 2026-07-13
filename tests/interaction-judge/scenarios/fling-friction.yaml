@@ -1,0 +1,18 @@
+name: fling-friction
+kind: fling
+description: >
+  A ~2,500-line mixed note (prose + lists + quotes + headings) flung with three
+  identical downward swipes. Both legs receive the IDENTICAL adb swipe; the
+  scroll curve is sampled for ~3.2s. Travel is normalised to CSS px (native
+  device-px ÷ devicePixelRatio) so the two legs are comparable, and the native
+  leg must travel at least 70% as far as the CM6 oracle. Reproduces the
+  "native scroll feels high-friction vs CM6" report.
+generate: prose-2500
+gesture:
+  swipes: 3
+  swipe: { x: 540, y1: 1700, y2: 500, durationMs: 120 }
+  gapMs: 550
+  sampleMs: 3200
+  sampleIntervalMs: 25
+assert:
+  nativeTravelRatioMin: 0.70
