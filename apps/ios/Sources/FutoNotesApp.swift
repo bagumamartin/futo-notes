@@ -26,6 +26,44 @@ struct FutoNotesApp: App {
 
     var body: some Scene {
         WindowGroup {
+            #if DEBUG
+                if ProbeHub.harnessEnabled {
+                    ProbeHarnessView().ignoresSafeArea()
+                } else {
+                    appRoot
+                }
+            #else
+                appRoot
+            #endif
+        }
+        // Pause the SSE stream while backgrounded and re-open it on foreground —
+        // a fresh `ready` then drives a catch-up pull. Mirrors Android's
+        // onStart/onStop.
+        .onChange(of: scenePhase) { _, newPhase in
+            switch newPhase {
+            case .active:
+                sync.resumeLiveAsync()
+            case .inactive:
+                // Flush the open editor's pending edit at the FIRST leave-active
+                // signal — an edit caught inside the 400 ms autosave debounce
+                // would otherwise be lost to jetsam (F8). `.inactive` precedes
+                // `.background`, so flushing here gives the write the most time to
+                // land. Idempotent: a no-op when the draft is clean. Live sync is
+                // left alone (a brief inactive — banner / control center — must
+                // not tear down the SSE stream).
+                store.flushPendingEditor()
+            case .background:
+                // Belt-and-suspenders flush (a phase can jump straight to
+                // background), then pause the SSE stream.
+                store.flushPendingEditor()
+                sync.pauseLive()
+            @unknown default:
+                break
+            }
+        }
+    }
+
+    @ViewBuilder private var appRoot: some View {
             NoteListView()
                 .environmentObject(store)
                 .environmentObject(sync)
@@ -66,31 +104,5 @@ struct FutoNotesApp: App {
                     await crash.processPendingReports()
                     await sync.restoreSession(notesRoot: store.notesRoot.path)
                 }
-        }
-        // Pause the SSE stream while backgrounded and re-open it on foreground —
-        // a fresh `ready` then drives a catch-up pull. Mirrors Android's
-        // onStart/onStop.
-        .onChange(of: scenePhase) { _, newPhase in
-            switch newPhase {
-            case .active:
-                sync.resumeLiveAsync()
-            case .inactive:
-                // Flush the open editor's pending edit at the FIRST leave-active
-                // signal — an edit caught inside the 400 ms autosave debounce
-                // would otherwise be lost to jetsam (F8). `.inactive` precedes
-                // `.background`, so flushing here gives the write the most time to
-                // land. Idempotent: a no-op when the draft is clean. Live sync is
-                // left alone (a brief inactive — banner / control center — must
-                // not tear down the SSE stream).
-                store.flushPendingEditor()
-            case .background:
-                // Belt-and-suspenders flush (a phase can jump straight to
-                // background), then pause the SSE stream.
-                store.flushPendingEditor()
-                sync.pauseLive()
-            @unknown default:
-                break
-            }
-        }
     }
 }

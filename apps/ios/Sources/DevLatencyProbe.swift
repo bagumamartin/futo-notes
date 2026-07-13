@@ -338,6 +338,7 @@
                     }
                 }
             }
+            installNativeDrivers()
             print("[probe] hub installed (futo.probe.dump/reset/web.install/web.type)")
         }
 
