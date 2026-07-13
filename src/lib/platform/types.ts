@@ -76,7 +76,7 @@ export interface FileSystem {
   renameNote(oldId: string, newId: string): Promise<string>;
   /** Delete a note routed through the system trash on desktop (recoverable).
    *  Wired to the app's note delete flow via `deleteNoteFileToTrash`
-   *  (`fileSystem.ts`), which falls back to `deleteNoteFile` (permanent)
+   *  (`src/features/notes/noteFiles.ts`), which falls back to `deleteNoteFile` (permanent)
    *  on platforms that don't implement this. */
   deleteNoteToTrash?(id: string): Promise<void>;
 }

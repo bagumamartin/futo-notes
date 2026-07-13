@@ -12,7 +12,7 @@ vi.mock('$lib/platform', async () => {
 
 // Capture toasts (K3 surfaces delete failures through showGlobalToast).
 const toastMock = vi.hoisted(() => ({ messages: [] as string[] }));
-vi.mock('./toast', () => ({
+vi.mock('$shared/notifications/toastBus', () => ({
   showGlobalToast: (m: string) => toastMock.messages.push(m),
   onToast: () => () => {},
 }));
@@ -71,8 +71,8 @@ async function fresh() {
   const platform = await import('$lib/platform');
   platform.testFS._reset();
   kr.store.clear();
-  const appState = await import('./appState');
-  const svc = await import('./syncServiceE2ee');
+  const appState = await import('$shared/state/appState');
+  const svc = await import('$features/sync/syncServiceE2ee');
   return { platform, appState, svc };
 }
 
@@ -80,8 +80,8 @@ async function fresh() {
 async function reboot() {
   vi.resetModules();
   const platform = await import('$lib/platform');
-  const appState = await import('./appState');
-  const svc = await import('./syncServiceE2ee');
+  const appState = await import('$shared/state/appState');
+  const svc = await import('$features/sync/syncServiceE2ee');
   return { platform, appState, svc };
 }
 

@@ -65,12 +65,12 @@ export function createCurrentNoteActions(options: CurrentNoteActionOptions) {
     const id = options.getNoteId();
     if (!id || id === 'new') return;
     try {
-      const [{ getConfig }, { writeText }] = await Promise.all([
+      const [{ getConfig }, { writeClipboardText }] = await Promise.all([
         import('$lib/platform/tauri'),
-        import('@tauri-apps/plugin-clipboard-manager'),
+        import('$lib/platform/tauri/clipboard'),
       ]);
       const config = await getConfig();
-      await writeText(`${config.notesDir}/${id}.md`);
+      await writeClipboardText(`${config.notesDir}/${id}.md`);
       options.showToast('Path copied');
     } catch {
       options.showToast('Failed to copy path');

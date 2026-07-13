@@ -10,8 +10,8 @@ vi.mock('$features/search/searchEngine', () => ({
 }));
 
 import { testFS } from '$lib/platform';
-import { writeSuppressor } from './writeSuppression';
-import { deleteNoteFileToTrash } from './fileSystem';
+import { deleteNoteFileToTrash } from '$features/notes/noteFiles';
+import { writeSuppressor } from '$features/sync/writeSuppression';
 
 beforeEach(() => {
   testFS._reset();

@@ -19,7 +19,7 @@
           "pattern": "export function makePreview"
         },
         {
-          "location": "src/lib/wikilinks.ts",
+          "location": "src/features/editor/wikilinks.ts",
           "pattern": "export function resolveWikilink"
         },
         {
@@ -98,7 +98,7 @@
       "note": "PARTIAL: TS is fully locked against the fixture. Kotlin's SyncManagerDefaultsTest.kt hand-mirrors a 5-case subset instead of reading server-url.json (L1-5 plan: make it read the full fixture). Swift is genuinely UNLOCKED pending an iOS test target (L1-4).",
       "copies": [
         {
-          "location": "src/lib/syncServiceE2ee.ts",
+          "location": "src/features/sync/syncServiceE2ee.ts",
           "pattern": "function validateSyncServerUrl"
         },
         {
@@ -116,7 +116,7 @@
           "kind": "fixture"
         },
         {
-          "path": "src/lib/syncServiceE2ee.test.ts",
+          "path": "src/features/sync/syncServiceE2ee.test.ts",
           "kind": "test"
         },
         {
@@ -140,9 +140,9 @@
     },
     {
       "concept": "image-extension-set",
-      "description": "The accepted-image-extension list. PKT-6 (D4) unified it onto a SINGLE canonical Rust definition (crates/futo-notes-core/src/image.rs) + its conformance-locked TS mirror (packages/shared/src/sync.ts); futo-notes-model, apps/tauri image_commands.rs, src/lib/images.ts, and the tauri.ts picker all now DERIVE from those (import/re-export, cannot drift) and are no longer independent copies. The remaining hand-maintained listings are the tauri.ts MIME map (keys) and the two native shells (Swift/Kotlin), which have no Rust/TS binding to import.",
+      "description": "The accepted-image-extension list. PKT-6 (D4) unified it onto a SINGLE canonical Rust definition (crates/futo-notes-core/src/image.rs) + its conformance-locked TS mirror (packages/shared/src/sync.ts); futo-notes-model, apps/tauri image_commands.rs, src/shared/media/imageFiles.ts, and the tauri.ts picker all now DERIVE from those (import/re-export, cannot drift) and are no longer independent copies. The remaining hand-maintained listings are the platform image MIME map (keys) and the two native shells (Swift/Kotlin), which have no Rust/TS binding to import.",
       "lockStatus": "partial",
-      "note": "PARTIAL. LOCKED: packages/shared/src/sync.ts and crates/futo-notes-core/src/image.rs agree bit-for-bit via tests/conformance/constants.json (imageExtensions) — model::IMAGE_EXTENSIONS re-exports core, so conformance.rs's constants gate + constantsConformance.test.ts pin both. UNLOCKED hand-copies: src/lib/platform/tauri.ts's IMAGE_EXTENSION_MIME map (keys are the ext set; an object literal, so the token-cluster scan can't see it), apps/ios/Sources/EditorImages.swift, and apps/android/app/src/main/java/com/futo/notes/ImagePicker.kt (native, no shared-package import; PKT-10 / L1-3 territory). Copies DROPPED as pure derivations post-PKT-6: crates/futo-notes-model/src/image.rs (re-exports core), apps/tauri/src-tauri/src/image_commands.rs (uses core), src/lib/images.ts (derives from @futo-notes/shared), and the tauri.ts picker filter (spreads @futo-notes/shared IMAGE_EXTENSIONS).",
+      "note": "PARTIAL. LOCKED: packages/shared/src/sync.ts and crates/futo-notes-core/src/image.rs agree bit-for-bit via tests/conformance/constants.json (imageExtensions) — model::IMAGE_EXTENSIONS re-exports core, so conformance.rs's constants gate + constantsConformance.test.ts pin both. UNLOCKED hand-copies: src/lib/platform/tauri/imageUrls.ts's IMAGE_MIME_TYPES map (keys are the ext set; an object literal, so the token-cluster scan can't see it), apps/ios/Sources/EditorImages.swift, and apps/android/app/src/main/java/com/futo/notes/ImagePicker.kt (native, no shared-package import; PKT-10 / L1-3 territory). Copies DROPPED as pure derivations post-PKT-6: crates/futo-notes-model/src/image.rs (re-exports core), apps/tauri/src-tauri/src/image_commands.rs (uses core), src/shared/media/imageFiles.ts (derives from @futo-notes/shared), and the tauri.ts picker filter (spreads @futo-notes/shared IMAGE_EXTENSIONS).",
       "copies": [
         {
           "location": "crates/futo-notes-core/src/image.rs",
@@ -153,8 +153,8 @@
           "pattern": "export const IMAGE_EXTENSIONS"
         },
         {
-          "location": "src/lib/platform/tauri.ts",
-          "pattern": "IMAGE_EXTENSION_MIME"
+          "location": "src/lib/platform/tauri/imageUrls.ts",
+          "pattern": "IMAGE_MIME_TYPES"
         },
         {
           "location": "apps/ios/Sources/EditorImages.swift",
@@ -207,7 +207,7 @@
       "lockStatus": "unlocked",
       "copies": [
         {
-          "location": "src/lib/notes.svelte.ts",
+          "location": "src/features/notes/notes.svelte.ts",
           "pattern": "b\\.modificationTime\\s*-\\s*a\\.modificationTime\\s*\\|\\|\\s*a\\.id\\.localeCompare\\(b\\.id\\)"
         },
         {
@@ -254,7 +254,7 @@
           "pattern": "const SUPPRESSION_WINDOW_MS"
         },
         {
-          "location": "src/lib/writeSuppression.ts",
+          "location": "src/features/sync/writeSuppression.ts",
           "pattern": "LOCAL_WRITE_TTL_MS|SYNC_WRITE_TTL_MS"
         }
       ],
@@ -284,7 +284,7 @@
           "pattern": "pub struct SyncFailure\\b"
         },
         {
-          "location": "src/lib/syncServiceE2ee.ts",
+          "location": "src/features/sync/syncServiceE2ee.ts",
           "pattern": "SyncSummary\\b"
         },
         {

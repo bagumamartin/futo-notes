@@ -12,13 +12,7 @@ import {
   exists as fsExists,
   stat,
 } from '@tauri-apps/plugin-fs';
-import type {
-  DirFileEntry,
-  PlatformFS,
-  NoteFile,
-  FolderEntry,
-  NotePreviewMeta,
-} from './types';
+import type { DirFileEntry, PlatformFS, NoteFile, FolderEntry, NotePreviewMeta } from './types';
 import { IMAGE_EXTENSIONS } from '@futo-notes/shared';
 import { noteParentDir, safeAppdataPath } from './pathSafety';
 import { writeAtomicText } from './atomicWrite';

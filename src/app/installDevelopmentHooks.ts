@@ -30,7 +30,7 @@ export function installDevelopmentHooks(): void {
       createFolder: (path: string) => fs.createFolder(path),
       renameFolder: (from: string, to: string) => fs.renameFolder(from, to),
       deleteFolder: (path: string) => fs.deleteFolder(path),
-      moveNote: (fromId: string, toId: string) => fs.moveNote(fromId, toId),
+      moveNote: (fromId: string, toId: string) => fs.renameNote(fromId, toId),
       moveNoteWithCollisions: moveNote,
     },
     __testSearch: {
