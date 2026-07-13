@@ -33,7 +33,7 @@ function emptyFolder(path: string): FolderNode {
 
 describe('buildFolderTree', () => {
   it('returns flat note list when no folders', () => {
-    const tree = buildFolderTree([note('a'), note('b')]);
+    const tree = buildFolderTree([note('a'), note('b')], new Set());
     expect(tree.map((n) => (n.type === 'folder' ? `D:${n.path}` : `N:${n.note.id}`))).toEqual([
       'N:a',
       'N:b',
@@ -41,7 +41,7 @@ describe('buildFolderTree', () => {
   });
 
   it('groups notes under shared parent folder', () => {
-    const tree = buildFolderTree([note('Specs/foo'), note('Specs/bar'), note('top')]);
+    const tree = buildFolderTree([note('Specs/foo'), note('Specs/bar'), note('top')], new Set());
     expect(tree.map((n) => (n.type === 'folder' ? `D:${n.path}` : `N:${n.note.id}`))).toEqual([
       'D:Specs',
       'N:top',
@@ -57,7 +57,7 @@ describe('buildFolderTree', () => {
   });
 
   it('handles nested paths', () => {
-    const tree = buildFolderTree([note('A/B/C/leaf')]);
+    const tree = buildFolderTree([note('A/B/C/leaf')], new Set());
     expect(tree.length).toBe(1);
     const a = tree[0];
     expect(a.type).toBe('folder');
@@ -84,7 +84,7 @@ describe('buildFolderTree', () => {
 
   it('sorts folders alphabetically and folders-before-notes', () => {
     const notes = [note('zebra'), note('Alpha/foo'), note('Beta/bar'), note('apple')];
-    const tree = buildFolderTree(notes);
+    const tree = buildFolderTree(notes, new Set());
     const ids = tree.map((n) => (n.type === 'folder' ? `D:${n.path}` : `N:${n.note.id}`));
     expect(ids).toEqual(['D:Alpha', 'D:Beta', 'N:zebra', 'N:apple']);
   });
@@ -93,7 +93,7 @@ describe('buildFolderTree', () => {
 describe('flattenTree', () => {
   it('respects open/closed state via isFolderOpen', () => {
     const notes = [note('Specs/foo'), note('top')];
-    const tree = buildFolderTree(notes);
+    const tree = buildFolderTree(notes, new Set());
     const flat = flatten(tree);
     expect(flat).toContain('D:Specs');
     expect(flat).toContain('N:top');
@@ -117,7 +117,7 @@ describe('flattenTree', () => {
   });
 
   it('emits no placeholder for an open folder with children', () => {
-    const tree = buildFolderTree([note('Specs/foo')]);
+    const tree = buildFolderTree([note('Specs/foo')], new Set());
     try {
       setFolderOpen('Specs', true);
       expect(flatten(tree)).toEqual(['D:Specs', 'N:Specs/foo']);

@@ -42,7 +42,7 @@ function sortTreeLevel(nodes: TreeNode[]): void {
 
 export function buildFolderTree(
   notes: NotePreview[],
-  emptyFolderPaths: ReadonlySet<string> = new Set(),
+  emptyFolderPaths: ReadonlySet<string>,
 ): TreeNode[] {
   const folders = new Map<string, FolderNode>();
   const roots: TreeNode[] = [];

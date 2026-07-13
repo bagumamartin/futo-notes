@@ -1,5 +1,6 @@
 <script lang="ts">
   import { buildFolderTree, type TreeNode, type FolderNode } from './folderTree';
+  import { getEmptyFolders } from './emptyFolders.svelte';
   import { portal } from '$shared/dom/portal';
   import type { NotePreview } from '$shared/types/note';
 
@@ -38,7 +39,7 @@
     return out;
   }
 
-  const folders = $derived(flattenAll(buildFolderTree(notes)));
+  const folders = $derived(flattenAll(buildFolderTree(notes, getEmptyFolders())));
 </script>
 
 <!-- svelte-ignore a11y_click_events_have_key_events -->
