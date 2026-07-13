@@ -1,10 +1,11 @@
 # Editor Strategy Decision — Full Native vs Full CM6
 
-> **Status: information-gathering. No decision yet.**
-> Created 2026-07-10 from the editor-strategy discussion. This doc fixes the
-> decision criteria BEFORE the remaining experiments run, so the experiments
-> can't become a ratification exercise. Update the Evidence Log as results
-> land; the Verdict section stays empty until every P0 criterion has data.
+> **Status: DIRECTION SET (provisional verdict, §6, 2026-07-13) — mobile goes
+> native on the shared Rust engine; desktop stays CM6/Tauri for now.**
+> Created 2026-07-10. Criteria were fixed before the experiments ran. The
+> §6 ship gates (notably widgets-ON large-note perf and the live-keyboard
+> matrix) must go green per platform before that platform's webview editor
+> is replaced; the Evidence Log keeps accumulating until then.
 
 ## 1. The decision
 
@@ -134,6 +135,63 @@ surface (P1), Swift layer-2 harness (P2)). Analysis lives on main.
   (same discipline as the factory parking) so this doesn't get relitigated
   in three months.
 
-## 6. Verdict
+## 6. Verdict (provisional — direction set 2026-07-13)
 
-*(Empty until every P0 row has data.)*
+**Mobile goes native; desktop stays CM6/Tauri for now.**
+
+- **iOS and Android replace their embedded webview editors** with the native
+  renderers (TextKit 2 / EditText+spans) over the shared Rust engine.
+  Grounds: no P0 kill across the whole falsification campaign; every failure
+  converted to a bounded fix that was implemented and regression-locked
+  within days; seam bugs dominate the webview's recurring cost 4:1 and the
+  native path kills all of them structurally (E6); native selection already
+  exceeds CM6 on iOS (P0-2); both adapters came in far under budget.
+- **Desktop keeps CM6/Tauri** (user decision, 2026-07-13). Rationale: desktop
+  is where the seam never bit (zero desktop incidents in E6 — the whack-a-mole
+  was all mobile), CM6 scroll is excellent there, and the gpui app carries the
+  largest remaining unknowns (dogfood, desktop IME, Windows, packaging).
+  The gpui app + perf probe stay parked on their branch; re-evaluate desktop
+  after the mobile transition ships. CM6's known 10k typing tail (p50 84ms)
+  is accepted for now.
+- **Consequence — the mandatory guard.** This transition state is exactly the
+  two-brains hybrid §1 warns about, so its containment is now policy, not
+  suggestion: the Rust engine is CANONICAL for editor semantics; any editor
+  behavior change lands engine+fixtures first and the CM6 port second, in the
+  same MR; the markdown-spec corpus is the cross-implementation contract
+  (both consumers already run it in CI).
+- **iOS physical rechecks waived as decision gates** (user call: the dictation
+  U+FFFC, ProMotion-probe, and AX fixes are assumed sound — each carries a
+  regression test). They move into the ship gates below.
+
+### Ship gates — per platform, before its native editor replaces the webview
+
+1. **Widgets-ON large-note perf (the gap the campaign left).** Every 10k perf
+   number so far was measured with widgets off: iOS ran under the >2k-line
+   raw-marker fallback, Android's E1 adapter rendered checkboxes/bullets as
+   raw source, and the one widgets-on-at-scale datum is the pre-fix iOS
+   1.56s/keystroke disaster. Implement viewport-scoped widget rendering on
+   both platforms (lifts the iOS >2k fallback; fixes Android's failed scroll
+   gate in the same stroke — checkboxes/bullets as per-line spans on Android,
+   viewport-bounded attachments on iOS), then RE-RUN the 10k A/B with
+   checkboxes, bullets, tables, and images actually rendering. Gates:
+   open ≤1s, typing p95 ≤2× CM6, scroll hitch ≤2% — same thresholds as P0-3.
+2. **Live-keyboard matrix.** Android: GBoard + FUTO Keyboard + one OEM —
+   composition w/ candidate bar, swipe, autocorrect at marker boundaries
+   (the least-derisked item left anywhere). iOS: the waived physical
+   rechecks — fresh-note dictation, 10s scroll run, VoiceOver reading order
+   + checkbox toggle.
+3. **Device a11y pass** (VoiceOver / TalkBack) using the engine-derived
+   reading tree — treat as a blocker, not a launch-day surprise.
+4. **Feature parity vs docs/spec/editor.md** — toolbar exec map, wikilink
+   autocomplete, image paste, link follow — checked per platform, plus the
+   layer-2 conformance harness green on device (already standing).
+
+### Next steps (condensed)
+
+1. **Widgets-on viewport rendering + 10k re-measure, both platforms** — one
+   workstream; subsumes the Android scroll fix, the iOS fallback lift, and
+   ship-gate 1.
+2. **Android live-keyboard matrix** (ship-gate 2's unknown half).
+3. **Cut the transition plan**: rebase/extract the engine + adapters from the
+   POC branch onto main behind the debug pref, then walk ship-gates 2–4 per
+   platform and flip the default when a platform goes green.
