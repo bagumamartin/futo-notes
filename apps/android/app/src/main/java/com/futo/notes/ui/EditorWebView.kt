@@ -79,7 +79,20 @@ fun EditorWebView(
     DisposableEffect(Unit) {
         val token =
             host.attach(autoFocus, onChange, onReady, onOpenNote, onPickImage, onSaveImageData)
-        onDispose { host.detach(token) }
+        // Publish the CM6 webview to the interaction-judge state hook so the
+        // host can resolve its on-screen origin (the oracle leg maps CDP client
+        // rects → screen px via this origin × devicePixelRatio). Debug only.
+        if (com.futo.notes.BuildConfig.DEBUG) {
+            com.futo.notes.editor.EditorDebugRegistry.current = host.webView
+        }
+        onDispose {
+            host.detach(token)
+            if (com.futo.notes.BuildConfig.DEBUG &&
+                com.futo.notes.editor.EditorDebugRegistry.current === host.webView
+            ) {
+                com.futo.notes.editor.EditorDebugRegistry.current = null
+            }
+        }
     }
 
     // Re-adopt the WebView whenever the host rebuilds it (renderer-process

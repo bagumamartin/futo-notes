@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug-only additions. The interaction-judge state hook
+     (tests/interaction-judge/) reads editor state over `adb shell content
+     query`, so the provider must be exported for the shell uid to reach it.
+     It is read-only and reports geometry + content hashes only (never note
+     text), and this manifest is merged into DEBUG builds only, so it never
+     ships. Authority = <applicationId>.debug = com.futo.notes.dev.debug. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <provider
+            android:name="com.futo.notes.debug.EditorStateProvider"
+            android:authorities="${applicationId}.debug"
+            android:exported="true" />
+    </application>
+</manifest>

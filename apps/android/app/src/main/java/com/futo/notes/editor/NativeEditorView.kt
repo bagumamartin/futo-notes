@@ -15,6 +15,7 @@ import android.view.inputmethod.BaseInputConnection
 import androidx.appcompat.widget.AppCompatEditText
 import com.futo.notes.BuildConfig
 import java.io.File
+import org.json.JSONObject
 import uniffi.futo_notes_ffi.BlockRole
 import uniffi.futo_notes_ffi.EditorEngine
 import uniffi.futo_notes_ffi.LineRender
@@ -672,8 +673,18 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         }
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        // Publish to the interaction-judge state hook (debug only — the
+        // provider that reads this exists only in the debug source set).
+        if (BuildConfig.DEBUG) EditorDebugRegistry.current = this
+    }
+
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
+        if (BuildConfig.DEBUG && EditorDebugRegistry.current === this) {
+            EditorDebugRegistry.current = null
+        }
         runCatching { engine?.close() }
         engine = null
     }
@@ -685,6 +696,101 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
     val styledThroughForTesting: Int get() = styledThrough
 
     fun advanceStylingToForTesting(line: Int) = advanceStylingTo(line)
+
+    // ── interaction-judge state hook (debug only) ──
+    // Read on the main thread by EditorStateProvider (src/debug) so the host
+    // harness can compare the native editor's interaction outcomes against the
+    // CM6 webview leg. Everything here is derived, read-only view/engine state.
+
+    /** Document line containing the visual line at pixel `y` (content coords). */
+    private fun docLineForVertical(y: Int): Int {
+        val lay = layout ?: return -1
+        val editable = text ?: return -1
+        return docLineForOffset(lineStarts(editable), lay.getLineStart(lay.getLineForVertical(y)))
+    }
+
+    /** Largest document line whose start offset is <= `charOffset` (binary
+     *  search over the cached line starts). */
+    private fun docLineForOffset(starts: IntArray, charOffset: Int): Int {
+        var lo = 0
+        var hi = starts.size - 1
+        while (lo < hi) {
+            val mid = (lo + hi + 1) / 2
+            if (starts[mid] <= charOffset) lo = mid else hi = mid - 1
+        }
+        return lo
+    }
+
+    private fun lineRectJson(line: Int, loc: IntArray, lay: android.text.Layout): JSONObject {
+        val starts = lineStarts(text ?: return JSONObject().put("docLine", line).put("valid", false))
+        if (line < 0 || line >= starts.size) {
+            return JSONObject().put("docLine", line).put("valid", false)
+        }
+        val vLine = lay.getLineForOffset(starts[line])
+        val top = loc[1] + paddingTop + lay.getLineTop(vLine) - scrollY
+        val bottom = loc[1] + paddingTop + lay.getLineBottom(vLine) - scrollY
+        val left = loc[0] + paddingLeft
+        val right = loc[0] + width - paddingRight
+        return JSONObject()
+            .put("docLine", line)
+            .put("valid", true)
+            .put("left", left)
+            .put("top", top)
+            .put("right", right)
+            .put("bottom", bottom)
+            // On-screen iff the line's band intersects the view's screen band.
+            .put("visible", bottom > loc[1] && top < loc[1] + height)
+    }
+
+    /**
+     * Full native-editor state for the interaction judge. `line >= 0` also
+     * resolves that document line's on-screen rect (semantic tap target). All
+     * coordinates are absolute SCREEN pixels so the host can feed them straight
+     * to `adb shell input tap/swipe`. Must be called on the main thread.
+     */
+    fun debugStateJson(line: Int): String {
+        val loc = IntArray(2)
+        getLocationOnScreen(loc)
+        val o = JSONObject()
+        o.put(
+            "container",
+            JSONObject()
+                .put("kind", "native")
+                .put("x", loc[0])
+                .put("y", loc[1])
+                .put("width", width)
+                .put("height", height),
+        )
+        o.put("scrollY", scrollY)
+        o.put("selStart", selectionStart)
+        o.put("selEnd", selectionEnd)
+        val eng = engine
+        if (eng == null) return o.put("hasEngine", false).toString()
+        o.put("hasEngine", true)
+        o.put("textHash", eng.textHash().toString())
+        val sel = eng.selection()
+        o.put("engAnchor", sel.start.toLong())
+        o.put("engHead", sel.end.toLong())
+        o.put("lineCount", eng.lineCount().toLong())
+        o.put("styledThrough", styledThrough)
+        o.put("divergenceCount", divergenceCount)
+        val lay = layout
+        if (lay != null) {
+            o.put("firstVisibleDocLine", docLineForVertical(scrollY))
+            o.put("lastVisibleDocLine", visibleBottomDocLine())
+            val pos = selectionStart.coerceIn(0, length())
+            val caretVisual = lay.getLineForOffset(pos)
+            o.put(
+                "caret",
+                JSONObject()
+                    .put("x", (loc[0] + paddingLeft + lay.getPrimaryHorizontal(pos)).toInt())
+                    .put("top", loc[1] + paddingTop + lay.getLineTop(caretVisual) - scrollY)
+                    .put("bottom", loc[1] + paddingTop + lay.getLineBottom(caretVisual) - scrollY),
+            )
+            if (line >= 0) o.put("lineRect", lineRectJson(line, loc, lay))
+        }
+        return o.toString()
+    }
 
     private companion object {
         const val TAG = "FutoNativeEditor"
