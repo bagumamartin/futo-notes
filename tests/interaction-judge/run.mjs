@@ -521,7 +521,7 @@ async function runCheckbox(scn, note) {
   setNativePref(true);
   pushNote(note.title, scn.note ?? generate(scn.generate));
   launchApp();
-  const s0 = await openNoteAndWait(note.title, "native");
+  await openNoteAndWait(note.title, "native");
   await delay(600);
   {
     const before = provider(`editor?line=${scn.target.taskLine}`);
