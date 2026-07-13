@@ -315,14 +315,6 @@ final class TextKitEditorCore: NSObject {
     /// still bounding overlay work on giant notes.
     private static let overlayViewportPaddingLines = 80
     private static let overlayFallbackVisibleLines = 180
-    /// TextKit overlay widgets are a small-note enhancement. On giant notes
-    /// raw markdown markers are more readable than delayed/misaligned UIKit
-    /// overlay subviews, and they avoid polluting the accessibility tree.
-    private static let widgetOverlayLineLimit = 2_000
-    /// A semantic node per non-empty line is reasonable for normal notes but
-    /// would recreate the giant-note overlay explosion in the AX tree. Giant
-    /// notes keep UITextView's raw, virtualized accessibility fallback.
-    private static let semanticAccessibilityLineLimit = 2_000
     private static let tableRowHeight: CGFloat = 34
     private static let tableSeparatorHeight: CGFloat = 8
 
@@ -1266,8 +1258,11 @@ final class TextKitEditorCore: NSObject {
         }
         let visible = activeOverlayLineRange()
         pruneOverlays(keeping: visible)
-        let widgetLines = Set(widgetsByLine.keys).union(tableRowsByLine.keys)
-        for line in widgetLines.sorted() where visible.contains(line) {
+        // O(viewport), not O(doc): walk only the visible band and materialize
+        // the lines that actually carry widgets. Scanning (and sorting) every
+        // widget line in a 10k note per reposition was the whole-document cost
+        // behind the P5 per-keystroke stall — the band is a few hundred lines.
+        for line in visible where widgetsByLine[line] != nil || tableRowsByLine[line] != nil {
             buildOverlays(line: line)
         }
         materializedOverlayLineRange = visible
@@ -1307,6 +1302,12 @@ final class TextKitEditorCore: NSObject {
                 }
             #endif
             self.rebuildVisibleOverlays()
+            // Keep the blurred reading tree tracking the viewport as VoiceOver
+            // scrolls. Only pay for it when a screen reader is actually running
+            // — ordinary scrolling (and the perf probe) does no AX work here.
+            if UIAccessibility.isVoiceOverRunning {
+                self.refreshAccessibilityElements()
+            }
         }
     }
 
@@ -1318,10 +1319,10 @@ final class TextKitEditorCore: NSObject {
         overlayLineRange(padding: Self.overlayViewportPaddingLines)
     }
 
-    private var rendersWidgetOverlays: Bool {
-        guard let engine else { return false }
-        return Int(engine.lineCount()) <= Self.widgetOverlayLineLimit
-    }
+    /// Overlays are viewport-materialized at ANY note size (ship-gate 1):
+    /// only the visible band ± prefetch carries subviews, so there is no
+    /// giant-note fallback to raw markers. This just gates on a live engine.
+    private var rendersWidgetOverlays: Bool { engine != nil }
 
     private func materializedOverlaysCoverViewport() -> Bool {
         guard let materialized = materializedOverlayLineRange else { return false }
@@ -1628,17 +1629,21 @@ final class TextKitEditorCore: NSObject {
     /// text-input accessibility takes over so character/word rotors, dictation,
     /// and selection remain system-owned.
     private func refreshAccessibilityElements() {
-        guard let engine, !textView.isFirstResponder,
-            Int(engine.lineCount()) <= Self.semanticAccessibilityLineLimit
-        else {
+        guard engine != nil, !textView.isFirstResponder else {
             textView.accessibilityElements = nil
             textView.isAccessibilityElement = true
             return
         }
 
         let storage = self.storage
+        // Viewport-bounded, the SAME band as the widget overlays: a semantic
+        // node per line across a 10k note floods the AX tree with off-screen
+        // orphan elements (the P5 verdict's accessibility kill). The reading
+        // tree covers the visible band and is refreshed as VoiceOver scrolls
+        // (scheduleOverlayReposition), so navigation still walks the document.
+        let visible = activeOverlayLineRange()
         var elements: [UIAccessibilityElement] = []
-        for line in 0..<Int(engine.lineCount()) {
+        for line in visible {
             let semantics = dumpLine(line, storage: storage)
             let imageAlt = imageAltText(onLine: line)
             let label = (imageAlt ?? semantics.visibleText)
