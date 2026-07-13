@@ -14,24 +14,17 @@ import { mount } from 'svelte';
 import '../styles/app.css';
 import MarkdownEditor from '$features/editor/MarkdownEditor.svelte';
 import EmbedToolbar from './EmbedToolbar.svelte';
-import {
-  BRIDGE_VERSION,
-  postToHost,
-  type BridgeNote,
-  type EditorTheme,
-  type FutoEditorApi,
-} from '@futo-notes/editor';
-import { Transaction } from '@codemirror/state';
-import type { EditorView } from '@codemirror/view';
-import type { SetEditorContentOptions } from '../features/editor/editorContentSync';
-import { TOOLBAR_EXEC } from '../features/editor/markdownToolbar';
-import { getAllNotes, setNotesUniverse } from '../features/notes/notes.svelte';
+import { BRIDGE_VERSION, postToHost, type FutoEditorApi } from '@futo-notes/editor';
+import { getAllNotes } from '../features/notes/notes.svelte';
 import { resolveWikilink } from '../features/editor/wikilinks';
-import { preloadImages, setLocalImageBaseUrl } from '../features/editor/liveMarkdownTransform';
-import type { NotePreview } from '$shared/types/note';
 import { hasNativeHost, pickImageInBrowser } from './hostBridge';
 import { installNativeImagePaste } from './installNativeImagePaste';
 import { warmEditorFonts } from './warmEditorFonts';
+import {
+  createFutoEditorApi,
+  type EmbeddedEditorHandle,
+  type EmbeddedToolbarHandle,
+} from './createFutoEditorApi';
 
 declare global {
   interface Window {
@@ -49,10 +42,7 @@ if (!target) {
   throw new Error('editor-embed: #editor mount point not found');
 }
 
-let toolbar: {
-  setFocused: (focused: boolean) => void;
-  setCursorContext: (onListLine: boolean) => void;
-} | null = null;
+let toolbar: EmbeddedToolbarHandle | null = null;
 
 let nativeToolbar = false;
 
@@ -98,15 +88,7 @@ const editor = mount(MarkdownEditor, {
       }
     },
   },
-}) as unknown as {
-  setContent: (text: string, options?: SetEditorContentOptions) => void;
-  getContent: () => string;
-  focus: () => void;
-  blur: () => void;
-  refreshDecorations: () => void;
-  getView: () => EditorView | null;
-  warmScroll: () => { grew: number; steps: number } | null;
-};
+}) as unknown as EmbeddedEditorHandle;
 
 const toolbarTarget = document.createElement('div');
 document.body.appendChild(toolbarTarget);
@@ -126,103 +108,21 @@ toolbar = mount(EmbedToolbar, {
     },
     ondismiss: () => editor.blur(),
   },
-}) as unknown as {
-  setFocused: (focused: boolean) => void;
-  setCursorContext: (onListLine: boolean) => void;
-};
+}) as unknown as EmbeddedToolbarHandle;
 
 installNativeImagePaste(() => editor.getView());
 
-const EXTERNAL_UPDATE_OPTS: SetEditorContentOptions = {
-  preserveSelection: true,
-  annotations: [Transaction.addToHistory.of(false)],
-};
-
-const futoEditor: FutoEditorApi = {
-  setContent(markdown: string): void {
-    const current = editor.getContent();
-    if (markdown !== current) {
-      suppressNextChange = true;
-    }
-    editor.setContent(markdown, { preserveSelection: false });
+const futoEditor = createFutoEditorApi({
+  editor,
+  markExternalChange: () => {
+    suppressNextChange = true;
   },
-  getContent(): string {
-    return editor.getContent();
-  },
-  focus(): void {
-    editor.focus();
-  },
-  setTheme(theme: EditorTheme): void {
-    document.documentElement.dataset.theme = theme;
-    const meta = document.querySelector('meta[name="theme-color"]');
-    if (meta) {
-      meta.setAttribute('content', theme === 'dark' ? '#000000' : '#ffffff');
-    }
-  },
-  setNotes(notesJson: string): void {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(notesJson);
-    } catch (err) {
-      console.warn('FutoEditor.setNotes: malformed JSON, ignoring', err);
-      return;
-    }
-    if (!Array.isArray(parsed)) {
-      console.warn('FutoEditor.setNotes: expected a JSON array, ignoring');
-      return;
-    }
-    const previews: NotePreview[] = (parsed as BridgeNote[]).map((n) => ({
-      id: n.id,
-      title: n.title,
-      preview: '',
-      modificationTime: n.modifiedMs,
-      tags: n.tags ?? [],
-    }));
-    setNotesUniverse(previews);
-    editor.refreshDecorations();
-  },
-  applyExternalContent(markdown: string): void {
-    const current = editor.getContent();
-    if (markdown !== current) {
-      suppressNextChange = true;
-    }
-    editor.setContent(markdown, EXTERNAL_UPDATE_OPTS);
-  },
-  insertImage(filename: string): void {
-    const view = editor.getView();
-    if (!view) return;
-    const pos = view.state.selection.main.head;
-    const insert = `![](${filename})\n`;
-    view.dispatch({
-      changes: { from: pos, insert },
-      selection: { anchor: pos + insert.length },
-    });
-    view.focus();
-    preloadImages(insert, undefined, () => editor.getView());
-  },
-  setImageBaseUrl(base: string): void {
-    setLocalImageBaseUrl(base);
-    preloadImages(editor.getContent() ?? '', undefined, () => editor.getView());
-    editor.refreshDecorations();
-  },
-  exec(commandId: string): void {
-    const run = TOOLBAR_EXEC[commandId];
-    if (!run) {
-      console.warn(`FutoEditor.exec: unknown command id '${commandId}', ignoring`);
-      return;
-    }
-    const view = editor.getView();
-    if (view) run(view);
-  },
-  blur(): void {
-    editor.blur();
-  },
-  setNativeToolbar(enabled: boolean): void {
+  setNativeToolbar: (enabled) => {
     nativeToolbar = enabled;
     document.documentElement.classList.toggle('futo-native', enabled);
     if (enabled) toolbar?.setFocused(false);
   },
-};
+});
 window.FutoEditor = futoEditor;
 
 warmEditorFonts(() => editor.warmScroll());

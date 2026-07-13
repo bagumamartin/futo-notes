@@ -1,16 +1,13 @@
 <script lang="ts">
-  import { hasFileSystem, isDesktop, isTauri, isMac } from '$lib/platform';
+  import { hasFileSystem, isDesktop, isTauri } from '$lib/platform';
   import MarkdownEditor from '$features/editor/MarkdownEditor.svelte';
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let SettingsScreen: any = $state(null);
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let SearchPopup: any = $state(null);
-  import { getAllNotes, createNote, deleteNote, moveNote } from '$features/notes/notes.svelte';
+  import type SettingsScreenComponent from '$features/settings/SettingsScreen.svelte';
+  import type SearchPopupComponent from '$features/search/SearchPopup.svelte';
+  let SettingsScreen: typeof SettingsScreenComponent | null = $state(null);
+  let SearchPopup: typeof SearchPopupComponent | null = $state(null);
+  import { getAllNotes, createNote } from '$features/notes/notes.svelte';
   import { sanitizeFilename } from '$lib/rules';
-  import type { SyncSummary } from '$features/sync/syncServiceE2ee';
   import { createNoteSession } from '$features/notes/noteSession.svelte';
-  import ForYouPage from '$features/notes/ForYouPage.svelte';
-  import NoteTagBar from '$features/editor/NoteTagBar.svelte';
   import SyncStatusBar from '$features/sync/SyncStatusBar.svelte';
   import GraphSidebarPanel from '$features/graph/GraphSidebarPanel.svelte';
   import FolderPickerModal from '$features/folders/FolderPickerModal.svelte';
@@ -25,6 +22,11 @@
   import { onToast } from '$shared/notifications/toastBus';
   import { startNativeShell } from './startNativeShell';
   import { startTabsPersistence } from './startTabsPersistence';
+  import { registerNotesShellShortcuts } from './registerNotesShellShortcuts';
+  import { installNotesShellTestHook } from './installNotesShellTestHook';
+  import { createCurrentNoteActions } from './createCurrentNoteActions.svelte';
+  import NoteWorkspace from './components/NoteWorkspace.svelte';
+  import { createTabNoteTransition } from './createTabNoteTransition';
 
   interface Props {
     noteId: string | null;
@@ -89,14 +91,15 @@
     if (mode === 'current') searchOpen = false;
   }
 
-  let noteMenuOpen = $state(false);
-  let deleteConfirmOpen = $state(false);
-
   let graphSidebarOpen = $state(false);
   let graphPanelResizing = $state(false);
 
-  let prevNoteId: string | null | undefined = undefined;
-  let prevTabId: string | null = null;
+  const tabNoteTransition = createTabNoteTransition({
+    getEditor: () => editor,
+    getNoteBody: () => noteBody,
+    getCurrentNoteId: () => noteId,
+    loadNote: loadNoteAndResetUI,
+  });
 
   const sync = createSyncManager({
     getOriginalId: () => session.originalId,
@@ -120,10 +123,8 @@
     showToast,
     navigate: (path) => navigate(path),
     getNoteId: () => noteId,
-    getPrevNoteId: () => prevNoteId,
-    setPrevNoteId: (id) => {
-      prevNoteId = id;
-    },
+    getPrevNoteId: () => tabNoteTransition.previousNoteId,
+    setPrevNoteId: tabNoteTransition.setPreviousNoteId,
     onAnySyncRename: (fromId, toId) => {
       tabsStore.applyRename(fromId, toId);
     },
@@ -153,27 +154,21 @@
     getNoteBody: () => noteBody,
     getTitleTextarea: () => titleTextarea,
     getNoteId: () => noteId,
-    setPrevNoteId: (id) => {
-      prevNoteId = id;
-    },
+    setPrevNoteId: tabNoteTransition.setPreviousNoteId,
     getPendingFolder: () => tabsStore.activeTab.pendingFolder ?? null,
     clearPendingFolder: () => {
       tabsStore.setPendingFolder(tabsStore.activeTabId, null);
     },
-    onNoteRenamed: (savedOriginalId, realId) => {
-      const oldKey = savedOriginalId ?? 'new';
-      const activeTab = tabsStore.activeTab;
-      if (activeTab.noteId === oldKey) {
-        prevNoteId = realId;
-        prevTabId = activeTab.id;
-      }
-      for (const t of tabsStore.tabs) {
-        if (t.noteId === oldKey) {
-          tabsStore.replaceTabNoteId(t.id, realId);
-        }
-      }
-    },
+    onNoteRenamed: tabNoteTransition.handleNoteRenamed,
     navigate,
+  });
+
+  const noteActions = createCurrentNoteActions({
+    getNoteId: () => noteId,
+    getOriginalId: () => session.originalId,
+    cancelSession: session.cancelAndClear,
+    notifySaved: sync.notifySaved,
+    showToast,
   });
 
   let toastMessage = $state('');
@@ -282,76 +277,6 @@
     }
   }
 
-  function handleNoteBodyClick(event: MouseEvent): void {
-    if (!editor) return;
-    const target = event.target as HTMLElement;
-    if (target.closest('.cm-editor')) return;
-    if (target.closest('.note-title-row, .note-tag-bar, a, button, input, textarea, select'))
-      return;
-
-    const editorRect = editor.getView()?.dom.getBoundingClientRect();
-    if (editorRect && event.clientY > editorRect.bottom) {
-      editor.placeCaretAtEnd();
-    }
-    editor.focus();
-  }
-
-  async function handleDeleteNote(): Promise<void> {
-    deleteConfirmOpen = false;
-    noteMenuOpen = false;
-    const idToDelete = session.originalId;
-    if (!idToDelete) return;
-    session.cancelAndClear();
-    await deleteNote(idToDelete);
-    sync.notifySaved();
-    showToast('Note deleted');
-  }
-
-  let movePickerOpen = $state(false);
-  let movePickerNoteId = $state<string | null>(null);
-
-  function openMoveCurrentNoteToFolder(): void {
-    if (!noteId || noteId === 'new') return;
-    movePickerNoteId = noteId;
-    movePickerOpen = true;
-  }
-
-  async function handleMovePick(target: string): Promise<void> {
-    const id = movePickerNoteId;
-    movePickerOpen = false;
-    movePickerNoteId = null;
-    if (!id) return;
-    const components = id.split('/');
-    const leaf = components[components.length - 1];
-    const newId = target ? `${target}/${leaf}` : leaf;
-    if (newId === id) return;
-    try {
-      const result = await moveNote(id, newId);
-      if (result.id !== id) {
-        tabsStore.applyRename(id, result.id);
-      }
-      showToast(target ? `Moved to ${target}` : 'Moved to Notes');
-    } catch (err) {
-      showToast((err as Error).message ?? 'Move failed');
-    }
-  }
-
-  async function copyNotePath(): Promise<void> {
-    if (!noteId || noteId === 'new') return;
-    try {
-      const [{ getConfig }, { writeText }] = await Promise.all([
-        import('$lib/platform/tauri'),
-        import('@tauri-apps/plugin-clipboard-manager'),
-      ]);
-      const cfg = await getConfig();
-      const fullPath = `${cfg.notesDir}/${noteId}.md`;
-      await writeText(fullPath);
-      showToast('Path copied');
-    } catch {
-      showToast('Failed to copy path');
-    }
-  }
-
   function openGraphSidebar(): void {
     graphPanel?.openGraph();
   }
@@ -370,8 +295,7 @@
   }
 
   async function loadNoteAndResetUI(id: string | null): Promise<void> {
-    noteMenuOpen = false;
-    deleteConfirmOpen = false;
+    noteActions.closeTransientUi();
     if (!id) editorFocused = false;
     await session.loadNote(id);
   }
@@ -402,161 +326,35 @@
       toggleSidebar: () => toggleSidebar(),
     });
 
-    function handleGlobalShortcut(e: KeyboardEvent) {
-      const mod = isMac ? e.metaKey : e.ctrlKey;
-
-      if (isDesktop) {
-        if (e.ctrlKey && !e.shiftKey && e.key === 'PageDown') {
-          e.preventDefault();
-          tabsStore.nextTab();
-          return;
-        }
-        if (e.ctrlKey && !e.shiftKey && e.key === 'PageUp') {
-          e.preventDefault();
-          tabsStore.prevTab();
-          return;
-        }
-        if (e.ctrlKey && e.key === 'Tab') {
-          e.preventDefault();
-          if (e.shiftKey) tabsStore.prevTab();
-          else tabsStore.nextTab();
-          return;
-        }
-        if (isMac && e.metaKey && e.altKey && (e.key === 'ArrowRight' || e.key === 'ArrowLeft')) {
-          e.preventDefault();
-          if (e.key === 'ArrowRight') tabsStore.nextTab();
-          else tabsStore.prevTab();
-          return;
-        }
-
-        if (mod) {
-          if (e.key === 't' && !e.shiftKey) {
-            e.preventDefault();
-            tabsStore.newTab();
-            return;
-          }
-          if (e.key === 'w') {
-            e.preventDefault();
-            tabsStore.closeActive();
-            return;
-          }
-          if (e.key === 'T' || (e.shiftKey && e.key === 't')) {
-            e.preventDefault();
-            tabsStore.reopenLastClosed();
-            return;
-          }
-          if (e.key >= '1' && e.key <= '9') {
-            e.preventDefault();
-            const n = Number(e.key);
-            if (n === 9) tabsStore.activateLast();
-            else tabsStore.activateByIndex(n - 1);
-            return;
-          }
-        }
-      }
-
-      if (!mod) return;
-      if (e.key === 'p') {
-        e.preventDefault();
-        void openSearch();
-      } else if (e.key === 'n') {
-        e.preventDefault();
-        createNewNote();
-      }
-    }
-    window.addEventListener('keydown', handleGlobalShortcut);
+    const cleanupShortcuts = registerNotesShellShortcuts({
+      openSearch: () => void openSearch(),
+      createNote: () => void createNewNote(),
+    });
 
     return () => {
       cleanupSync();
       cleanupTabs();
       cleanupNativeShell();
       void session.flushSave();
-      window.removeEventListener('keydown', handleGlobalShortcut);
+      cleanupShortcuts();
     };
   });
-
   $effect(() => {
-    const currentNoteId = noteId;
-    const currentTabId = tabsStore.activeTabId;
-    if (prevNoteId === currentNoteId && prevTabId === currentTabId) return;
-
-    if (prevTabId && prevTabId !== currentTabId && editor) {
-      const sel = editor.getSelection?.();
-      const scroll = noteBody?.scrollTop ?? 0;
-      tabsStore.setTabState(
-        prevTabId,
-        sel ? { scroll, selFrom: sel.from, selTo: sel.to } : undefined,
-      );
-    }
-
-    const incomingTabId = currentTabId;
-    const incomingState = tabsStore.tabs.find((t) => t.id === incomingTabId)?.state;
-    const incomingNoteId = currentNoteId;
-
-    prevNoteId = currentNoteId;
-    prevTabId = currentTabId;
-
-    void loadNoteAndResetUI(currentNoteId).then(() => {
-      if (!incomingState) return;
-      if (tabsStore.activeTabId !== incomingTabId) return;
-      if (incomingNoteId !== noteId) return;
-      requestAnimationFrame(() =>
-        requestAnimationFrame(() => {
-          if (tabsStore.activeTabId !== incomingTabId) return;
-          editor?.setSelection?.(incomingState.selFrom, incomingState.selTo);
-          if (noteBody) noteBody.scrollTop = incomingState.scroll;
-        }),
-      );
-    });
+    tabNoteTransition.update(noteId);
   });
 
   const drawerOffset = $derived(drawerProgress * drawerWidth);
 
   $effect(() => {
     if (!(import.meta.env.DEV || import.meta.env.VITE_INCLUDE_TEST_HOOKS === 'true')) return;
-    const win = window as typeof window & {
-      __notesShellTest?: {
-        handleSyncComplete: (summary: SyncSummary) => Promise<void>;
-        handleLiveState: (payload: { live: boolean; status: string; message?: string }) => void;
-        handleFileChange: (event: {
-          type: 'add' | 'change' | 'unlink';
-          filename: string;
-        }) => Promise<void>;
-        seedOpenNote: (id: string, body: string) => void;
-        flushSave: () => Promise<void>;
-        typeInEditor: (text: string) => string;
-        getState: () => {
-          originalId: string | null;
-          title: string;
-          toastMessage: string;
-          hash: string;
-          editorContent: string;
-          savePending: boolean;
-        };
-      };
-    };
-    win.__notesShellTest = {
+    return installNotesShellTestHook({
       handleSyncComplete: sync.handleSyncComplete,
       handleLiveState: sync.handleLiveState,
       handleFileChange: sync.handleFileChange,
-      seedOpenNote: (id: string, body: string) => {
-        session.seedOpenNote(id, body);
-        queueMicrotask(() => editor?.focus());
-      },
-      flushSave: () => session.flushSave(),
-      typeInEditor: (text: string) => {
-        const view = editor?.getView();
-        if (!view) throw new Error('editor view not ready');
-        view.focus();
-        const { main } = view.state.selection;
-        view.dispatch({
-          changes: { from: main.from, to: main.to, insert: text },
-          selection: { anchor: main.from + text.length },
-          scrollIntoView: true,
-          userEvent: 'input.type',
-        });
-        return view.state.doc.toString();
-      },
+      seedOpenNote: session.seedOpenNote,
+      flushSave: session.flushSave,
+      getEditorView: () => editor?.getView() ?? null,
+      focusEditor: () => editor?.focus(),
       getState: () => ({
         originalId: session.originalId,
         title: session.title,
@@ -565,10 +363,7 @@
         editorContent: editor?.getContent() ?? '',
         savePending: session.isSavePending(),
       }),
-    };
-    return () => {
-      delete win.__notesShellTest;
-    };
+    });
   });
 </script>
 
@@ -606,12 +401,12 @@
     {#if noteId}
       <NoteActionsMenu
         {noteId}
-        bind:open={noteMenuOpen}
+        bind:open={noteActions.menuOpen}
         showNativeActions={isTauri}
         ongraph={openGraphSidebar}
-        oncopy={() => void copyNotePath()}
-        onmove={openMoveCurrentNoteToFolder}
-        ondelete={() => (deleteConfirmOpen = true)}
+        oncopy={() => void noteActions.copyPath()}
+        onmove={noteActions.openMovePicker}
+        ondelete={noteActions.requestDelete}
       />
     {/if}
     {#if !isDesktop && sidebarCollapsed}
@@ -648,54 +443,21 @@
         }}
       />
     {/if}
-    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-    <div
-      class="note-body"
-      data-editor-focused={editorFocused ? '' : undefined}
-      bind:this={noteBody}
-      onclick={handleNoteBodyClick}
-      onfocusin={handleNoteBodyFocusIn}
-    >
-      {#if noteId}
-        <div class="note-title-row">
-          <textarea
-            rows="1"
-            class="title-input w-full border-none bg-transparent p-0 focus:outline-none"
-            style="font-family: var(--font-serif); font-size: 30px; font-weight: 700; line-height: 1.2; letter-spacing: -0.01em; color: var(--color-text); resize: none; overflow: hidden; min-height: 36px;"
-            placeholder="Untitled"
-            bind:value={session.title}
-            oninput={session.handleTitleInput}
-            onkeydown={session.handleTitleKeydown}
-            onfocus={session.handleTitleFocus}
-            onpointerdown={session.handleTitlePointerDown}
-            maxlength={200}
-            enterkeyhint="done"
-            bind:this={titleTextarea}></textarea>
-          {#if session.titleWarning}
-            <div class="text-xs pt-0.5" style="color: var(--color-danger)">
-              {session.titleWarning}
-            </div>
-          {/if}
-        </div>
-        <NoteTagBar
-          content={session.content}
-          getEditorView={() => editor?.getView() ?? null}
-          {notes}
-        />
-        <div class="editor-container">
-          <MarkdownEditor
-            bind:this={editor}
-            content={session.content}
-            onchange={session.debouncedSave}
-            onfocuschange={handleEditorFocusChange}
-            scrollParent={noteBody ?? null}
-            onopenlink={handleWikilinkOpen}
-          />
-        </div>
-      {:else}
-        <ForYouPage {notes} onnavigate={(id) => openFromEvent(id)} />
-      {/if}
-    </div>
+    <NoteWorkspace
+      {noteId}
+      {notes}
+      {session}
+      {editorFocused}
+      bind:editor
+      bind:noteBody
+      bind:titleTextarea
+      oneditorfocuschange={handleEditorFocusChange}
+      onbodyfocusin={handleNoteBodyFocusIn}
+      onopenwikilink={handleWikilinkOpen}
+      onnavigate={(id) => {
+        openFromEvent(id);
+      }}
+    />
     <SyncStatusBar
       statusMessage={sync.syncStatusMessage}
       indicatorVisible={sync.syncIndicatorVisible}
@@ -729,8 +491,8 @@
   />
 {/if}
 
-{#if deleteConfirmOpen}
-  <DeleteNoteDialog oncancel={() => (deleteConfirmOpen = false)} onconfirm={handleDeleteNote} />
+{#if noteActions.deleteConfirmationOpen}
+  <DeleteNoteDialog oncancel={noteActions.cancelDelete} onconfirm={noteActions.deleteCurrentNote} />
 {/if}
 
 {#if searchOpen && SearchPopup}
@@ -742,15 +504,12 @@
   />
 {/if}
 
-{#if movePickerOpen}
+{#if noteActions.movePickerNoteId}
   <FolderPickerModal
     title="Move to folder"
     {notes}
-    onpick={handleMovePick}
-    oncancel={() => {
-      movePickerOpen = false;
-      movePickerNoteId = null;
-    }}
+    onpick={noteActions.moveCurrentNote}
+    oncancel={noteActions.closeMovePicker}
   />
 {/if}
 

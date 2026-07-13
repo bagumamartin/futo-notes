@@ -25,7 +25,7 @@ import {
 } from '$features/search/noteSearch';
 import { engineNotify } from '$features/search/searchEngine';
 import { rewriteWikilinksForRename as rewriteWikilinkReferences } from './rewriteWikilinksForRename';
-import { refreshEmptyFolders } from '$features/folders/folders.svelte';
+import { refreshEmptyFolders } from '$features/folders/emptyFolders.svelte';
 import { writeSuppressor } from '$features/sync/writeSuppression';
 
 let notesCache = $state<NotePreview[]>([]);

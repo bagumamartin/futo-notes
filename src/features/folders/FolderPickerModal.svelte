@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { buildFolderTree, type TreeNode, type FolderNode } from './folders.svelte';
+  import { buildFolderTree, type TreeNode, type FolderNode } from './folderTree';
   import { portal } from '$shared/dom/portal';
   import type { NotePreview } from '$shared/types/note';
 

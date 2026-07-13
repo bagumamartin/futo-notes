@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { parseMarkdownTable } from '../tableWidget';
+import { parseMarkdownTable } from './tableModel';
 import {
   addRow,
   addColumn,
@@ -12,7 +12,7 @@ import {
   setCellContent,
   serialize,
   type ParsedTable,
-} from './tableOps';
+} from './tableOperations';
 
 function parse(md: string): ParsedTable {
   const t = parseMarkdownTable(md);

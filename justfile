@@ -390,11 +390,11 @@ spec-gaps-check:
 # from the @futo-notes/editor toolbar manifest (packages/editor/src/toolbar.ts —
 # the single source of truth for the mobile toolbar surface).
 toolbar-spec:
-  pnpm exec tsx scripts/gen-toolbar-spec.ts --write
+  node scripts/gen-toolbar-spec.ts --write
 
 # Fail if a generated native toolbar spec has drifted from the manifest.
 toolbar-spec-check:
-  pnpm exec tsx scripts/gen-toolbar-spec.ts --check
+  node scripts/gen-toolbar-spec.ts --check
 
 # Fail on a registered-but-uncalled Tauri command not in the allowlist, a
 # stale allowlist entry (command now has a caller, or was deleted from Rust),

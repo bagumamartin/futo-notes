@@ -58,6 +58,7 @@ export interface AppState {
 }
 
 const APP_STATE_PATH = '.app-state.json';
+// Keep this shipped path readable so upgrades preserve existing user preferences.
 const LEGACY_PREFS_PATH = '.preferences.json';
 
 // ── Defaults ───────────────────────────────────────────────────────────

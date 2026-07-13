@@ -2,7 +2,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mount, unmount, flushSync } from 'svelte';
 import FolderTreeView from './FolderTreeView.svelte';
-import { refreshEmptyFolders, setFolderOpen } from './folders.svelte';
+import { refreshEmptyFolders } from './emptyFolders.svelte';
+import { setFolderOpen } from './folderExpansion.svelte';
 import type { NotePreview } from '$shared/types/note';
 
 const fsState = vi.hoisted(() => ({ folders: [] as { path: string }[] }));

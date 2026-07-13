@@ -6,28 +6,11 @@
   import SidebarImageView from './SidebarImageView.svelte';
   import CreateFolderModal from '$features/folders/CreateFolderModal.svelte';
   import FolderPickerModal from '$features/folders/FolderPickerModal.svelte';
-  import ContextMenu, { type MenuItem } from './components/ContextMenu.svelte';
-  import {
-    createFolder,
-    validateNewFolderName,
-    deleteFolder,
-    renameOrMoveFolder,
-    clearDragHoverExpanded,
-    refreshEmptyFolders,
-    getEmptyFolders,
-  } from '$features/folders/folders.svelte';
-  import {
-    moveNote,
-    moveNotesUnderPrefix,
-    deleteNote,
-    getAllNotes,
-  } from '$features/notes/notes.svelte';
-  import { idLeaf } from '$lib/platform/pathSafety';
-  import { confirmDialog } from '$shared/dialogs/confirmDialog';
-  import { showGlobalToast as showToast } from '$shared/notifications/toastBus';
+  import ContextMenu from './components/ContextMenu.svelte';
   import SidebarCreateActions from './components/SidebarCreateActions.svelte';
   import SidebarHeader from './components/SidebarHeader.svelte';
   import SidebarViewSelector, { type SidebarView } from './components/SidebarViewSelector.svelte';
+  import { createSidebarFolderWorkflows } from './createSidebarFolderWorkflows.svelte';
 
   interface Props {
     notes: NotePreview[];
@@ -61,268 +44,11 @@
     sidebarResizing = $bindable(false),
   }: Props = $props();
 
-  let showCreateFolder = $state(false);
-  let createFolderParent = $state(''); // '' = root
-  let renameRequest = $state<{ path: string; nonce: number } | null>(null);
-  let folderPicker = $state<{
-    title: string;
-    onpick: (target: string) => void;
-    excludePaths: string[];
-  } | null>(null);
-  let contextMenu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
-
-  function openCreateFolder(parent: string): void {
-    createFolderParent = parent;
-    showCreateFolder = true;
-  }
-
-  function requestInlineRename(path: string): void {
-    renameRequest = { path, nonce: Date.now() };
-  }
-
-  async function handleCreateFolderSubmit(name: string): Promise<string | null> {
-    const trimmed = name.trim();
-    const siblings = collectSiblings(createFolderParent);
-    const result = await createFolder(createFolderParent, trimmed, siblings);
-    if (!result.ok) return result.error ?? 'Failed to create folder';
-    showCreateFolder = false;
-    await refreshEmptyFolders(getAllNotes());
-    return null;
-  }
-
-  function collectSiblings(parentPath: string): string[] {
-    const result = new Set<string>();
-    const prefix = parentPath ? `${parentPath}/` : '';
-    for (const note of getAllNotes()) {
-      if (parentPath && !note.id.startsWith(prefix)) continue;
-      const rel = parentPath ? note.id.slice(prefix.length) : note.id;
-      const slash = rel.indexOf('/');
-      if (slash !== -1) {
-        result.add(rel.slice(0, slash));
-      }
-    }
-    for (const folder of getEmptyFolders()) {
-      if (parentPath && !folder.startsWith(prefix)) {
-        if (folder !== parentPath) continue;
-      }
-      const rel = parentPath ? folder.slice(prefix.length) : folder;
-      if (!rel || rel.startsWith('/')) continue;
-      const slash = rel.indexOf('/');
-      const name = slash !== -1 ? rel.slice(0, slash) : rel;
-      if (name) result.add(name);
-    }
-    return [...result];
-  }
-
-  function showFolderContextMenu(path: string, x: number, y: number): void {
-    const items: MenuItem[] = [
-      { label: 'New Note', onclick: () => onnewnoteinfolder?.(path) },
-      { label: 'New Folder', onclick: () => openCreateFolder(path) },
-      {
-        label: 'Rename',
-        onclick: () => requestInlineRename(path),
-      },
-    ];
-    items.push({
-      label: 'Delete',
-      destructive: true,
-      onclick: () => void confirmDeleteFolder(path),
-    });
-    contextMenu = { x, y, items };
-  }
-
-  function showNoteContextMenu(id: string, x: number, y: number): void {
-    const items: MenuItem[] = [
-      {
-        label: 'Move to folder',
-        onclick: () => openMoveNotePicker(id),
-      },
-      {
-        label: 'Delete',
-        destructive: true,
-        onclick: () => void confirmDeleteNote(id),
-      },
-    ];
-    contextMenu = { x, y, items };
-  }
-
-  async function handleRenameFolder(path: string, newName: string): Promise<string | null> {
-    const trimmed = newName.trim();
-    const components = path.split('/');
-    const parent = components.slice(0, -1).join('/');
-    const newPath = parent ? `${parent}/${trimmed}` : trimmed;
-    if (newPath === path) return null;
-    const siblings = collectSiblings(parent).filter((s) => s !== components[components.length - 1]);
-    const result = await renameOrMoveFolder(path, newPath, siblings);
-    if (!result.ok) return result.error ?? 'Failed to rename';
-    await moveNotesUnderPrefix(path, newPath);
-    await refreshEmptyFolders(getAllNotes());
-    return null;
-  }
-
-  function openMoveNotePicker(noteId: string): void {
-    folderPicker = {
-      title: 'Move to folder',
-      excludePaths: [],
-      onpick: async (target: string) => {
-        const components = noteId.split('/');
-        const leaf = components[components.length - 1];
-        const newId = target ? `${target}/${leaf}` : leaf;
-        if (newId === noteId) {
-          folderPicker = null;
-          return;
-        }
-        try {
-          await moveNote(noteId, newId);
-          await refreshEmptyFolders(getAllNotes());
-          showToast(target ? `Moved to ${target}` : 'Moved to Notes');
-        } catch (err) {
-          showToast((err as Error).message ?? 'Move failed');
-        }
-        folderPicker = null;
-      },
-    };
-  }
-
-  async function confirmDeleteFolder(path: string): Promise<void> {
-    let confirmed = false;
-    try {
-      confirmed = await confirmDialog(
-        'Delete this folder? Notes inside it will be moved to the parent folder.',
-        { title: 'Delete folder', kind: 'warning' },
-      );
-    } catch (err) {
-      console.warn('[delete-folder] confirmation dialog failed:', err);
-      showToast('Unable to show confirmation dialog');
-      return;
-    }
-    if (!confirmed) return;
-    const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
-    const prefix = `${path}/`;
-    const noteIds = getAllNotes()
-      .filter((n) => n.id.startsWith(prefix))
-      .map((n) => n.id);
-    const moved = new Map<string, string>();
-    const failedIds: string[] = [];
-    for (const id of noteIds) {
-      const tail = id.slice(prefix.length);
-      const target = parent ? `${parent}/${tail}` : tail;
-      try {
-        const result = await moveNote(id, target);
-        moved.set(id, result.id);
-      } catch {
-        failedIds.push(id);
-      }
-    }
-    // CRITICAL: never call deleteFolder() while notes inside it still
-    // failed to move out. On mobile notes_delete_folder is a hard
-    // remove_dir_all; on desktop it routes to the system trash. Either
-    // way the orphan notes go with it — silent data loss. Bail and
-    // surface the partial move to the user.
-    if (failedIds.length > 0) {
-      await refreshEmptyFolders(getAllNotes());
-      showToast(
-        `Folder NOT deleted — ${failedIds.length} note${failedIds.length > 1 ? 's' : ''} could not move`,
-      );
-      return;
-    }
-    const folderResult = await deleteFolder(path);
-    if (!folderResult.ok) {
-      showToast(folderResult.error ?? 'Failed to delete folder');
-      return;
-    }
-    await refreshEmptyFolders(getAllNotes());
-    const activeId = activeNoteId;
-    if (activeId && activeId !== 'new' && activeId.startsWith(prefix)) {
-      onselect(moved.get(activeId) ?? '__home__');
-    }
-    const movedCount = moved.size;
-    if (movedCount > 0) {
-      showToast(`Folder deleted; moved ${movedCount} note${movedCount > 1 ? 's' : ''}`);
-    } else {
-      showToast('Folder deleted');
-    }
-  }
-
-  async function confirmDeleteNote(id: string): Promise<void> {
-    let confirmed = false;
-    try {
-      confirmed = await confirmDialog(`Delete note "${idLeaf(id)}"?`, {
-        title: 'Delete note',
-        kind: 'warning',
-      });
-    } catch (err) {
-      console.warn('[delete-note] confirmation dialog failed:', err);
-      showToast('Unable to show confirmation dialog');
-      return;
-    }
-    if (!confirmed) return;
-    try {
-      await deleteNote(id);
-      showToast('Note deleted');
-    } catch (err) {
-      showToast((err as Error).message ?? 'Delete failed');
-    }
-  }
-
-  async function handleDropNoteOnFolder(noteId: string, folderPath: string): Promise<void> {
-    const newId = `${folderPath}/${idLeaf(noteId)}`;
-    if (newId === noteId) return;
-    try {
-      await moveNote(noteId, newId);
-      void refreshEmptyFolders(getAllNotes());
-      showToast(`Moved to ${folderPath}`);
-    } catch (err) {
-      showToast((err as Error).message ?? 'Move failed');
-    } finally {
-      clearDragHoverExpanded();
-    }
-  }
-
-  async function handleDropNoteOnRoot(noteId: string): Promise<void> {
-    const leaf = idLeaf(noteId);
-    if (noteId === leaf) return;
-    try {
-      await moveNote(noteId, leaf);
-      void refreshEmptyFolders(getAllNotes());
-      showToast('Moved to Notes');
-    } catch (err) {
-      showToast((err as Error).message ?? 'Move failed');
-    } finally {
-      clearDragHoverExpanded();
-    }
-  }
-
-  async function handleDropFolderOnFolder(folderPath: string, targetPath: string): Promise<void> {
-    if (folderPath === targetPath) return;
-    if (targetPath.startsWith(`${folderPath}/`)) return;
-    const newPath = `${targetPath}/${idLeaf(folderPath)}`;
-    const siblings = collectSiblings(targetPath);
-    const result = await renameOrMoveFolder(folderPath, newPath, siblings);
-    if (!result.ok) {
-      showToast(result.error ?? 'Failed to move folder');
-      return;
-    }
-    await moveNotesUnderPrefix(folderPath, newPath);
-    await refreshEmptyFolders(getAllNotes());
-    showToast(`Moved to ${targetPath}`);
-    clearDragHoverExpanded();
-  }
-
-  async function handleDropFolderOnRoot(folderPath: string): Promise<void> {
-    const leaf = idLeaf(folderPath);
-    if (folderPath === leaf) return;
-    const siblings = collectSiblings('');
-    const result = await renameOrMoveFolder(folderPath, leaf, siblings);
-    if (!result.ok) {
-      showToast(result.error ?? 'Failed to move folder');
-      return;
-    }
-    await moveNotesUnderPrefix(folderPath, leaf);
-    await refreshEmptyFolders(getAllNotes());
-    showToast('Moved to Notes');
-    clearDragHoverExpanded();
-  }
+  const folders = createSidebarFolderWorkflows({
+    getActiveNoteId: () => activeNoteId,
+    onSelect: (id) => onselect(id),
+    onNewNoteInFolder: (path) => onnewnoteinfolder?.(path),
+  });
 
   let sidebarView: SidebarView = $state(
     (typeof localStorage !== 'undefined' &&
@@ -443,47 +169,48 @@
       items={notes}
       selectedId={activeNoteId !== 'new' ? activeNoteId : null}
       {onselect}
-      onfoldercontextmenu={showFolderContextMenu}
-      onnotecontextmenu={showNoteContextMenu}
-      onrenamefolder={handleRenameFolder}
-      {renameRequest}
-      ondropnoteonfolder={handleDropNoteOnFolder}
-      ondropfolderonfolder={handleDropFolderOnFolder}
-      ondropnoteonroot={handleDropNoteOnRoot}
-      ondropfolderonroot={handleDropFolderOnRoot}
+      onfoldercontextmenu={folders.showFolderContextMenu}
+      onnotecontextmenu={folders.showNoteContextMenu}
+      onrenamefolder={folders.renameFolder}
+      renameRequest={folders.renameRequest}
+      ondropnoteonfolder={folders.moveNoteToFolder}
+      ondropfolderonfolder={folders.moveFolder}
+      ondropnoteonroot={folders.moveNoteToRoot}
+      ondropfolderonroot={folders.moveFolderToRoot}
     />
   {/if}
   <SidebarCreateActions
     onclicknewnote={handleFabClick}
-    onclicknewfolder={() => openCreateFolder('')}
+    onclicknewfolder={() => folders.openCreateFolder('')}
     ontouchstart={handleFabTouchStart}
     ontouchend={handleFabTouchEnd}
     ontouchcancel={handleFabTouchCancel}
   />
-  {#if showCreateFolder}
+  {#if folders.isCreateFolderOpen}
     <CreateFolderModal
-      title={createFolderParent ? `New folder in "${createFolderParent}"` : 'New folder'}
-      validate={(v) =>
-        validateNewFolderName(createFolderParent, v.trim(), collectSiblings(createFolderParent))}
-      onsubmit={handleCreateFolderSubmit}
-      oncancel={() => (showCreateFolder = false)}
+      title={folders.createFolderParent
+        ? `New folder in "${folders.createFolderParent}"`
+        : 'New folder'}
+      validate={folders.validateCreateFolder}
+      onsubmit={folders.submitCreateFolder}
+      oncancel={folders.closeCreateFolder}
     />
   {/if}
-  {#if folderPicker}
+  {#if folders.folderPicker}
     <FolderPickerModal
-      title={folderPicker.title}
+      title={folders.folderPicker.title}
       {notes}
-      excludePaths={folderPicker.excludePaths}
-      onpick={folderPicker.onpick}
-      oncancel={() => (folderPicker = null)}
+      excludePaths={folders.folderPicker.excludePaths}
+      onpick={folders.folderPicker.onpick}
+      oncancel={folders.closeFolderPicker}
     />
   {/if}
-  {#if contextMenu}
+  {#if folders.contextMenu}
     <ContextMenu
-      x={contextMenu.x}
-      y={contextMenu.y}
-      items={contextMenu.items}
-      onclose={() => (contextMenu = null)}
+      x={folders.contextMenu.x}
+      y={folders.contextMenu.y}
+      items={folders.contextMenu.items}
+      onclose={folders.closeContextMenu}
     />
   {/if}
   <!-- svelte-ignore a11y_no_static_element_interactions -->

@@ -2,7 +2,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mount, unmount, flushSync } from 'svelte';
 import CreateFolderModal from './CreateFolderModal.svelte';
-import { validateNewFolderName } from './folders.svelte';
+import { validateNewFolderName } from './folderOperations';
 
 describe('CreateFolderModal live validation', () => {
   let target: HTMLDivElement;

@@ -4,17 +4,6 @@
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.29.2",
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "esbuild",
-      "protobufjs"
-    ],
-    "overrides": {
-      "devalue@<5.8.1": "5.8.1",
-      "picomatch@4": "4.0.4",
-      "esbuild@<0.28.1": "0.28.1"
-    }
-  },
   "scripts": {
     "prepare": "git config core.hooksPath .githooks || true",
     "dev": "vite",
@@ -33,7 +22,7 @@
     "bridge-spec": "tsx scripts/gen-bridge-spec.ts --write",
     "bridge-spec:check": "tsx scripts/gen-bridge-spec.ts --check",
     "test": "pnpm run test:minimal",
-    "test:minimal": "pnpm exec tsx tests/conformance/generate.mjs --check && pnpm run test:unit:minimal && pnpm run test:shared:minimal && pnpm run test:editor:minimal",
+    "test:minimal": "node tests/conformance/generate.mjs --check && pnpm run test:unit:minimal && pnpm run test:shared:minimal && pnpm run test:editor:minimal",
     "test:full": "pnpm run test:unit:full && pnpm run test:shared:full && pnpm run test:editor:full",
     "test:e2e:smoke": "playwright test tests/p0-regressions.spec.ts",
     "test:e2e:full": "playwright test",
@@ -64,11 +53,10 @@
     "@codemirror/language-data": "6.5.2",
     "@codemirror/state": "6.7.1",
     "@codemirror/view": "6.43.6",
-    "@lezer/common": "1.5.1",
     "@lezer/highlight": "1.2.3",
     "@lucide/svelte": "^0.574.0",
     "@sveltejs/vite-plugin-svelte": "^6.2.4",
-    "@tailwindcss/vite": "^4.1.18",
+    "@tailwindcss/vite": "^4.3.2",
     "@tauri-apps/api": "^2.9.1",
     "@tauri-apps/plugin-clipboard-manager": "^2.3.2",
     "@tauri-apps/plugin-dialog": "^2.7.0",
@@ -79,11 +67,11 @@
     "codemirror": "6.0.2",
     "minisearch": "7.2.0",
     "svelte": "^5.49.2",
-    "tailwindcss": "^4.1.18"
+    "tailwindcss": "^4.3.2"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.2",
-    "@playwright/test": "^1.58.1",
+    "@playwright/test": "^1.61.1",
     "@types/js-yaml": "^4.0.9",
     "@types/pixelmatch": "^5.2.6",
     "@types/pngjs": "^6.0.5",

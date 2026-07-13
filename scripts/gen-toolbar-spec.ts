@@ -2,8 +2,8 @@
 // toolbar manifest (packages/editor/src/toolbar.ts — the single source of
 // truth for the mobile toolbar surface).
 //
-//   pnpm exec tsx scripts/gen-toolbar-spec.ts --write   (just toolbar-spec)
-//   pnpm exec tsx scripts/gen-toolbar-spec.ts --check   (just toolbar-spec-check)
+//   node scripts/gen-toolbar-spec.ts --write   (just toolbar-spec)
+//   node scripts/gen-toolbar-spec.ts --check   (just toolbar-spec-check)
 //
 // Targets:
 //   apps/ios/Sources/ToolbarSpec.swift                              (consumed by EditorToolbar.swift)
@@ -12,7 +12,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { TOOLBAR_GROUPS, TOOLBAR_DISMISS, type ToolbarItem } from '../packages/editor/src/toolbar';
+import {
+  TOOLBAR_GROUPS,
+  TOOLBAR_DISMISS,
+  type ToolbarItem,
+} from '../packages/editor/src/toolbar.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 

@@ -20,7 +20,6 @@
     oncancel,
   }: Props = $props();
 
-  // eslint-disable-next-line svelte/valid-each-key
   let value = $state(untrack(() => initialValue));
   let error = $state<string | null>(null);
   let submitting = $state(false);

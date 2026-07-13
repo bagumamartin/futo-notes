@@ -19,7 +19,7 @@ The branch addresses visible scroll jump in the external scroll container setup,
 Severity: High
 
 Evidence:
-- `src/features/editor/liveMarkdownTransform.ts:298` calls `ensureSyntaxTree(view.state, view.state.doc.length, 5000)`.
+- The former monolithic live-preview plugin called `ensureSyntaxTree(view.state, view.state.doc.length, 5000)`; the fixed lifecycle now lives in `src/features/editor/live-preview/LiveMarkdownPlugin.ts`.
 - `src/lib/tableRenderingField.ts:27` calls `ensureSyntaxTree(state, state.doc.length, 5000)`.
 - CodeMirror API docs (local type definitions) state this can spend up to `timeout` ms parsing (`node_modules/@codemirror/language/dist/index.d.ts:185`).
 
@@ -76,11 +76,11 @@ Evidence:
 - Eager preloading is triggered on editor create and on `setContent`:
   - `src/features/editor/MarkdownEditor.svelte:45`
   - `src/features/editor/MarkdownEditor.svelte:127`
-- `preloadImages` fetches every markdown image URL (`src/features/editor/liveMarkdownTransform.ts:105` to `src/features/editor/liveMarkdownTransform.ts:125`).
-- Global cache is unbounded (`src/features/editor/liveMarkdownTransform.ts:96`).
+- `preloadImages` fetches every markdown image URL (`src/features/editor/live-preview/images.ts`).
+- Global cache is unbounded (`src/features/editor/live-preview/images.ts`).
 - Image wrapper uses fixed height and hidden overflow:
-  - `src/features/editor/liveMarkdownTransform.ts:144` / `src/features/editor/liveMarkdownTransform.ts:166`
-  - `src/styles/markdown.css:168`
+  - `src/features/editor/live-preview/images.ts`
+  - `src/styles/markdown-blocks.css`
 
 Why this matters:
 - Unbounded cache can grow without limit across note opens.

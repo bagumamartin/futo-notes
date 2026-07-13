@@ -1,4 +1,6 @@
 <script lang="ts">
+  import './settings.css';
+
   import { hasFileSystem, isDesktop } from '$lib/platform';
   import { deleteAllNotes } from '$features/notes/notes.svelte';
   import { getCachedPreferences, savePreferences } from '$shared/state/appState';
@@ -9,8 +11,15 @@
   import { selfUpdateSupported, updaterSupported } from '$features/system/updater';
   import { updateChecker as upd } from '$features/system/updateChecker.svelte';
   import { confirmDialog } from '$shared/dialogs/confirmDialog';
-  import { formatRelativeTime } from '$shared/time/formatRelativeTime';
   import { createSyncSettings } from './createSyncSettings.svelte';
+  import AppearanceSettingsSection from './AppearanceSettingsSection.svelte';
+  import BlockingSettingsOverlay from './BlockingSettingsOverlay.svelte';
+  import CrashReportingSettingsSection from './CrashReportingSettingsSection.svelte';
+  import DangerSettingsSection from './DangerSettingsSection.svelte';
+  import DevSyncErrorSettingsSection from './DevSyncErrorSettingsSection.svelte';
+  import StorageSettingsSection from './StorageSettingsSection.svelte';
+  import SyncSettingsSection from './SyncSettingsSection.svelte';
+  import UpdatesSettingsSection from './UpdatesSettingsSection.svelte';
 
   interface Props {
     onclose: () => void;
@@ -20,25 +29,6 @@
   }
 
   let { onclose, syncError = false, syncErrorMessage = '', simulateSyncSummary }: Props = $props();
-
-  function fakeSyncSummary(
-    failures: SyncSummary['failures'],
-    failureMessage: string | null = null,
-  ): SyncSummary {
-    return {
-      uploaded: 0,
-      downloaded: 0,
-      deleted: 0,
-      conflicts: 0,
-      failures,
-      failureMessage,
-      updatedIds: [],
-      deletedIds: [],
-      renamed: [],
-      peerUpdatedIds: [],
-      peerDeletedIds: [],
-    };
-  }
 
   let nuking = $state(false);
   let nukeError = $state('');
@@ -168,10 +158,6 @@
     nuking = false;
     nukeError = '';
   }
-
-  function testCrash(): void {
-    throw new Error('Test crash from Settings');
-  }
 </script>
 
 <div
@@ -206,809 +192,65 @@
 
       <div class="settings-content">
         {#if isDesktop && notesDir}
-          <section class="settings-section">
-            <h3 class="settings-section-title">Storage</h3>
-            <div class="settings-card">
-              <p class="settings-btn-desc">{notesDir}</p>
-              <div class="settings-actions" style="margin-top: 10px">
-                <button
-                  class="settings-btn settings-btn-inline"
-                  onclick={() => void handleChangeDir()}>Change directory</button
-                >
-              </div>
-              {#if isCustomDir}
-                <button class="settings-link-btn" onclick={() => void handleResetDir()}
-                  >Reset to default</button
-                >
-              {/if}
-            </div>
-          </section>
+          <StorageSettingsSection
+            notesDirectory={notesDir}
+            isCustomDirectory={isCustomDir}
+            onchange={() => void handleChangeDir()}
+            onreset={() => void handleResetDir()}
+          />
         {/if}
 
-        <section class="settings-section">
-          <h3 class="settings-section-title">Appearance</h3>
-          <div class="settings-card">
-            <div class="settings-segmented" role="tablist" aria-label="Theme">
-              <button
-                class="settings-segment"
-                class:active={themePreference === 'auto'}
-                onclick={() => void setThemePreference('auto')}
-                aria-pressed={themePreference === 'auto'}>Auto</button
-              >
-              <button
-                class="settings-segment"
-                class:active={themePreference === 'dark'}
-                onclick={() => void setThemePreference('dark')}
-                aria-pressed={themePreference === 'dark'}>Dark</button
-              >
-              <button
-                class="settings-segment"
-                class:active={themePreference === 'light'}
-                onclick={() => void setThemePreference('light')}
-                aria-pressed={themePreference === 'light'}>Light</button
-              >
-            </div>
-            <p class="settings-btn-desc settings-hint">Auto follows your system theme.</p>
-          </div>
-        </section>
+        <AppearanceSettingsSection
+          preference={themePreference}
+          onchange={(theme) => void setThemePreference(theme)}
+        />
 
         {#if hasFileSystem}
-          <section class="settings-section">
-            <h3 class="settings-section-title">Sync</h3>
-            <div class="settings-card">
-              <label class="settings-input-label" for="sync-url">Server URL</label>
-              <input
-                id="sync-url"
-                class="settings-input"
-                class:settings-input-readonly={sync.connected}
-                type="text"
-                bind:value={sync.url}
-                onclick={sync.handleUrlClick}
-                readonly={sync.connected}
-                placeholder="notes.example.com"
-                autocapitalize="off"
-                autocomplete="off"
-                spellcheck="false"
-              />
-
-              {#if !sync.connected}
-                <label class="settings-input-label" for="sync-password">Password</label>
-                <input
-                  id="sync-password"
-                  class="settings-input"
-                  type="password"
-                  bind:value={sync.password}
-                  placeholder="Server password"
-                  autocapitalize="off"
-                  autocomplete="current-password"
-                  spellcheck="false"
-                />
-
-                <p class="settings-btn-desc settings-hint">
-                  Use the password you configured when installing your FUTO Notes server.
-                </p>
-
-                <div class="settings-actions">
-                  <button
-                    class="settings-btn settings-btn-inline"
-                    onclick={sync.connect}
-                    disabled={sync.busy}
-                  >
-                    {sync.busy ? 'Working...' : 'Connect'}
-                  </button>
-                </div>
-              {:else}
-                {#if !sync.passwordSaved}
-                  <label class="settings-input-label" for="sync-password">Vault password</label>
-                  <input
-                    id="sync-password"
-                    class="settings-input"
-                    type="password"
-                    bind:value={sync.password}
-                    placeholder="Required after restart"
-                    autocapitalize="off"
-                    autocomplete="current-password"
-                    spellcheck="false"
-                  />
-                {:else}
-                  <p class="settings-btn-desc settings-hint">Password saved on this device.</p>
-                {/if}
-
-                <div class="settings-actions">
-                  <button
-                    class="settings-btn settings-btn-inline"
-                    onclick={sync.syncNow}
-                    disabled={sync.busy}
-                  >
-                    {sync.busy ? 'Working...' : 'Sync now'}
-                  </button>
-                </div>
-
-                {#if sync.passwordSaved}
-                  <button class="settings-link-btn" onclick={() => void sync.forgetPassword()}
-                    >Forget password</button
-                  >
-                {/if}
-                <button class="settings-link-btn" onclick={() => void sync.resetConnection()}
-                  >Reset connection</button
-                >
-              {/if}
-
-              <p class="settings-btn-desc settings-hint">
-                Last sync: {sync.lastSyncedAt ? formatRelativeTime(sync.lastSyncedAt) : 'never'}
-              </p>
-              {#if sync.status}
-                <p class="settings-btn-desc settings-hint">{sync.status}</p>
-              {:else if syncError}
-                <!-- F15: live auto/background sync failure (no manual status taking
-                 precedence). Mirrors the status-bar error indicator wording. -->
-                <p class="settings-btn-desc settings-hint">Sync failed: {syncErrorMessage}</p>
-              {/if}
-            </div>
-          </section>
+          <SyncSettingsSection
+            {sync}
+            backgroundError={syncError}
+            backgroundErrorMessage={syncErrorMessage}
+          />
         {/if}
 
-        <!-- Dev-only sync-error test harness (stripped from production builds,
-           same gate as the "Test crash" button). Routes a fabricated
-           SyncSummary through the manager's real handleSyncComplete so the
-           indicator/toast are indistinguishable from a real server-thrown
-           failure. -->
         {#if import.meta.env.DEV && simulateSyncSummary}
-          <section class="settings-section">
-            <h3 class="settings-section-title">Sync error test (dev)</h3>
-            <div class="settings-card">
-              <p class="settings-btn-desc settings-hint">
-                Fires a fabricated sync result through the real handler — the ⚠ indicator, toast,
-                and "Sync failed" line behave exactly as a server-thrown error. "Successful sync"
-                clears it (or click the ⚠).
-              </p>
-              <div class="settings-actions" style="flex-wrap: wrap; gap: 8px; margin-top: 10px">
-                <button
-                  class="settings-btn settings-btn-inline"
-                  onclick={() =>
-                    void simulateSyncSummary(
-                      fakeSyncSummary(
-                        [{ filename: 'note.md', kind: 'upload', statusCode: 500 }],
-                        "1 change couldn't reach the server (HTTP 500)",
-                      ),
-                    )}
-                >
-                  Upload 500
-                </button>
-                <button
-                  class="settings-btn settings-btn-inline"
-                  onclick={() =>
-                    void simulateSyncSummary(
-                      fakeSyncSummary(
-                        [{ filename: 'note.md', kind: 'upload', statusCode: 403 }],
-                        "1 change couldn't reach the server (HTTP 403)",
-                      ),
-                    )}
-                >
-                  Upload 403
-                </button>
-                <button
-                  class="settings-btn settings-btn-inline"
-                  onclick={() =>
-                    void simulateSyncSummary(
-                      fakeSyncSummary(
-                        [{ filename: 'note.md', kind: 'delete', statusCode: 500 }],
-                        "1 change couldn't reach the server (HTTP 500)",
-                      ),
-                    )}
-                >
-                  Delete 500
-                </button>
-                <button
-                  class="settings-btn settings-btn-inline"
-                  onclick={() =>
-                    void simulateSyncSummary(
-                      fakeSyncSummary(
-                        [{ filename: 'note.md', kind: 'upload' }],
-                        "1 change couldn't reach the server",
-                      ),
-                    )}
-                >
-                  Network (no status)
-                </button>
-                <button
-                  class="settings-btn settings-btn-inline"
-                  onclick={() =>
-                    void simulateSyncSummary(
-                      fakeSyncSummary(
-                        [
-                          { filename: 'a.md', kind: 'upload', statusCode: 500 },
-                          { filename: 'b.md', kind: 'upload', statusCode: 500 },
-                          { filename: 'c.md', kind: 'delete', statusCode: 500 },
-                        ],
-                        "3 changes couldn't reach the server (HTTP 500)",
-                      ),
-                    )}
-                >
-                  3 failures
-                </button>
-                <button
-                  class="settings-btn settings-btn-inline"
-                  onclick={() => void simulateSyncSummary(fakeSyncSummary([]), 'manual')}
-                >
-                  Successful sync
-                </button>
-              </div>
-            </div>
-          </section>
+          <DevSyncErrorSettingsSection simulate={simulateSyncSummary} />
         {/if}
 
-        <section class="settings-section">
-          <h3 class="settings-section-title">Crash Reporting</h3>
-          <div
-            class="settings-toggle-row"
-            onclick={toggleCrashEnabled}
-            role="button"
-            tabindex="0"
-            onkeydown={(e) => e.key === 'Enter' && toggleCrashEnabled()}
-          >
-            <span class="settings-toggle-text">
-              <span class="settings-btn-label">Share crash reports</span>
-              <span class="settings-btn-desc"
-                >Help improve FUTO Notes by sharing anonymous crash logs when they occur</span
-              >
-            </span>
-            <div class="settings-switch" class:on={crashEnabled}>
-              <div class="settings-switch-thumb"></div>
-            </div>
-          </div>
-          {#if crashEnabled}
-            <div
-              class="settings-toggle-row sub"
-              onclick={toggleCrashAlwaysSend}
-              role="button"
-              tabindex="0"
-              onkeydown={(e) => e.key === 'Enter' && toggleCrashAlwaysSend()}
-            >
-              <span class="settings-toggle-text">
-                <span class="settings-btn-label">Always send automatically</span>
-                <span class="settings-btn-desc">Send reports without asking each time</span>
-              </span>
-              <div class="settings-switch" class:on={crashAlwaysSend}>
-                <div class="settings-switch-thumb"></div>
-              </div>
-            </div>
-          {/if}
-        </section>
+        <CrashReportingSettingsSection
+          enabled={crashEnabled}
+          alwaysSend={crashAlwaysSend}
+          ontoggleenabled={() => void toggleCrashEnabled()}
+          ontogglealwayssend={() => void toggleCrashAlwaysSend()}
+        />
 
         {#if showUpdates}
-          <section class="settings-section">
-            <h3 class="settings-section-title">Updates</h3>
-            <div
-              class="settings-toggle-row"
-              class:disabled={updatesLocked}
-              onclick={toggleUpdatesEnabled}
-              role="button"
-              tabindex="0"
-              onkeydown={(e) => e.key === 'Enter' && toggleUpdatesEnabled()}
-            >
-              <span class="settings-toggle-text">
-                <span class="settings-btn-label">Automatically check for updates</span>
-                <span class="settings-btn-desc"
-                  >Periodically check for new versions and notify you when one is available</span
-                >
-              </span>
-              <div class="settings-switch" class:on={updatesEnabled}>
-                <div class="settings-switch-thumb"></div>
-              </div>
-            </div>
-            {#if updatesEnabled}
-              <button
-                class="settings-btn"
-                onclick={upd.phase === 'restart'
-                  ? () => upd.restart()
-                  : upd.phase === 'available' || (upd.phase === 'error' && upd.pending)
-                    ? () => upd.install()
-                    : () => upd.check()}
-                disabled={upd.busy}
-              >
-                <span class="settings-btn-text">
-                  <span class="settings-btn-label">
-                    {#if upd.phase === 'checking'}
-                      Checking for updates…
-                    {:else if upd.phase === 'available'}
-                      Update &amp; restart
-                    {:else if upd.phase === 'downloading'}
-                      Downloading…{upd.percent != null ? ` ${upd.percent}%` : ''}
-                    {:else if upd.phase === 'installing'}
-                      Installing…
-                    {:else if upd.phase === 'restart'}
-                      Restart now to finish
-                    {:else if upd.phase === 'error' && upd.pending}
-                      Retry update — v{upd.pending?.currentVersion} → v{upd.pending?.version}
-                    {:else}
-                      Check for updates
-                    {/if}
-                  </span>
-                  <span class="settings-btn-desc">
-                    {#if upd.phase === 'up-to-date'}
-                      You're on the latest version (v{getAppVersion()}).
-                    {:else if upd.phase === 'available'}
-                      v{upd.pending?.currentVersion} → v{upd.pending?.version}
-                    {:else if upd.phase === 'downloading' || upd.phase === 'installing'}
-                      Please wait — the app will restart automatically.
-                    {:else if upd.phase === 'restart'}
-                      Update installed. Restart to finish.
-                    {:else if upd.phase === 'error'}
-                      {upd.error || 'Update failed.'}
-                    {:else}
-                      Currently running v{getAppVersion()}.
-                    {/if}
-                  </span>
-                </span>
-              </button>
-              {#if (upd.phase === 'available' || upd.phase === 'error') && upd.pending?.notes}
-                <p class="settings-update-notes">{upd.pending.notes}</p>
-              {/if}
-            {/if}
-          </section>
+          <UpdatesSettingsSection
+            enabled={updatesEnabled}
+            locked={updatesLocked}
+            ontoggle={() => void toggleUpdatesEnabled()}
+          />
         {/if}
 
-        <!-- Danger zone is always the last section (see docs/spec/settings.md). -->
-        <section class="settings-section">
-          <h3 class="settings-section-title">Danger zone</h3>
-          <button
-            class="settings-btn settings-btn-danger"
-            onclick={() => void handleNukeTap()}
-            disabled={nuking}
-          >
-            <span class="settings-btn-text">
-              <span class="settings-btn-label">Full reset</span>
-              <span class="settings-btn-desc">
-                {#if nuking}
-                  Deleting...
-                {:else}
-                  Permanently remove all notes and app data
-                {/if}
-              </span>
-            </span>
-          </button>
-          {#if import.meta.env.DEV}
-            <button
-              class="settings-btn settings-btn-danger"
-              style="margin-top: 8px"
-              onclick={testCrash}
-            >
-              <span class="settings-btn-text">
-                <span class="settings-btn-label">Test crash</span>
-                <span class="settings-btn-desc">Throw an error to test crash reporting</span>
-              </span>
-            </button>
-          {/if}
-        </section>
-
+        <DangerSettingsSection resetting={nuking} onreset={() => void handleNukeTap()} />
         <p class="settings-version">FUTO Notes v{getAppVersion()}</p>
       </div>
     </div>
 
     {#if sync.connecting}
-      <div class="connect-sync-overlay">
-        {#if sync.connectError}
-          <div class="connect-sync-error">{sync.connectError}</div>
-          <button class="connect-sync-cancel" onclick={sync.cancelConnect}>Close</button>
-        {:else}
-          <div class="connect-sync-spinner"></div>
-          <div class="connect-sync-phase">{sync.connectPhase}</div>
-        {/if}
-      </div>
+      <BlockingSettingsOverlay
+        error={sync.connectError}
+        phase={sync.connectPhase}
+        oncancel={sync.cancelConnect}
+      />
     {/if}
 
     {#if nuking}
-      <div class="connect-sync-overlay">
-        {#if nukeError}
-          <div class="connect-sync-error">{nukeError}</div>
-          <button class="connect-sync-cancel" onclick={cancelNuke}>Close</button>
-        {:else}
-          <div class="connect-sync-spinner"></div>
-          <div class="connect-sync-phase">Deleting all notes...</div>
-        {/if}
-      </div>
+      <BlockingSettingsOverlay
+        error={nukeError}
+        phase="Deleting all notes..."
+        oncancel={cancelNuke}
+      />
     {/if}
   </div>
 </div>
-
-<style>
-  .settings-overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(var(--ink-rgb), 0.35);
-    z-index: 200;
-    display: flex;
-    align-items: flex-end;
-    justify-content: center;
-  }
-
-  .settings-panel {
-    /* Positioning context for .connect-sync-overlay. Must NOT be the
-       scroller: absolute children of a scrolling box anchor to the scrolled
-       content, not the visible viewport (the invisible-overlay bug). */
-    position: relative;
-    display: flex;
-    flex-direction: column;
-    width: 100%;
-    max-width: 600px;
-    max-height: 85vh;
-    background: var(--color-bg);
-    border-radius: 16px 16px 0 0;
-    overflow: hidden;
-  }
-
-  .settings-scroll {
-    overflow-y: auto;
-    -webkit-overflow-scrolling: touch;
-    min-height: 0;
-    padding-bottom: max(16px, env(safe-area-inset-bottom));
-  }
-
-  .settings-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 20px 20px 12px;
-    position: sticky;
-    top: 0;
-    z-index: 1;
-    background: var(--color-bg);
-  }
-
-  .settings-title {
-    font-size: 20px;
-    font-weight: 600;
-    margin: 0;
-    color: var(--color-text);
-  }
-
-  .settings-close {
-    width: 36px;
-    height: 36px;
-    border: none;
-    background: var(--color-surface);
-    border-radius: 10px;
-    font-size: 22px;
-    line-height: 1;
-    padding: 0 0 4px;
-    color: var(--color-muted);
-    cursor: pointer;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    -webkit-tap-highlight-color: transparent;
-    transition: background 0.15s ease;
-  }
-
-  .settings-close:active {
-    background: var(--color-border);
-  }
-
-  .settings-content {
-    padding: 0 20px;
-  }
-
-  .settings-section {
-    margin-bottom: 24px;
-  }
-
-  .settings-section-title {
-    font-size: 12px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--color-muted);
-    margin: 0 0 8px 4px;
-  }
-
-  .settings-card {
-    background: var(--color-surface);
-    border-radius: 12px;
-    padding: 14px;
-  }
-
-  .settings-segmented {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 4px;
-    padding: 4px;
-    border-radius: 12px;
-    background: var(--color-bg);
-    border: 1px solid var(--color-border);
-  }
-
-  .settings-segment {
-    border: none;
-    border-radius: 9px;
-    background: transparent;
-    color: var(--color-muted);
-    font-size: 14px;
-    font-weight: 500;
-    font-family: inherit;
-    padding: 9px 8px;
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-    transition:
-      background 0.15s ease,
-      color 0.15s ease;
-  }
-
-  .settings-segment:active {
-    background: rgba(var(--primary-rgb), 0.12);
-  }
-
-  .settings-segment.active {
-    background: var(--color-primary);
-    color: var(--color-bg);
-  }
-
-  .settings-input-label {
-    display: block;
-    margin: 2px 2px 6px;
-    font-size: 13px;
-    color: var(--color-muted);
-  }
-
-  .settings-input {
-    width: 100%;
-    box-sizing: border-box;
-    border: 1px solid var(--color-border);
-    background: var(--color-bg);
-    color: var(--color-text);
-    border-radius: 10px;
-    padding: 10px 12px;
-    font-size: 14px;
-    font-family: inherit;
-    margin-bottom: 10px;
-  }
-
-  .settings-input:focus {
-    outline: none;
-    border-color: var(--color-primary);
-  }
-
-  .settings-input-readonly {
-    opacity: 0.7;
-    cursor: pointer;
-  }
-
-  .settings-actions {
-    display: flex;
-    gap: 8px;
-    margin-top: 4px;
-    margin-bottom: 6px;
-  }
-
-  .settings-btn {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 14px 16px;
-    border: none;
-    background: var(--color-surface);
-    border-radius: 12px;
-    cursor: pointer;
-    text-align: left;
-    font-family: inherit;
-    -webkit-tap-highlight-color: transparent;
-    transition: transform 0.1s ease;
-  }
-
-  .settings-btn-inline {
-    flex: 1;
-    background: var(--color-text);
-    color: var(--color-bg);
-    justify-content: center;
-    padding: 10px 12px;
-    font-weight: 500;
-    border-radius: 10px;
-  }
-
-  .settings-btn:active {
-    transform: scale(0.98);
-  }
-
-  .settings-btn:disabled {
-    cursor: default;
-    opacity: 0.6;
-  }
-
-  .settings-btn:disabled:active {
-    transform: none;
-  }
-
-  .settings-btn-danger .settings-btn-label {
-    color: var(--color-danger);
-  }
-
-  .settings-btn-text {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .settings-btn-label {
-    font-size: 16px;
-    font-weight: 500;
-    color: var(--color-text);
-  }
-
-  .settings-btn-desc {
-    font-size: 13px;
-    color: var(--color-muted);
-  }
-
-  .settings-update-notes {
-    margin: 8px 0 0;
-    padding: 8px 10px;
-    font-size: 13px;
-    line-height: 1.4;
-    color: var(--color-muted);
-    white-space: pre-wrap;
-    border: 1px solid var(--color-border);
-    border-radius: 6px;
-    max-height: 160px;
-    overflow-y: auto;
-  }
-
-  .settings-hint {
-    margin: 6px 0;
-    line-height: 1.35;
-  }
-
-  .settings-link-btn {
-    display: block;
-    margin: 6px 0 2px;
-    padding: 0;
-    border: none;
-    background: none;
-    color: var(--color-muted);
-    font-size: 12px;
-    font-family: inherit;
-    cursor: pointer;
-    text-decoration: underline;
-    -webkit-tap-highlight-color: transparent;
-  }
-
-  .settings-link-btn:active {
-    opacity: 0.6;
-  }
-
-  .settings-toggle-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 14px 16px;
-    background: var(--color-surface);
-    border-radius: 12px;
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-    margin-bottom: 2px;
-    transition: transform 0.1s ease;
-  }
-
-  .settings-toggle-row:active {
-    transform: scale(0.98);
-  }
-
-  .settings-toggle-row.disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-    pointer-events: none;
-  }
-
-  .settings-toggle-row.sub {
-    padding-left: 24px;
-    border-radius: 0 0 12px 12px;
-    margin-top: 0;
-  }
-
-  .settings-toggle-text {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    flex: 1;
-    min-width: 0;
-  }
-
-  .settings-switch {
-    width: 48px;
-    height: 28px;
-    border-radius: 14px;
-    background: var(--color-border);
-    position: relative;
-    transition: background 0.2s ease;
-    flex-shrink: 0;
-    margin-left: 12px;
-  }
-
-  .settings-switch.on {
-    background: var(--color-primary);
-  }
-
-  .settings-switch-thumb {
-    width: 24px;
-    height: 24px;
-    border-radius: 12px;
-    background: var(--color-bg);
-    position: absolute;
-    top: 2px;
-    left: 2px;
-    transition: transform 0.2s ease;
-    box-shadow: 0 1px 3px rgba(var(--ink-rgb), 0.15);
-  }
-
-  .settings-switch.on .settings-switch-thumb {
-    transform: translateX(20px);
-  }
-
-  /* Connect + sync blocking overlay */
-  .connect-sync-overlay {
-    position: absolute;
-    inset: 0;
-    background: var(--color-bg);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 16px;
-    border-radius: 16px 16px 0 0;
-    z-index: 10;
-  }
-
-  .connect-sync-spinner {
-    width: 32px;
-    height: 32px;
-    border: 3px solid var(--color-border);
-    border-top-color: var(--color-primary);
-    border-radius: 50%;
-    animation: connect-spin 0.8s linear infinite;
-  }
-
-  @keyframes connect-spin {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-
-  .connect-sync-phase {
-    font-size: 15px;
-    color: var(--color-muted);
-    /* Lock digit width so X/Y doesn't shimmy as the counter advances. */
-    font-variant-numeric: tabular-nums;
-  }
-
-  .connect-sync-error {
-    font-size: 14px;
-    color: var(--color-danger);
-    text-align: center;
-    padding: 0 24px;
-    line-height: 1.4;
-  }
-
-  .connect-sync-cancel {
-    border: none;
-    background: var(--color-surface);
-    color: var(--color-text);
-    font-size: 14px;
-    font-weight: 500;
-    font-family: inherit;
-    padding: 10px 24px;
-    border-radius: 10px;
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-  }
-
-  .connect-sync-cancel:active {
-    opacity: 0.7;
-  }
-
-  .settings-version {
-    text-align: center;
-    font-size: 12px;
-    color: var(--color-muted);
-    margin: 16px 0 8px;
-  }
-</style>

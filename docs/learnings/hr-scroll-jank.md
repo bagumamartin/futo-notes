@@ -52,9 +52,9 @@ Make the widget's measured height **exactly equal** its `estimatedHeight`, and
 make that height **deterministic** (no margins, which can collapse against the
 adjacent line and make measured ≠ estimated):
 
-- `liveMarkdownTransform.ts`: `HorizontalRuleWidget.estimatedHeight = 50`
+- `live-preview/widgets.ts`: `HorizontalRuleWidget.estimatedHeight = 50`
   (`HR_WIDGET_HEIGHT`); drop the inline margin/border styles.
-- `markdown.css`: `.cm-md-hr-widget { height: 50px; display: flex;
+- `markdown-blocks.css`: `.cm-md-hr-widget { height: 50px; display: flex;
   align-items: center }` with the rule on the inner `> div`.
 
 ## Guard

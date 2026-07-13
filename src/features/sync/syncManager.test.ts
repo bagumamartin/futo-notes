@@ -27,7 +27,7 @@ vi.mock('$features/search/searchEngine', () => ({
 }));
 
 vi.mock('$features/notes/notes.svelte', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('./notes.svelte')>();
+  const actual = await importOriginal<typeof import('$features/notes/notes.svelte')>();
   return {
     ...actual,
     readNote: vi.fn(async () => ''),
@@ -39,7 +39,8 @@ vi.mock('$features/notes/notes.svelte', async (importOriginal) => {
   };
 });
 
-import { findActiveSyncRename, createSyncManager, getSyncErrorMessage } from './syncManager.svelte';
+import { findActiveSyncRename } from './reconcileSyncCompletion';
+import { createSyncManager } from './syncManager.svelte';
 import { readNote, noteExists, refreshNotesFromStorage } from '$features/notes/notes.svelte';
 import { engineNotify } from '$features/search/searchEngine';
 import { updateAppState } from '$shared/state/appState';
@@ -101,81 +102,64 @@ describe('findActiveSyncRename', () => {
   });
 });
 
-describe('getSyncErrorMessage', () => {
-  it('rewrites opaque fetch TypeErrors to an actionable message', () => {
-    const err = new TypeError('Failed to fetch');
-    expect(getSyncErrorMessage(err)).toBe(
-      "Could not reach server — check the URL and make sure it's running",
-    );
-  });
+const emptySummary: SyncSummary = {
+  uploaded: 0,
+  downloaded: 0,
+  deleted: 0,
+  conflicts: 0,
+  failures: [],
+  failureMessage: null,
+  updatedIds: [],
+  deletedIds: [],
+  renamed: [],
+  peerUpdatedIds: [],
+  peerDeletedIds: [],
+};
 
-  it('matches the other fetch-failure phrasings case-insensitively', () => {
-    expect(getSyncErrorMessage(new TypeError('Load failed'))).toMatch(/Could not reach server/);
-    expect(getSyncErrorMessage(new TypeError('NetworkError when attempting to fetch'))).toMatch(
-      /Could not reach server/,
-    );
-  });
+const failingSummary: SyncSummary = {
+  ...emptySummary,
+  uploaded: 2, // partial: some items succeeded while one failed.
+  failures: [{ filename: 'note.md', kind: 'upload', statusCode: 500 }],
+  failureMessage: "1 change couldn't reach the server (HTTP 500)",
+};
 
-  it('passes through a real Error message verbatim', () => {
-    expect(getSyncErrorMessage(new Error('401 Unauthorized'))).toBe('401 Unauthorized');
-  });
+function makeSyncManagerDeps(): SyncManagerDeps {
+  return {
+    getOriginalId: () => null,
+    getEditVersion: () => 0,
+    isSavePending: () => false,
+    hasOpenDraftChanges: () => false,
+    getLastEditTime: () => 0,
+    applyExternalContent: () => {},
+    applyRemoteRename: () => {},
+    cancelAndClear: () => {},
+    flushSave: async () => {},
+    getEditorContent: () => undefined,
+    isComposing: () => false,
+    isEditorFocused: () => false,
+    patchGraphNode: () => {},
+    clearGraphData: () => {},
+    showToast: () => {},
+    navigate: () => {},
+    getNoteId: () => null,
+    getPrevNoteId: () => null,
+    setPrevNoteId: () => {},
+  };
+}
 
-  it('stringifies non-Error throwables', () => {
-    expect(getSyncErrorMessage('plain string failure')).toBe('plain string failure');
-  });
+beforeEach(() => {
+  capturedCallbacks = null;
 });
 
-describe('createSyncManager sync-error state (F15)', () => {
-  const emptySummary: SyncSummary = {
-    uploaded: 0,
-    downloaded: 0,
-    deleted: 0,
-    conflicts: 0,
-    failures: [],
-    failureMessage: null,
-    updatedIds: [],
-    deletedIds: [],
-    renamed: [],
-    peerUpdatedIds: [],
-    peerDeletedIds: [],
-  };
-
-  function makeDeps(): SyncManagerDeps {
-    return {
-      getOriginalId: () => null,
-      getEditVersion: () => 0,
-      isSavePending: () => false,
-      hasOpenDraftChanges: () => false,
-      getLastEditTime: () => 0,
-      applyExternalContent: () => {},
-      applyRemoteRename: () => {},
-      cancelAndClear: () => {},
-      flushSave: async () => {},
-      getEditorContent: () => undefined,
-      isComposing: () => false,
-      isEditorFocused: () => false,
-      patchGraphNode: () => {},
-      clearGraphData: () => {},
-      showToast: () => {},
-      navigate: () => {},
-      getNoteId: () => null,
-      getPrevNoteId: () => null,
-      setPrevNoteId: () => {},
-    };
-  }
-
-  beforeEach(() => {
-    capturedCallbacks = null;
-  });
-
+describe('createSyncManager sync-cycle error state (F15)', () => {
   it('starts with no error', () => {
-    const mgr = createSyncManager(makeDeps());
+    const mgr = createSyncManager(makeSyncManagerDeps());
     expect(mgr.syncError).toBe(false);
     expect(mgr.syncErrorMessage).toBe('');
   });
 
   it('sets reactive error state when a background sync fails', () => {
-    const mgr = createSyncManager(makeDeps());
+    const mgr = createSyncManager(makeSyncManagerDeps());
     const cleanup = mgr.start();
     expect(capturedCallbacks).not.toBeNull();
 
@@ -189,7 +173,7 @@ describe('createSyncManager sync-error state (F15)', () => {
   });
 
   it('clears the error on the next successful sync', async () => {
-    const mgr = createSyncManager(makeDeps());
+    const mgr = createSyncManager(makeSyncManagerDeps());
     const cleanup = mgr.start();
 
     capturedCallbacks!.onSyncError(new Error('boom'));
@@ -202,21 +186,14 @@ describe('createSyncManager sync-error state (F15)', () => {
     cleanup();
   });
 
-  const failing: SyncSummary = {
-    ...emptySummary,
-    uploaded: 2, // partial: some items succeeded while one failed.
-    failures: [{ filename: 'note.md', kind: 'upload', statusCode: 500 }],
-    failureMessage: "1 change couldn't reach the server (HTTP 500)",
-  };
-
   it('raises the failure indicator + toast when a completed cycle has per-item failures', async () => {
     const toasts: string[] = [];
-    const deps = makeDeps();
+    const deps = makeSyncManagerDeps();
     deps.showToast = (m) => toasts.push(m);
     const mgr = createSyncManager(deps);
     const cleanup = mgr.start();
 
-    await capturedCallbacks!.onSyncComplete(failing, 'poll');
+    await capturedCallbacks!.onSyncComplete(failingSummary, 'poll');
 
     expect(mgr.syncError).toBe(true);
     expect(mgr.syncErrorMessage).toBe("1 change couldn't reach the server (HTTP 500)");
@@ -226,14 +203,14 @@ describe('createSyncManager sync-error state (F15)', () => {
 
   it('toasts once on the healthy→failing edge, not on every failing cycle', async () => {
     const toasts: string[] = [];
-    const deps = makeDeps();
+    const deps = makeSyncManagerDeps();
     deps.showToast = (m) => toasts.push(m);
     const mgr = createSyncManager(deps);
     const cleanup = mgr.start();
 
-    await capturedCallbacks!.onSyncComplete(failing, 'poll');
-    await capturedCallbacks!.onSyncComplete(failing, 'poll');
-    await capturedCallbacks!.onSyncComplete(failing, 'poll');
+    await capturedCallbacks!.onSyncComplete(failingSummary, 'poll');
+    await capturedCallbacks!.onSyncComplete(failingSummary, 'poll');
+    await capturedCallbacks!.onSyncComplete(failingSummary, 'poll');
 
     expect(toasts).toHaveLength(1);
     expect(mgr.syncError).toBe(true);
@@ -242,15 +219,15 @@ describe('createSyncManager sync-error state (F15)', () => {
 
   it('clears on a clean sync and re-toasts if failures return', async () => {
     const toasts: string[] = [];
-    const deps = makeDeps();
+    const deps = makeSyncManagerDeps();
     deps.showToast = (m) => toasts.push(m);
     const mgr = createSyncManager(deps);
     const cleanup = mgr.start();
 
-    await capturedCallbacks!.onSyncComplete(failing, 'poll'); // edge → toast #1
+    await capturedCallbacks!.onSyncComplete(failingSummary, 'poll'); // edge → toast #1
     await capturedCallbacks!.onSyncComplete(emptySummary, 'poll'); // clean → clears
     expect(mgr.syncError).toBe(false);
-    await capturedCallbacks!.onSyncComplete(failing, 'poll'); // edge again → toast #2
+    await capturedCallbacks!.onSyncComplete(failingSummary, 'poll'); // edge again → toast #2
 
     expect(toasts).toHaveLength(2);
     expect(mgr.syncError).toBe(true);
@@ -258,10 +235,10 @@ describe('createSyncManager sync-error state (F15)', () => {
   });
 
   it('clearSyncError() dismisses the indicator on demand (click-to-clear)', async () => {
-    const mgr = createSyncManager(makeDeps());
+    const mgr = createSyncManager(makeSyncManagerDeps());
     const cleanup = mgr.start();
 
-    await capturedCallbacks!.onSyncComplete(failing, 'poll');
+    await capturedCallbacks!.onSyncComplete(failingSummary, 'poll');
     expect(mgr.syncError).toBe(true);
 
     mgr.clearSyncError();
@@ -270,10 +247,12 @@ describe('createSyncManager sync-error state (F15)', () => {
     expect(mgr.syncErrorMessage).toBe('');
     cleanup();
   });
+});
 
+describe('createSyncManager live-stream error state (F15)', () => {
   it('surfaces live-loop errors from sync:live-state (message present)', () => {
     const toasts: string[] = [];
-    const deps = makeDeps();
+    const deps = makeSyncManagerDeps();
     deps.showToast = (m) => toasts.push(m);
     const mgr = createSyncManager(deps);
 
@@ -286,7 +265,7 @@ describe('createSyncManager sync-error state (F15)', () => {
   });
 
   it('a clean reconnect clears a stream error (the stream recovered)', () => {
-    const mgr = createSyncManager(makeDeps());
+    const mgr = createSyncManager(makeSyncManagerDeps());
     const cleanup = mgr.start();
 
     mgr.handleLiveState({ live: true, status: 'connected' });
@@ -304,7 +283,7 @@ describe('createSyncManager sync-error state (F15)', () => {
 
   it('a clean poll does not clear a stream error or re-arm its toast', async () => {
     const toasts: string[] = [];
-    const deps = makeDeps();
+    const deps = makeSyncManagerDeps();
     deps.showToast = (m) => toasts.push(m);
     const mgr = createSyncManager(deps);
     const cleanup = mgr.start();
@@ -319,7 +298,7 @@ describe('createSyncManager sync-error state (F15)', () => {
   });
 
   it('clearSyncError() (click-to-dismiss) clears a stream error too', () => {
-    const mgr = createSyncManager(makeDeps());
+    const mgr = createSyncManager(makeSyncManagerDeps());
     const cleanup = mgr.start();
 
     mgr.handleLiveState({ live: false, status: 'reconnecting', message: 'stream lost' });
@@ -332,7 +311,7 @@ describe('createSyncManager sync-error state (F15)', () => {
 
   it('a live cycle-error raises the error but keeps live (idle tick) up', async () => {
     const toasts: string[] = [];
-    const deps = makeDeps();
+    const deps = makeSyncManagerDeps();
     deps.showToast = (m) => toasts.push(m);
     const mgr = createSyncManager(deps);
     const cleanup = mgr.start();
@@ -351,7 +330,7 @@ describe('createSyncManager sync-error state (F15)', () => {
 
   it('re-toasts when a subsequent error has a different message (no clear needed)', async () => {
     const toasts: string[] = [];
-    const deps = makeDeps();
+    const deps = makeSyncManagerDeps();
     deps.showToast = (m) => toasts.push(m);
     const mgr = createSyncManager(deps);
     const cleanup = mgr.start();
@@ -376,7 +355,7 @@ describe('createSyncManager sync-error state (F15)', () => {
 
   it('stamps lastSyncedAt on a successful sync', async () => {
     vi.mocked(updateAppState).mockClear();
-    const mgr = createSyncManager(makeDeps());
+    const mgr = createSyncManager(makeSyncManagerDeps());
     const cleanup = mgr.start();
 
     const before = Date.now();

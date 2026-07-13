@@ -170,3 +170,5 @@ export function createSyncSettings() {
     syncNow,
   };
 }
+
+export type SyncSettings = ReturnType<typeof createSyncSettings>;

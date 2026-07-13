@@ -1,6 +1,13 @@
 import MiniSearch from 'minisearch';
 import type { SnippetSegment } from '$shared/types/search';
-import { getFS } from '$lib/platform';
+import {
+  flushSearchIndexPersist,
+  readPersistedSearchIndex,
+  scheduleSearchIndexPersist,
+} from './searchIndexPersistence';
+import { extractSnippetFromBody } from './searchSnippets';
+
+export { buildHighlightedSegments } from './searchSnippets';
 
 export interface NoteDocument {
   id: string;
@@ -44,76 +51,27 @@ const MINISEARCH_OPTIONS = {
 let searchIndex: MiniSearch<NoteDocument> | null = null;
 let mtimeMap: Record<string, number> = {};
 
-const PERSIST_PATH = '.search-index-v1.json';
-const PERSIST_VERSION = 1;
-
 export async function loadPersistedIndex(): Promise<boolean> {
   try {
-    const raw = await getFS().readAppData(PERSIST_PATH);
-    if (!raw) return false;
-
-    const data = JSON.parse(raw);
-    if (data.version !== PERSIST_VERSION) return false;
-
+    const data = await readPersistedSearchIndex();
+    if (!data) return false;
     searchIndex = MiniSearch.loadJSON<NoteDocument>(data.indexJSON, MINISEARCH_OPTIONS);
-    mtimeMap = data.mtimeMap || {};
+    mtimeMap = data.mtimeMap;
     return true;
   } catch {
     return false;
   }
 }
 
-const PERSIST_DEBOUNCE_MS = 1_000;
-let persistTimer: ReturnType<typeof setTimeout> | null = null;
-let persistInFlight = false;
-let persistQueued = false;
-
-async function writeIndexNow(): Promise<void> {
-  if (!searchIndex) return;
-  try {
-    const payload = JSON.stringify({
-      version: PERSIST_VERSION,
-      indexJSON: JSON.stringify(searchIndex),
-      mtimeMap,
-    });
-    await getFS().writeAppData(PERSIST_PATH, payload);
-  } catch (e) {
-    console.warn('Failed to persist search index:', e);
-  }
-}
-
-async function drainPersist(): Promise<void> {
-  if (persistInFlight) {
-    persistQueued = true;
-    return;
-  }
-  persistInFlight = true;
-  try {
-    await writeIndexNow();
-  } finally {
-    persistInFlight = false;
-    if (persistQueued) {
-      persistQueued = false;
-      void drainPersist();
-    }
-  }
-}
-
 export function persistIndex(): void {
   if (!searchIndex) return;
-  if (persistTimer !== null) clearTimeout(persistTimer);
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    void drainPersist();
-  }, PERSIST_DEBOUNCE_MS);
+  scheduleSearchIndexPersist(() =>
+    searchIndex ? { indexJSON: JSON.stringify(searchIndex), mtimeMap } : null,
+  );
 }
 
 export async function flushPersistIndex(): Promise<void> {
-  if (persistTimer !== null) {
-    clearTimeout(persistTimer);
-    persistTimer = null;
-  }
-  await drainPersist();
+  await flushSearchIndexPersist();
 }
 
 export function getMtimeMap(): Record<string, number> {
@@ -193,104 +151,5 @@ export function getStoredBody(id: string): string | null {
 
 export function extractSnippet(hit: SearchHit): SnippetSegment[] {
   const body = getStoredBody(hit.noteId);
-  if (!body) return [{ text: '', highlight: false }];
-
-  const matchedTerms = hit.terms;
-  if (matchedTerms.length === 0) {
-    return [
-      {
-        text: body.slice(0, 120).replace(/\n/g, ' ') + (body.length > 120 ? '...' : ''),
-        highlight: false,
-      },
-    ];
-  }
-
-  const bodyLower = body.toLowerCase();
-  let bestPos = -1;
-  let bestTerm = '';
-
-  for (const term of matchedTerms) {
-    const pos = bodyLower.indexOf(term.toLowerCase());
-    if (pos !== -1 && (bestPos === -1 || pos < bestPos)) {
-      bestPos = pos;
-      bestTerm = term;
-    }
-  }
-
-  if (bestPos === -1) {
-    const fallback = body.slice(0, 120).replace(/\n/g, ' ');
-    return [{ text: fallback + (body.length > 120 ? '...' : ''), highlight: false }];
-  }
-
-  const windowSize = 120;
-  const halfWindow = Math.floor((windowSize - bestTerm.length) / 2);
-
-  let start = Math.max(0, bestPos - halfWindow);
-  let end = Math.min(body.length, bestPos + bestTerm.length + halfWindow);
-
-  if (start > 0) {
-    const spaceAfter = body.indexOf(' ', start);
-    if (spaceAfter !== -1 && spaceAfter < bestPos) {
-      start = spaceAfter + 1;
-    }
-  }
-  if (end < body.length) {
-    const spaceBefore = body.lastIndexOf(' ', end);
-    if (spaceBefore > bestPos + bestTerm.length) {
-      end = spaceBefore;
-    }
-  }
-
-  let snippetText = body.slice(start, end).replace(/\n/g, ' ');
-  const prefix = start > 0 ? '...' : '';
-  const suffix = end < body.length ? '...' : '';
-  snippetText = prefix + snippetText + suffix;
-
-  return buildHighlightedSegments(snippetText, matchedTerms);
-}
-
-export function buildHighlightedSegments(text: string, terms: string[]): SnippetSegment[] {
-  if (terms.length === 0) return [{ text, highlight: false }];
-
-  const textLower = text.toLowerCase();
-
-  const ranges: { start: number; end: number }[] = [];
-  for (const term of terms) {
-    const termLower = term.toLowerCase();
-    let searchFrom = 0;
-    while (searchFrom < textLower.length) {
-      const pos = textLower.indexOf(termLower, searchFrom);
-      if (pos === -1) break;
-      ranges.push({ start: pos, end: pos + termLower.length });
-      searchFrom = pos + 1;
-    }
-  }
-
-  if (ranges.length === 0) return [{ text, highlight: false }];
-
-  ranges.sort((a, b) => a.start - b.start);
-  const merged: { start: number; end: number }[] = [ranges[0]];
-  for (let i = 1; i < ranges.length; i++) {
-    const last = merged[merged.length - 1];
-    if (ranges[i].start <= last.end) {
-      last.end = Math.max(last.end, ranges[i].end);
-    } else {
-      merged.push(ranges[i]);
-    }
-  }
-
-  const segments: SnippetSegment[] = [];
-  let cursor = 0;
-  for (const range of merged) {
-    if (cursor < range.start) {
-      segments.push({ text: text.slice(cursor, range.start), highlight: false });
-    }
-    segments.push({ text: text.slice(range.start, range.end), highlight: true });
-    cursor = range.end;
-  }
-  if (cursor < text.length) {
-    segments.push({ text: text.slice(cursor), highlight: false });
-  }
-
-  return segments;
+  return extractSnippetFromBody(body ?? '', hit.terms);
 }

@@ -1,12 +1,7 @@
 import { describe, it, expect } from 'vitest';
-import {
-  buildFolderTree,
-  flattenTree,
-  setFolderOpen,
-  validateNewFolderName,
-  type TreeNode,
-  type FolderNode,
-} from './folders.svelte';
+import { buildFolderTree, flattenFolderTree, type TreeNode, type FolderNode } from './folderTree';
+import { isFolderOpen, setFolderOpen } from './folderExpansion.svelte';
+import { validateNewFolderName } from './folderOperations';
 import { MAX_FOLDER_DEPTH } from '$lib/rules';
 import type { NotePreview } from '$shared/types/note';
 
@@ -15,7 +10,7 @@ function note(id: string, mtime = Date.now()): NotePreview {
 }
 
 function flatten(nodes: TreeNode[]): string[] {
-  return flattenTree(nodes).map((n) =>
+  return flattenFolderTree(nodes, isFolderOpen).map((n) =>
     n.type === 'folder'
       ? `D:${n.path}`
       : n.type === 'empty'
@@ -110,7 +105,7 @@ describe('flattenTree', () => {
     try {
       setFolderOpen('Empty', true);
       expect(flatten(tree)).toEqual(['D:Empty', 'E:Empty']);
-      const placeholder = flattenTree(tree)[1];
+      const placeholder = flattenFolderTree(tree, isFolderOpen)[1];
       expect(placeholder).toEqual({ type: 'empty', parentPath: 'Empty', depth: 1 });
     } finally {
       setFolderOpen('Empty', false);
@@ -138,7 +133,7 @@ describe('flattenTree', () => {
     try {
       setFolderOpen('a', true);
       setFolderOpen('a/b', true);
-      const flat = flattenTree([parent]);
+      const flat = flattenFolderTree([parent], isFolderOpen);
       expect(flatten([parent])).toEqual(['D:a', 'D:a/b', 'E:a/b']);
       expect(flat[2]).toEqual({ type: 'empty', parentPath: 'a/b', depth: 2 });
     } finally {

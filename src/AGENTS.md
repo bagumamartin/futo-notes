@@ -26,8 +26,8 @@ From the monorepo root, prefer `just build`, `just tauri-dev`, `just test-unit`,
 
 ## Common Patterns
 
-- **Adding markdown elements**: Edit `features/editor/liveMarkdownTransform.ts` (processing) + `styles/markdown.css` (styling). Test with `tests/gfm-test-note.md`.
-- **Theme tokens**: `src/styles/app.css` → `@theme` block (primary, text, border, surface, muted, bg).
+- **Adding markdown elements**: Put traversal in `features/editor/live-preview/buildLiveMarkdownDecorations.ts`, element-specific processing in the matching `live-preview/*Decorations.ts` module, and styling in the matching `styles/markdown-*.css` capability file. Keep `liveMarkdownTransform.ts` and `styles/markdown.css` as public facades. Test with `tests/gfm-test-note.md`.
+- **Theme tokens**: `src/styles/theme.css` → `@theme` block (primary, text, border, surface, muted, bg).
 - **Platform-specific behavior**: Implement in `PlatformFS` interface, never branch on platform in components.
 - **Search**: The Rust engine is preferred and MiniSearch remains the always-available fallback. `features/search/noteSearch.ts` owns their shared lifecycle; note mutations notify it through that boundary.
 

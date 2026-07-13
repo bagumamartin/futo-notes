@@ -251,7 +251,7 @@ file (auth headers, try/parse/catch, validation), check whether a shared helper 
   the plain release profile.
 
 ### CSS
-- Tailwind v4; theme tokens in the `@theme` block of `src/styles/app.css`; dark mode via
+- Tailwind v4; theme tokens in the `@theme` block of `src/styles/theme.css`; dark mode via
   `[data-theme='dark']` overrides (no `dark:` variant).
 - **IMPORTANT**: styles in `@layer(components)` lose to CodeMirror's unlayered CSS. CM6 overrides
   need `!important` inside layered CSS; `editor-ux.css` is imported unlayered on purpose.
@@ -318,7 +318,7 @@ to do one, stop and apply the rule.
   conformance fixtures first.
 - **M7 — One-sided rule edit.** Changing a rule in TS or Rust without the other side + fixtures.
   **Rule:** any rule change touches canonical TS (`packages/editor`) AND Rust
-  (`futo-notes-model`), then regenerates fixtures (`pnpm exec tsx tests/conformance/generate.mjs`)
+  (`futo-notes-model`), then regenerates fixtures (`node tests/conformance/generate.mjs`)
   and runs BOTH consumers (§7.3). CI's `--check` will catch you, but locally is cheaper.
 - **M8 — Editing generated files.** `docs/spec/GAPS.md`, `ToolbarSpec.swift`/`ToolbarSpec.kt`,
   `apps/ios/Sources/Generated/*`, Android `uniffi/` bindings + `jniLibs`, `editor.html`.
@@ -430,7 +430,7 @@ behavior.
 
 ### 7.3 Note rule change (filename/title, tags, image, preview, wikilinks)
 - [ ] Rule changed in BOTH canonical TS (`packages/editor/src/*`) and Rust (`futo-notes-model`)
-- [ ] Fixtures regenerated: `pnpm exec tsx tests/conformance/generate.mjs` (new inputs added to
+- [ ] Fixtures regenerated: `node tests/conformance/generate.mjs` (new inputs added to
       the relevant group first)
 - [ ] TS side green: `pnpm run test:editor:minimal`
 - [ ] Rust side green: `just test-rust` (= `cargo test -p futo-notes-model --test conformance`)
@@ -501,7 +501,7 @@ behavior.
 | TS unit (curated) | `just test-unit` | whitelisted `src/lib` + scripts tests |
 | TS unit full | `pnpm run test:unit:full` | all vitest |
 | Shared package | `just test-shared` | `packages/shared` |
-| Conformance staleness | `pnpm exec tsx tests/conformance/generate.mjs --check` | fixtures fresh? |
+| Conformance staleness | `node tests/conformance/generate.mjs --check` | fixtures fresh? |
 | Playwright smoke | `just test-e2e` | `tests/p0-regressions.spec.ts` |
 | Playwright full | `just test-e2e-full` | all specs |
 | Markdown spec corpus | `just test-markdown-spec` | decoration/cursor YAML cases |

@@ -1,6 +1,6 @@
-import type { ParsedTable, TableCell } from '../tableWidget';
+import type { ParsedTable, TableAlignment, TableCell } from './tableModel';
 
-export type Align = 'left' | 'center' | 'right';
+export type Align = TableAlignment;
 
 function emptyCell(align: Align): TableCell {
   return { content: '', align };

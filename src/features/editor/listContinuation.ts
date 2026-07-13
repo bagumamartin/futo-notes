@@ -1,7 +1,9 @@
 import { keymap, EditorView, ViewPlugin } from '@codemirror/view';
-import { Annotation, EditorSelection, Prec } from '@codemirror/state';
-import type { ChangeSpec, Text } from '@codemirror/state';
+import { EditorSelection, Prec } from '@codemirror/state';
+import type { ChangeSpec } from '@codemirror/state';
 import { syntaxTree } from '@codemirror/language';
+
+export { computeOrderedRenumberChanges, orderedListRenumber } from './orderedListRenumber';
 
 const QUOTE_RE = /^((?:>\s*)+)(.*)$/;
 
@@ -257,84 +259,3 @@ const listEditCaptureHandler = ViewPlugin.fromClass(
 );
 
 export const listContinuationKeymap = [tabKeymap, listEditCaptureHandler];
-
-const ORDERED_LINE_RE = /^(\s*)(\d+)\.\s/;
-
-function findOrderedBlockStart(doc: Text, lineNumber: number, indent: string): number {
-  let start = lineNumber;
-  while (start > 1) {
-    const prev = doc.line(start - 1).text.match(ORDERED_LINE_RE);
-    if (!prev || prev[1] !== indent) break;
-    start -= 1;
-  }
-  return start;
-}
-
-export function computeOrderedRenumberChanges(
-  doc: Text,
-  affectedLines: Iterable<number>,
-): ChangeSpec[] {
-  const blockStarts = new Set<number>();
-  for (const ln of affectedLines) {
-    if (ln < 1 || ln > doc.lines) continue;
-    let probe = ln;
-    let m = doc.line(probe).text.match(ORDERED_LINE_RE);
-    if (!m && probe > 1) {
-      probe -= 1;
-      m = doc.line(probe).text.match(ORDERED_LINE_RE);
-    }
-    if (!m) continue;
-    blockStarts.add(findOrderedBlockStart(doc, probe, m[1]));
-  }
-
-  const changes: ChangeSpec[] = [];
-  for (const startLn of blockStarts) {
-    const startLine = doc.line(startLn);
-    const startMatch = startLine.text.match(ORDERED_LINE_RE);
-    if (!startMatch) continue;
-    const indent = startMatch[1];
-    const startNum = parseInt(startMatch[2], 10);
-
-    let offset = 0;
-    let lineNum = startLn;
-    while (lineNum <= doc.lines) {
-      const line = doc.line(lineNum);
-      const m = line.text.match(ORDERED_LINE_RE);
-      if (!m || m[1] !== indent) break;
-      const expected = String(startNum + offset);
-      if (m[2] !== expected) {
-        const numStart = line.from + indent.length;
-        changes.push({ from: numStart, to: numStart + m[2].length, insert: expected });
-      }
-      offset += 1;
-      lineNum += 1;
-    }
-  }
-  return changes;
-}
-
-const renumberAnnotation = Annotation.define<true>();
-
-export const orderedListRenumber = EditorView.updateListener.of((update) => {
-  if (!update.docChanged) return;
-  if (update.transactions.some((t) => t.annotation(renumberAnnotation))) return;
-
-  const affected = new Set<number>();
-  const newDoc = update.state.doc;
-  for (const tr of update.transactions) {
-    tr.changes.iterChanges((_fromA, _toA, fromB, toB) => {
-      const startLn = newDoc.lineAt(fromB).number;
-      const endLn = newDoc.lineAt(toB).number;
-      for (let i = startLn; i <= endLn; i++) affected.add(i);
-      if (startLn > 1) affected.add(startLn - 1);
-    });
-  }
-
-  const changes = computeOrderedRenumberChanges(newDoc, affected);
-  if (changes.length === 0) return;
-  update.view.dispatch({
-    changes,
-    annotations: renumberAnnotation.of(true),
-    userEvent: 'input.renumber',
-  });
-});

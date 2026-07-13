@@ -377,11 +377,11 @@ test:
   script:
     - pnpm install --frozen-lockfile --prefer-offline
     - node scripts/spec-gaps.mjs --check
-    - pnpm exec tsx scripts/gen-toolbar-spec.ts --check
+    - node scripts/gen-toolbar-spec.ts --check
     - pnpm run lint
     - pnpm run lint:platform
     - pnpm run format:check
-    - pnpm exec tsx tests/conformance/generate.mjs --check
+    - node tests/conformance/generate.mjs --check
     - pnpm run test:full
     - pnpm run build
   rules:

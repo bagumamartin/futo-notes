@@ -124,15 +124,10 @@ async function performSync(
   }
 }
 
-export function notifySavedV2(filename?: string): void {
+export function notifySavedV2(): void {
   if (!callbacks || !isE2eeConfigured()) return;
-  if (filename) {
-    void markDirtyUpsert(filename);
-  }
   if (!autoPaused) void notifyNoteChanged();
 }
-
-async function markDirtyUpsert(_filename: string): Promise<void> {}
 
 export function pauseSyncV2(): void {
   paused = true;
