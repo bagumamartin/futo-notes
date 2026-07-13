@@ -304,6 +304,28 @@ struct TextKitImeCompositionGuard {
             context: "ime commit")
         #expect(divergences.isEmpty, "\(divergences)")
     }
+
+    @Test func dictationObjectReplacementCharacterIsNotPersisted() throws {
+        let core = makeCore(content: "DSTART\n")
+        var changes: [String] = []
+        var divergences: [String] = []
+        core.onChange = { changes.append($0) }
+        core.onDivergence = { divergences.append($0) }
+
+        let insertion = "Device dictation isolation \u{FFFC}\nDEND"
+        core.storage.replaceCharacters(
+            in: NSRange(location: core.storage.length, length: 0),
+            with: insertion)
+        core.flushPendingDamage()
+
+        let emitted = try #require(changes.last)
+        let engine = try #require(core.engine)
+        #expect(core.storage.string.contains("\u{FFFC}") == false)
+        #expect(engine.text().contains("\u{FFFC}") == false)
+        #expect(emitted.contains("\u{FFFC}") == false)
+        #expect(emitted == "DSTART\nDevice dictation isolation \nDEND")
+        #expect(divergences.isEmpty, "\(divergences)")
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

@@ -189,6 +189,30 @@ struct LineSemantics: Equatable, Codable {
     var widgets: [WidgetMark]
 }
 
+/// One engine-derived VoiceOver node. The editor uses these while blurred so
+/// reading follows rendered semantics instead of UITextView's raw Markdown
+/// storage. Activating ordinary text enters native UITextView editing;
+/// activating a checkbox executes the engine's canonical toggle command.
+private final class EditorAccessibilityElement: UIAccessibilityElement {
+    var onActivate: (() -> Bool)?
+
+    override func accessibilityActivate() -> Bool {
+        onActivate?() ?? super.accessibilityActivate()
+    }
+}
+
+private enum TableOverlayRowKind {
+    case header
+    case separator
+    case body
+}
+
+private struct TableOverlayRow {
+    let table: TableData
+    let cells: [String]
+    let kind: TableOverlayRowKind
+}
+
 // ── Fonts & colors ──
 
 private enum EditorFont {
@@ -277,6 +301,9 @@ final class TextKitEditorCore: NSObject {
     /// Lines rendered as raw monospace source because they belong to a table
     /// region (plan §5: no table layout in the POC adapter).
     private var tableLines: Set<Int> = []
+    /// Per-line visual plans derived from the ONE TableData payload emitted
+    /// on TableFirst. Continuation lines never parse pipes in Swift.
+    private var tableRowsByLine: [Int: TableOverlayRow] = [:]
     /// Widget overlay views keyed by document line. Only visible/prefetched
     /// lines get overlay subviews; off-screen lines keep semantic widget data
     /// in `widgetsByLine` and are materialized when the viewport reaches them.
@@ -292,6 +319,12 @@ final class TextKitEditorCore: NSObject {
     /// raw markdown markers are more readable than delayed/misaligned UIKit
     /// overlay subviews, and they avoid polluting the accessibility tree.
     private static let widgetOverlayLineLimit = 2_000
+    /// A semantic node per non-empty line is reasonable for normal notes but
+    /// would recreate the giant-note overlay explosion in the AX tree. Giant
+    /// notes keep UITextView's raw, virtualized accessibility fallback.
+    private static let semanticAccessibilityLineLimit = 2_000
+    private static let tableRowHeight: CGFloat = 34
+    private static let tableSeparatorHeight: CGFloat = 8
 
     // ── P3 editing-loop state ──
 
@@ -321,6 +354,18 @@ final class TextKitEditorCore: NSObject {
     /// (i.e. restyle was deferred rather than applied).
     var hasQueuedDamage: Bool { !pendingDamage.isEmpty }
     var overlayLinesForTesting: Set<Int> { Set(overlaysByLine.keys) }
+    var tableRowsForTesting: Set<Int> { Set(tableRowsByLine.keys) }
+
+    /// Image decoding seam. Production loads validated vault-relative files;
+    /// the harness injects an in-memory bitmap so tests never touch disk.
+    var imageLoader: (String) -> UIImage? = { src in
+        guard !src.isEmpty, (src as NSString).lastPathComponent == src,
+            VaultImages.mimeType(for: src) != nil
+        else { return nil }
+        return UIImage(
+            contentsOfFile: NotesStore.resolveNotesRoot().appendingPathComponent(src).path)
+    }
+    private var imageCache: [String: UIImage] = [:]
 
     /// Fired after every MIRRORED USER edit with the engine's full text
     /// (never for programmatic setContent/resync — the guard lives in the
@@ -415,6 +460,8 @@ final class TextKitEditorCore: NSObject {
         lineStartOffsets = Self.lineStarts(of: sourceText)
         widgetsByLine = [:]
         tableLines = []
+        tableRowsByLine = [:]
+        imageCache = [:]
         materializedOverlayLineRange = nil
         pendingDamage = []
         let engine = EditorEngine(markdown: markdown)
@@ -429,6 +476,7 @@ final class TextKitEditorCore: NSObject {
         isProgrammaticMutation = false
         applyStyles(lines: 0..<Int(engine.lineCount()))
         rebuildVisibleOverlays(resetExisting: true)
+        refreshAccessibilityElements()
         // If the user was editing when an external adopt landed, restore the
         // engine's focus/reveal at the (clamped) platform caret.
         if textView.isFirstResponder { handleSelectionChanged() }
@@ -537,6 +585,7 @@ final class TextKitEditorCore: NSObject {
         lineStartOffsets = Self.lineStarts(of: sourceText)
         widgetsByLine = [:]
         tableLines = []
+        tableRowsByLine = [:]
         materializedOverlayLineRange = nil
         pendingDamage = []
         let fresh = EditorEngine(markdown: snapshot)
@@ -914,6 +963,10 @@ final class TextKitEditorCore: NSObject {
                 remap(key).map { ($0, value) }
             })
         tableLines = Set(tableLines.compactMap(remap))
+        tableRowsByLine = Dictionary(
+            uniqueKeysWithValues: tableRowsByLine.compactMap { key, value in
+                remap(key).map { ($0, value) }
+            })
         var remappedOverlays: [Int: [UIView]] = [:]
         for (key, views) in overlaysByLine {
             if let newKey = remap(key) {
@@ -954,12 +1007,10 @@ final class TextKitEditorCore: NSObject {
         let paragraphRange = nsRange(ofLine: line, includingNewline: true)
         widgetsByLine[line] = render.widgets.isEmpty ? nil : render.widgets
 
-        // Table-region lines render as monospace decorated SOURCE — the POC
-        // does not build table layout (plan §5 keeps 07-tables out of the
-        // adapter scope), so their conceals/substitutions are skipped.
-        let isTableLine =
-            render.blockRole == .tableFirst || render.blockRole == .tableCont
-            || render.widgets.contains { widgetKindName($0.kind) == "Table" }
+        // The engine emits one TableData payload on TableFirst; derive visual
+        // continuation rows from that payload. No source/pipe parsing here.
+        let tableRow = prepareTableRow(line: line, render: render)
+        let isTableLine = tableRow != nil
         if isTableLine { tableLines.insert(line) } else { tableLines.remove(line) }
 
         // 1. Line-style base attributes.
@@ -1010,7 +1061,7 @@ final class TextKitEditorCore: NSObject {
             para.lineSpacing = EditorSpacing.listLine
             para.paragraphSpacing = EditorSpacing.listAfter
         }
-        if isCodeBlock || isTableLine {
+        if isCodeBlock {
             para.lineSpacing = EditorSpacing.codeLine
             para.paragraphSpacing = EditorSpacing.codeAfter
         }
@@ -1018,11 +1069,20 @@ final class TextKitEditorCore: NSObject {
             para.paragraphSpacingBefore = EditorSpacing.ruleBefore
             para.paragraphSpacing = EditorSpacing.ruleAfter
         }
-        if isTableLine { baseFont = EditorFont.mono() }
         // D5 sharp edge — line-height stability: pin the paragraph to the
         // dominant font's height so an all-marker line (blurred "# ")
         // concealed to a 0.01pt font cannot collapse.
         para.minimumLineHeight = baseFont.lineHeight
+        if let tableRow {
+            para.minimumLineHeight =
+                tableRow.kind == .separator
+                ? Self.tableSeparatorHeight : Self.tableRowHeight
+            para.maximumLineHeight = para.minimumLineHeight
+            para.lineSpacing = 0
+            para.paragraphSpacing = 0
+        } else if let imageHeight = imageHeight(for: render) {
+            para.minimumLineHeight = max(para.minimumLineHeight, imageHeight)
+        }
 
         var base: [NSAttributedString.Key: Any] = [
             .font: baseFont,
@@ -1031,6 +1091,18 @@ final class TextKitEditorCore: NSObject {
         ]
         if let lineBackground { base[.backgroundColor] = lineBackground }
         storage.setAttributes(base, range: paragraphRange)
+
+        if tableRow != nil {
+            storage.addAttributes(
+                [
+                    .font: EditorFont.concealed(),
+                    .foregroundColor: UIColor.clear,
+                    .futoConcealed: true,
+                    .futoWidget: "Table",
+                ],
+                range: lineRange)
+            return
+        }
 
         // 2. Styled spans (flattened, atomic — each carries every style
         // covering it, so attributes are computed from scratch per span).
@@ -1093,8 +1165,6 @@ final class TextKitEditorCore: NSObject {
             storage.addAttributes(attrs, range: range)
         }
 
-        guard !isTableLine else { return }
-
         // 3. Widget source ranges: keep the source characters (and their
         // metrics) but paint them clear; the overlay pass draws the widget
         // glyph over the vacated space. Display-only — the storage text
@@ -1127,6 +1197,35 @@ final class TextKitEditorCore: NSObject {
                     .foregroundColor: UIColor.clear,
                     .futoConcealed: true,
                 ], range: range)
+        }
+    }
+
+    private func prepareTableRow(line: Int, render: LineRender) -> TableOverlayRow? {
+        switch render.blockRole {
+        case .tableFirst:
+            guard
+                let table = render.widgets.compactMap({ widget -> TableData? in
+                    if case .table(let data) = widget.kind { return data }
+                    return nil
+                }).first
+            else {
+                tableRowsByLine.removeValue(forKey: line)
+                return nil
+            }
+            let header = TableOverlayRow(table: table, cells: table.headers, kind: .header)
+            tableRowsByLine[line] = header
+            tableRowsByLine[line + 1] = TableOverlayRow(
+                table: table, cells: [], kind: .separator)
+            for (index, cells) in table.rows.enumerated() {
+                tableRowsByLine[line + 2 + index] = TableOverlayRow(
+                    table: table, cells: cells, kind: .body)
+            }
+            return header
+        case .tableCont:
+            return tableRowsByLine[line]
+        default:
+            tableRowsByLine.removeValue(forKey: line)
+            return nil
         }
     }
 
@@ -1167,7 +1266,8 @@ final class TextKitEditorCore: NSObject {
         }
         let visible = activeOverlayLineRange()
         pruneOverlays(keeping: visible)
-        for line in widgetsByLine.keys.sorted() where visible.contains(line) {
+        let widgetLines = Set(widgetsByLine.keys).union(tableRowsByLine.keys)
+        for line in widgetLines.sorted() where visible.contains(line) {
             buildOverlays(line: line)
         }
         materializedOverlayLineRange = visible
@@ -1278,12 +1378,42 @@ final class TextKitEditorCore: NSObject {
         if let stale = overlaysByLine.removeValue(forKey: line) {
             for view in stale { view.removeFromSuperview() }
         }
-        guard let widgets = widgetsByLine[line], !tableLines.contains(line),
-            let tlm = textView.textLayoutManager,
+        guard let tlm = textView.textLayoutManager,
             let tcm = tlm.textContentManager as? NSTextContentStorage
         else { return }
         let inset = textView.textContainerInset
         let lineRange = nsRange(ofLine: line)
+        if let tableRow = tableRowsByLine[line],
+            let range = textRange(for: lineRange, in: tcm)
+        {
+            tlm.ensureLayout(for: range)
+            var rect = widgetAnchorRect(docRange: lineRange, textRange: range, tlm: tlm)
+            var needsInset = true
+            if rect == nil, let previous = overlaysByLine[line - 1]?.first {
+                rect = CGRect(
+                    x: previous.frame.minX, y: previous.frame.maxY,
+                    width: previous.frame.width, height: Self.tableRowHeight)
+                needsInset = false
+            }
+            if rect == nil,
+                let position = textView.position(
+                    from: textView.beginningOfDocument, offset: lineRange.location)
+            {
+                rect = textView.caretRect(for: position)
+                needsInset = false
+            }
+            if var rect {
+                if needsInset {
+                    rect.origin.x += inset.left
+                    rect.origin.y += inset.top
+                }
+                let row = tableOverlayView(for: tableRow, at: rect)
+                textView.addSubview(row)
+                overlaysByLine[line] = [row]
+            }
+            return
+        }
+        guard let widgets = widgetsByLine[line] else { return }
         var views: [UIView] = []
         for (index, widget) in widgets.enumerated() {
             let docRange = NSRange(
@@ -1360,7 +1490,19 @@ final class TextKitEditorCore: NSObject {
                 frame: CGRect(x: rect.minX, y: rect.midY - 0.75, width: width, height: 1.5))
             view.backgroundColor = EditorPalette.hrLine
             return view
-        case .image(let alt, _):
+        case .image(let alt, let src):
+            if let image = imageForWidget(src: src) {
+                let view = UIImageView(image: image)
+                view.accessibilityIdentifier = "futo-image-widget"
+                // The blurred semantic tree owns the accessible representation.
+                // Hiding the visual overlay prevents duplicate VoiceOver stops.
+                view.accessibilityElementsHidden = true
+                view.contentMode = .scaleAspectFit
+                view.frame = CGRect(
+                    x: rect.minX, y: rect.minY,
+                    width: image.size.width, height: image.size.height)
+                return view
+            }
             let label = UILabel()
             label.text = alt.isEmpty ? " image " : " \(alt) "
             label.font = .preferredFont(forTextStyle: .caption1)
@@ -1375,8 +1517,90 @@ final class TextKitEditorCore: NSObject {
                 width: max(label.frame.width + 8, 60), height: rect.height)
             return label
         case .table:
-            return nil  // table lines render as monospace source (plan §5)
+            return nil  // table rows are materialized from tableRowsByLine
         }
+    }
+
+    private func imageHeight(for render: LineRender) -> CGFloat? {
+        render.widgets.compactMap { widget -> CGFloat? in
+            if case .image(_, let src) = widget.kind {
+                return imageForWidget(src: src)?.size.height
+            }
+            return nil
+        }.max()
+    }
+
+    private func imageForWidget(src: String) -> UIImage? {
+        let availableWidth = max(
+            1,
+            textView.bounds.width - textView.textContainerInset.left
+                - textView.textContainerInset.right - 16)
+        let cacheKey = "\(src)@\(Int(availableWidth))"
+        if let cached = imageCache[cacheKey] { return cached }
+        guard let original = imageLoader(src), original.size.width > 0, original.size.height > 0
+        else { return nil }
+        let scale = min(1, availableWidth / original.size.width, 280 / original.size.height)
+        let size = CGSize(
+            width: max(1, original.size.width * scale),
+            height: max(1, original.size.height * scale))
+        let image: UIImage
+        if scale < 1 {
+            image = UIGraphicsImageRenderer(size: size).image { _ in
+                original.draw(in: CGRect(origin: .zero, size: size))
+            }
+        } else {
+            image = original
+        }
+        imageCache[cacheKey] = image
+        return image
+    }
+
+    private func tableOverlayView(for row: TableOverlayRow, at rect: CGRect) -> UIView {
+        let width = max(
+            1,
+            textView.bounds.width - textView.textContainerInset.left
+                - textView.textContainerInset.right - 16)
+        let height =
+            row.kind == .separator ? Self.tableSeparatorHeight : Self.tableRowHeight
+        let view = UIView(frame: CGRect(x: rect.minX, y: rect.minY, width: width, height: height))
+        view.accessibilityIdentifier = "futo-table-row"
+        view.isAccessibilityElement = false
+        // Table cells are represented once by the engine-derived semantic tree.
+        view.accessibilityElementsHidden = true
+        if row.kind == .separator {
+            let rule = UIView(frame: CGRect(x: 0, y: height / 2, width: width, height: 1))
+            rule.backgroundColor = EditorPalette.hrLine
+            view.addSubview(rule)
+            return view
+        }
+
+        let columns = max(1, row.table.headers.count)
+        let columnWidth = width / CGFloat(columns)
+        for column in 0..<columns {
+            let label = UILabel(
+                frame: CGRect(
+                    x: CGFloat(column) * columnWidth, y: 0,
+                    width: columnWidth, height: height))
+            label.text = row.cells.indices.contains(column) ? row.cells[column] : ""
+            label.font =
+                row.kind == .header
+                ? .boldSystemFont(ofSize: EditorFont.bodySize) : EditorFont.body()
+            label.textColor = EditorPalette.text
+            label.backgroundColor = row.kind == .header ? UIColor.secondarySystemBackground : .clear
+            label.layer.borderColor = UIColor.separator.cgColor
+            label.layer.borderWidth = 0.5
+            label.numberOfLines = 1
+            switch row.table.alignments.indices.contains(column)
+                ? row.table.alignments[column] : .left
+            {
+            case .left: label.textAlignment = .left
+            case .center: label.textAlignment = .center
+            case .right: label.textAlignment = .right
+            }
+            label.frame = label.frame.insetBy(dx: 8, dy: 0)
+            view.addSubview(label)
+        }
+        return view
     }
 
     private func textRange(for range: NSRange, in tcm: NSTextContentStorage) -> NSTextRange? {
@@ -1393,7 +1617,105 @@ final class TextKitEditorCore: NSObject {
         textView.layoutIfNeeded()
         textView.textLayoutManager?.ensureLayout(
             for: textView.textLayoutManager!.documentRange)
+        refreshAccessibilityElements()
         assert(textView.textLayoutManager != nil, "TextKit 2 downgraded during layout")
+    }
+
+    // ── Accessibility ──
+
+    /// Blurred reading mode exposes the engine's rendered semantics rather
+    /// than UITextView's raw Markdown. When editing starts, UIKit's native
+    /// text-input accessibility takes over so character/word rotors, dictation,
+    /// and selection remain system-owned.
+    private func refreshAccessibilityElements() {
+        guard let engine, !textView.isFirstResponder,
+            Int(engine.lineCount()) <= Self.semanticAccessibilityLineLimit
+        else {
+            textView.accessibilityElements = nil
+            textView.isAccessibilityElement = true
+            return
+        }
+
+        let storage = self.storage
+        var elements: [UIAccessibilityElement] = []
+        for line in 0..<Int(engine.lineCount()) {
+            let semantics = dumpLine(line, storage: storage)
+            let imageAlt = imageAltText(onLine: line)
+            let label = (imageAlt ?? semantics.visibleText)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !label.isEmpty else { continue }
+
+            let element = EditorAccessibilityElement(accessibilityContainer: textView)
+            element.accessibilityLabel = label
+            element.accessibilityFrameInContainerSpace = accessibilityFrame(forLine: line)
+
+            if imageAlt != nil {
+                element.accessibilityTraits = .image
+            } else if let checked = checkboxState(onLine: line) {
+                element.accessibilityTraits = .button
+                element.accessibilityValue = checked ? "Checked" : "Unchecked"
+                element.accessibilityHint = "Double tap to toggle setting."
+                element.onActivate = { [weak self] in
+                    guard let self else { return false }
+                    self.toggleCheckbox(line: line)
+                    self.refreshAccessibilityElements()
+                    return true
+                }
+            } else {
+                let isHeading = semantics.styledRuns.contains { run in
+                    run.kinds.contains { $0.hasPrefix("HeadingText(") }
+                }
+                element.accessibilityTraits = isHeading ? .header : .staticText
+                element.accessibilityHint = "Double tap to edit."
+                element.onActivate = { [weak self] in
+                    guard let self else { return false }
+                    self.textView.selectedRange = NSRange(
+                        location: self.lineStartOffsets[line], length: 0)
+                    self.textView.becomeFirstResponder()
+                    self.handleSelectionChanged()
+                    return true
+                }
+            }
+            elements.append(element)
+        }
+        textView.isAccessibilityElement = false
+        textView.accessibilityElements = elements
+    }
+
+    private func checkboxState(onLine line: Int) -> Bool? {
+        guard let widgets = widgetsByLine[line] else { return nil }
+        for widget in widgets {
+            if case .checkbox(let checked) = widget.kind { return checked }
+        }
+        return nil
+    }
+
+    private func imageAltText(onLine line: Int) -> String? {
+        guard let widgets = widgetsByLine[line] else { return nil }
+        for widget in widgets {
+            if case .image(let alt, _) = widget.kind {
+                return alt.isEmpty ? "Image" : alt
+            }
+        }
+        return nil
+    }
+
+    private func accessibilityFrame(forLine line: Int) -> CGRect {
+        guard let tlm = textView.textLayoutManager,
+            let tcm = tlm.textContentManager as? NSTextContentStorage,
+            let range = textRange(for: nsRange(ofLine: line), in: tcm)
+        else { return .zero }
+        tlm.ensureLayout(for: range)
+        var frame = CGRect.null
+        tlm.enumerateTextSegments(in: range, type: .standard, options: []) {
+            _, rect, _, _ in
+            frame = frame.union(rect)
+            return true
+        }
+        guard !frame.isNull else { return .zero }
+        frame.origin.x += textView.textContainerInset.left
+        frame.origin.y += textView.textContainerInset.top
+        return frame
     }
 
     // ── semanticDump ──
@@ -1438,17 +1760,17 @@ final class TextKitEditorCore: NSObject {
             }
         }
 
-        // Table-region lines show raw source (plan §5) — their conceals and
-        // substitutions were skipped by the style pass.
-        let visibleText =
-            tableLines.contains(line)
-            ? lineSource
-            : composeVisibleText(
+        let visibleText: String
+        if let tableRow = tableRowsByLine[line] {
+            visibleText = tableRow.cells.joined(separator: " ")
+        } else {
+            visibleText = composeVisibleText(
                 source: lineSource,
                 concealed: concealed.map {
                     Utf16Span(start: UInt32($0.start), end: UInt32($0.end))
                 },
                 widgets: widgets)
+        }
 
         return LineSemantics(
             visibleText: visibleText,
@@ -1525,7 +1847,19 @@ extension TextKitEditorCore: @preconcurrency NSTextStorageDelegate {
         // The exact delta, no diffing: post-edit `editedRange` held
         // `editedRange.length - delta` UTF-16 units before the edit.
         let oldRange = NSRange(location: editedRange.location, length: editedRange.length - delta)
-        let replacement = (textStorage.string as NSString).substring(with: editedRange)
+        var replacement = (textStorage.string as NSString).substring(with: editedRange)
+        // UIKit dictation can leave its transient NSTextAttachment/object-
+        // replacement scalar in an otherwise-finished result. It is editor
+        // machinery, not Markdown: remove it at the platform boundary before
+        // either the Rust mirror or the persistence callback can observe it.
+        // The guarded storage edit preserves the exact pre-edit oldRange; the
+        // sanitized replacement below is the single delta mirrored outward.
+        if replacement.contains("\u{FFFC}") {
+            replacement.removeAll { $0 == "\u{FFFC}" }
+            isProgrammaticMutation = true
+            textStorage.replaceCharacters(in: editedRange, with: replacement)
+            isProgrammaticMutation = false
+        }
         mirrorUserEdit(oldRange: oldRange, replacement: replacement)
     }
 }
@@ -1567,6 +1901,8 @@ extension TextKitEditorCore: UITextViewDelegate {
     }
 
     func textViewDidBeginEditing(_ textView: UITextView) {
+        textView.accessibilityElements = nil
+        textView.isAccessibilityElement = true
         handleSelectionChanged()
     }
 
@@ -1575,6 +1911,7 @@ extension TextKitEditorCore: UITextViewDelegate {
         engineFocused = false
         queueDamage(engine.blur())
         flushPendingDamage()
+        refreshAccessibilityElements()
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {

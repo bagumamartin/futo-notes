@@ -20,8 +20,9 @@
     //    ran — i.e. "the frame that shows the styled keystroke" (modulo the
     //    final GPU present, ≤1 frame, which no in-process probe can see).
     //  • Scroll hitches: while the text view scrolls (drag + deceleration),
-    //    CADisplayLink callback deltas > 1.5× the frame duration count as
-    //    hitches.
+    //    CADisplayLink callback deltas >25ms count as hitches — the same
+    //    threshold as the web probe. A fixed user-visible threshold avoids
+    //    treating legitimate ProMotion 120→60Hz throttling as dropped frames.
     //  • setContent cost (the 10k-line cold-open suspect) and the coalesced
     //    whole-document overlay reposition pass, each recorded separately.
     //
@@ -52,6 +53,11 @@
     @MainActor
     final class EditorLatencyProbe: NSObject {
         static let shared = EditorLatencyProbe()
+        static let scrollHitchThresholdSeconds = 0.025
+
+        static func isScrollHitch(deltaSeconds: CFTimeInterval) -> Bool {
+            deltaSeconds > scrollHitchThresholdSeconds
+        }
 
         struct Sample: Codable {
             /// didProcessEditing entry → next CADisplayLink callback (ms).
@@ -172,11 +178,10 @@
             if scrolling {
                 if lastTick > 0 {
                     let delta = now - lastTick
-                    let expected = link.duration > 0 ? link.duration : 1.0 / 60.0
                     scrollFrames += 1
                     scrollSeconds += delta
                     let deltaMs = delta * 1000
-                    if delta > 1.5 * expected {
+                    if Self.isScrollHitch(deltaSeconds: delta) {
                         scrollHitches += 1
                         scrollWorstMs = max(scrollWorstMs, deltaMs)
                     }

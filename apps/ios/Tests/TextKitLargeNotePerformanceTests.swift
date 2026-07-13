@@ -5,6 +5,20 @@ import UIKit
 
 @MainActor
 struct TextKitLargeNotePerformanceTests {
+    @Test(
+        "scroll hitch classification ignores ProMotion throttling",
+        arguments: [8.3, 16.7, 24.9, 25.0])
+    func normalFrameCadenceIsNotAHitch(deltaMs: Double) {
+        #expect(EditorLatencyProbe.isScrollHitch(deltaSeconds: deltaMs / 1_000) == false)
+    }
+
+    @Test(
+        "scroll hitch classification flags visibly late frames",
+        arguments: [25.1, 29.1, 50.0])
+    func lateFrameIsAHitch(deltaMs: Double) {
+        #expect(EditorLatencyProbe.isScrollHitch(deltaSeconds: deltaMs / 1_000))
+    }
+
     @Test func largeNotesUseRawMarkersInsteadOfOverlayViews() {
         let markdown = (0..<10_000)
             .map { "- [ ] task item \($0)" }
