@@ -381,7 +381,7 @@ test:
     - pnpm run lint
     - pnpm run lint:platform
     - pnpm run format:check
-    - node tests/conformance/generate.mjs --check
+    - pnpm exec tsx "$CI_PROJECT_DIR/tests/conformance/generate.mjs" --check
     - pnpm run test:full
     - pnpm run build
   rules:
