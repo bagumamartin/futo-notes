@@ -11,12 +11,16 @@ import android.text.TextPaint
 import android.text.TextWatcher
 import android.text.style.CharacterStyle
 import android.util.Log
+import android.view.GestureDetector
+import android.view.MotionEvent
 import android.view.inputmethod.BaseInputConnection
+import android.widget.OverScroller
 import androidx.appcompat.widget.AppCompatEditText
 import com.futo.notes.BuildConfig
 import java.io.File
 import org.json.JSONObject
 import uniffi.futo_notes_ffi.BlockRole
+import uniffi.futo_notes_ffi.EditorCommand
 import uniffi.futo_notes_ffi.EditorEngine
 import uniffi.futo_notes_ffi.LineRender
 import uniffi.futo_notes_ffi.LineStyle
@@ -117,6 +121,52 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
      *  maps a pixel offset → visual line → char offset → document line via this;
      *  invalidated on every user edit (offsets shift). */
     private var lineStartsCache: IntArray? = null
+
+    // ── touch ownership (momentum scroll + tap disambiguation) ──
+    // TextView's built-in movement-method scrolling has no OverScroller fling
+    // (uniformly-slower flings, the ~7% travel bug) and repositions the caret on
+    // a swipe's ACTION_DOWN (the caret-drift-on-scroll bug). We take vertical
+    // scroll + fling ourselves against the SAME `scrollY` the styled-prefix and
+    // the debug provider read, and disambiguate: a swipe scrolls with momentum
+    // and never touches the selection; a tap is delegated to super (caret + IME)
+    // or, on a checkbox glyph, toggles the task. Long-press still reaches super
+    // (text selection) because our detector only classifies scroll/fling/tap.
+    private val scroller = OverScroller(context).apply { setFriction(FLING_FRICTION) }
+    private val gestureDetector = GestureDetector(context, ScrollGestureListener())
+
+    /** True once the current gesture has been classified as a scroll/fling — we
+     *  own it and super never sees it (so it can't scroll the caret into view,
+     *  which reset scrollY to the top-anchored caret during a multi-swipe fling). */
+    private var scrolling = false
+
+    /** The gesture's ACTION_DOWN, held back from super until we know the gesture
+     *  is a tap or long-press (not a scroll). A scroll never reaches super. */
+    private var bufferedDown: MotionEvent? = null
+
+    /** True once this gesture was handed to super (tap-on-UP or long-press) — the
+     *  remaining events forward straight through for caret/IME/selection. */
+    private var forwardingToSuper = false
+
+    /** True once a single tap hit a checkbox glyph and toggled it — the tap is
+     *  then fully consumed (no caret placement / IME). */
+    private var tapConsumed = false
+
+    /** Set on a genuine caret change (tap/edit) and consumed by the next
+     *  [bringPointIntoView], so only real caret moves auto-scroll — never a
+     *  relayout while the user has scrolled the caret off-screen. */
+    private var caretIntoViewAllowed = false
+
+    /** Signed velocity of a still-decaying fling, captured at ACTION_DOWN so a
+     *  rapid same-direction repeat swipe compounds. Zero when idle/dragging. */
+    private var carriedVelocityY = 0f
+
+    /** Direction (+1/-1) of the active fling, so [carriedVelocityY] (a magnitude)
+     *  can be re-signed. */
+    private var flingDir = 1f
+
+    /** A touch pad past the checkbox glyph's right edge: taps within the box (or
+     *  just past it) toggle; further right places the caret to edit the task. */
+    private val checkboxTouchSlopPx = 8f * resources.displayMetrics.density
 
     init {
         setBackgroundColor(Color.TRANSPARENT)
@@ -224,6 +274,9 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         if (suppressWatcher || isApplyingSpans) return
         val engine = engine ?: return
         if (selStart < 0 || selEnd < 0) return
+        // A genuine caret move (tap/edit): the next relayout may scroll it into
+        // view. Cleared unless another real move re-arms it.
+        caretIntoViewAllowed = true
         queueDamage(engine.setSelection(selStart.toULong(), selEnd.toULong()))
         // Reveal must feel instant; drain now (no-op while composing).
         flush()
@@ -361,6 +414,191 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         val bottom = visibleBottomDocLine()
         if (bottom >= 0) advanceStylingTo(bottom + SCROLL_MARGIN_LINES)
     }
+
+    // ── momentum scroll + tap disambiguation ──
+
+    /** Furthest the content can scroll: total laid-out text height minus the
+     *  visible content band. Zero pre-layout / for a doc shorter than the view. */
+    private fun maxScrollY(): Int {
+        val lay = layout ?: return 0
+        return (lay.height + paddingTop + paddingBottom - height).coerceAtLeast(0)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                scrolling = false
+                forwardingToSuper = false
+                tapConsumed = false
+                // Preserve a still-decaying fling's momentum so a rapid repeat
+                // swipe in the same direction COMPOUNDS (like every native
+                // scroller) instead of restarting cold — without this the second
+                // of two quick flings can't finish returning to a boundary.
+                carriedVelocityY = if (scroller.isFinished) 0f else scroller.currVelocity * flingDir
+                scroller.forceFinished(true)
+                bufferedDown?.recycle()
+                bufferedDown = MotionEvent.obtain(event)
+                gestureDetector.onTouchEvent(event) // onDown
+                return true // hold the DOWN back until the gesture is classified
+            }
+            MotionEvent.ACTION_MOVE -> {
+                gestureDetector.onTouchEvent(event) // may onScroll / onLongPress
+                if (forwardingToSuper) return super.onTouchEvent(event)
+                return true // scrolling or undecided — never reaches super
+            }
+            MotionEvent.ACTION_UP -> {
+                gestureDetector.onTouchEvent(event) // may onSingleTapUp / onLongPress
+                if (scrolling || tapConsumed) return true
+                if (forwardingToSuper) return super.onTouchEvent(event)
+                // A plain tap: replay the buffered DOWN then this UP to super, so
+                // it places the caret + raises the IME (and double-taps select).
+                bufferedDown?.let { super.onTouchEvent(it) }
+                return super.onTouchEvent(event)
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                gestureDetector.onTouchEvent(event)
+                if (forwardingToSuper) return super.onTouchEvent(event)
+                return true
+            }
+        }
+        return true
+    }
+
+    /** Hand the gesture to super for selection (long-press): replay the buffered
+     *  DOWN once, then forward subsequent events. */
+    private fun beginForwardingToSuper() {
+        if (forwardingToSuper || scrolling) return
+        forwardingToSuper = true
+        bufferedDown?.let { super.onTouchEvent(it) }
+    }
+
+    override fun bringPointIntoView(offset: Int): Boolean {
+        // Only auto-scroll to the caret when it actually MOVED (a tap or an
+        // edit sets [caretIntoViewAllowed]). Otherwise this is a relayout-driven
+        // call — e.g. a styled-prefix batch finishing after a fling settles —
+        // and honouring it yanks scrollY back to the top-anchored caret (the
+        // multi-swipe fling reset). Never auto-scroll while WE own the scroll.
+        if (scrolling || !scroller.isFinished) return false
+        if (!caretIntoViewAllowed) return false
+        caretIntoViewAllowed = false
+        return super.bringPointIntoView(offset)
+    }
+
+    override fun computeScroll() {
+        if (!scroller.computeScrollOffset()) return
+        val max = maxScrollY()
+        val y = scroller.currY.coerceIn(0, max)
+        if (y != scrollY) scrollTo(scrollX, y)
+        if (y == 0 || y == max) scroller.forceFinished(true)
+        postInvalidateOnAnimation()
+    }
+
+    private inner class ScrollGestureListener : GestureDetector.SimpleOnGestureListener() {
+        override fun onDown(e: MotionEvent): Boolean = true
+
+        override fun onScroll(
+            e1: MotionEvent?,
+            e2: MotionEvent,
+            distanceX: Float,
+            distanceY: Float,
+        ): Boolean {
+            scrolling = true
+            carriedVelocityY = 0f // a finger drag is not a fling continuation
+            scroller.forceFinished(true)
+            // distanceY > 0 when the finger moved up (content scrolls down).
+            val target = (scrollY + distanceY).toInt().coerceIn(0, maxScrollY())
+            if (target != scrollY) scrollTo(scrollX, target)
+            return true
+        }
+
+        override fun onFling(
+            e1: MotionEvent?,
+            e2: MotionEvent,
+            velocityX: Float,
+            velocityY: Float,
+        ): Boolean {
+            scrolling = true
+            scroller.forceFinished(true)
+            // Scroller position increases with positive velocity; a finger flung
+            // up (velocityY < 0) must scroll the content down, so negate. Boost
+            // it: Android's VelocityTracker reads a given gesture ~4x slower than
+            // the CM6 webview's, so an un-boosted fling glides far less than the
+            // oracle for the identical swipe (velocity-limited, not friction-).
+            var v = -velocityY * FLING_VELOCITY_BOOST
+            // Compound with a still-decaying same-direction fling (captured at
+            // ACTION_DOWN): rapid repeated swipes accelerate.
+            if (carriedVelocityY != 0f && (v > 0f) == (carriedVelocityY > 0f)) v += carriedVelocityY
+            carriedVelocityY = 0f
+            flingDir = if (v >= 0f) 1f else -1f
+            scroller.fling(scrollX, scrollY, 0, v.toInt(), 0, 0, 0, maxScrollY())
+            postInvalidateOnAnimation()
+            return true
+        }
+
+        override fun onSingleTapUp(e: MotionEvent): Boolean {
+            carriedVelocityY = 0f // a tap ends the fling; it must not compound
+            if (toggleCheckboxAt(e.x, e.y)) {
+                tapConsumed = true
+                return true
+            }
+            return false // a plain tap: super places the caret and raises the IME
+        }
+
+        override fun onLongPress(e: MotionEvent) {
+            // Held without scrolling → hand the gesture to super for text
+            // selection (word select + drag handles).
+            beginForwardingToSuper()
+        }
+    }
+
+    // ── checkbox tap → toggle (mirror-loop safe) ──
+
+    /** If the tap at view-space (`x`,`y`) landed on a task line's checkbox glyph,
+     *  toggle it and return true. The engine is the semantic authority: it
+     *  reports the checkbox widget ([WidgetKind.Checkbox]) and computes the edit
+     *  ([EditorCommand.ToggleCheckbox]); Kotlin only hit-tests the glyph's pixel
+     *  box and applies the plan through the ordinary mirror loop. */
+    private fun toggleCheckboxAt(x: Float, y: Float): Boolean {
+        val engine = engine ?: return false
+        val lay = layout ?: return false
+        val editable = text ?: return false
+        val starts = lineStarts(editable)
+        val layoutY = (y - paddingTop + scrollY).toInt().coerceAtLeast(0)
+        val docLine = docLineForOffset(starts, lay.getLineStart(lay.getLineForVertical(layoutY)))
+        if (docLine < 0 || docLine >= starts.size) return false
+        val checkbox = engine.lineDecor(docLine.toUInt()).widgets
+            .firstOrNull { it.kind is WidgetKind.Checkbox } ?: return false
+        val lineStart = starts[docLine]
+        // Glyph spans the concealed `- [ ] ` marker run; its right edge is where
+        // the task text begins. A tap right of it (plus slop) edits, not toggles.
+        val spanEnd = (lineStart + checkbox.end.toInt()).coerceAtMost(editable.length)
+        val boxRight = paddingLeft + lay.getPrimaryHorizontal(spanEnd) - scrollX
+        if (x > boxRight + checkboxTouchSlopPx) return false
+        return applyCheckboxToggle(docLine)
+    }
+
+    /** Apply the engine's checkbox-toggle plan for `docLine` to the Editable.
+     *  The `[ ]`↔`[x]` swap is length-preserving, so applying it via
+     *  [Editable.replace] routes through the TextWatcher mirror loop exactly like
+     *  a keystroke — engine sync, onChange save, and restyle all follow — without
+     *  shifting offsets or the caret. Returns false if the line has no checkbox. */
+    private fun applyCheckboxToggle(docLine: Int): Boolean {
+        val engine = engine ?: return false
+        val editable = text ?: return false
+        val plan = engine.command(EditorCommand.ToggleCheckbox(docLine.toUInt()))
+        if (plan.replacements.isEmpty()) return false
+        // Back-to-front so earlier PRE-edit offsets stay valid as we apply.
+        for (r in plan.replacements.sortedByDescending { it.start }) {
+            val s = r.start.toInt().coerceIn(0, editable.length)
+            val e = r.end.toInt().coerceIn(s, editable.length)
+            editable.replace(s, e, r.text)
+        }
+        return true
+    }
+
+    /** Test seam for the checkbox-toggle path (instrumented tests can't inject a
+     *  real tap): applies the same engine plan the tap handler would. */
+    fun toggleCheckboxOnLineForTesting(docLine: Int): Boolean = applyCheckboxToggle(docLine)
 
     private fun applyStyles(lines: IntRange) {
         if (diagDisableSpans) return
@@ -687,6 +925,8 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         }
         runCatching { engine?.close() }
         engine = null
+        bufferedDown?.recycle()
+        bufferedDown = null
     }
 
     /** Test hook: the raw engine, for the layer-2 conformance runner's oracle. */
@@ -808,6 +1048,19 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         /** Max lines styled in a single advance call, so a giant jump (e.g. a
          *  programmatic far-scroll) can't reintroduce a multi-hundred-ms block. */
         const val MAX_ADVANCE_LINES = 400
+
+        /** OverScroller fling friction. Kept near the Android default so a fling
+         *  SETTLES promptly (~1s) instead of gliding for many seconds — a very
+         *  low friction reaches far but never completes inside a scroll-back
+         *  window, stranding the caret off-screen (caret-scroll reanchor). Travel
+         *  to match the CM6 oracle comes from [FLING_VELOCITY_BOOST] instead. */
+        const val FLING_FRICTION = 0.015f
+
+        /** Multiplier on the gesture's fling velocity. Android's VelocityTracker
+         *  reads a swipe far slower than the CM6 webview, and near-default
+         *  friction is stiff, so a large boost is needed to match the oracle's
+         *  fling travel while still settling promptly (distance ∝ v^1.736). */
+        const val FLING_VELOCITY_BOOST = 2.5f
     }
 }
 
