@@ -11,7 +11,7 @@ per kind of change, and exactly when to stop and ask.
 Every rule here is load-bearing. Rules marked **CRITICAL** protect user data or shipped behavior —
 never weaken one to make a test pass, a build compile, or a pipeline go green.
 
-## CRITICAL — modifying-agent organization standard
+## Mandatory modifying-agent organization standard
 
 `docs/architecture/codebase-organization.md` is the canonical standard for code ownership,
 placement, dependencies, naming, file design, comments, and test placement. These root
@@ -92,9 +92,8 @@ rules through this repository's Svelte, Rust, Swift, Kotlin, and Tauri structure
 Apply organization guidance in this order:
 
 1. System and explicit user instructions.
-2. CRITICAL safety, data-integrity, compatibility, and behavioral rules in `AGENTS.md` and
-   `docs/spec/`.
-3. The nearest applicable nested `AGENTS.md`, which adapts organization rules to its layer.
+2. CRITICAL safety, data-integrity, compatibility, and behavioral rules in `AGENTS.md`.
+3. Applicable requirements in `docs/spec/` and the nearest nested `AGENTS.md`.
 4. `docs/architecture/codebase-organization.md`.
 5. Existing implementation patterns.
 
