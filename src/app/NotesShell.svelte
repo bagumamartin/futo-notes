@@ -101,56 +101,14 @@
     loadNote: loadNoteAndResetUI,
   });
 
-  const sync = createSyncManager({
-    getOriginalId: () => session.originalId,
-    getEditVersion: () => session.editVersion,
-    isSavePending: () => session.isSavePending(),
-    hasOpenDraftChanges: () => session.hasOpenDraftChanges(),
-    getLastEditTime: () => session.lastEditTime,
-    applyExternalContent: (content) => session.applyExternalContent(content),
-    applyRemoteRename: (newId, newTitle) => session.applyRemoteRename(newId, newTitle),
-    cancelAndClear: () => session.cancelAndClear(),
-    flushSave: () => session.flushSave(),
-    seedOpenNote: (id, body) => session.seedOpenNote(id, body),
-
-    getEditorContent: () => editor?.getContent(),
-    isComposing: () => Boolean(editor?.isComposing?.()),
-    isEditorFocused: () => editor?.hasFocus?.() ?? false,
-
-    patchGraphNode: (from, to, title) => graphPanel?.patchGraphNode(from, to, title),
-    clearGraphData: () => graphPanel?.clearGraphData(),
-
-    showToast,
-    navigate: (path) => navigate(path),
-    getNoteId: () => noteId,
-    getPrevNoteId: () => tabNoteTransition.previousNoteId,
-    setPrevNoteId: tabNoteTransition.setPreviousNoteId,
-    onAnySyncRename: (fromId, toId) => {
-      tabsStore.applyRename(fromId, toId);
-    },
-    pruneTabsForDeletedIds: (goneIds) => {
-      const gone = new Set(goneIds);
-      tabsStore.pruneMissingNoteIds((id) => !gone.has(id));
-    },
-  });
-
   const session = createNoteSession({
     getEditorContent: () => editor?.getContent(),
     setEditorContent: (text, opts) => editor?.setContent(text, opts),
     focusEditor: () => editor?.focus(),
-    focusTitle: () => {
-      const attempt = (retries: number) => {
-        if (titleTextarea && document.activeElement !== titleTextarea) {
-          titleTextarea.focus();
-        }
-        if (retries > 0) requestAnimationFrame(() => attempt(retries - 1));
-      };
-      attempt(2);
-    },
+    isEditorFocused: () => editor?.hasFocus?.() ?? false,
+    isComposing: () => Boolean(editor?.isComposing?.()),
     getNotes: () => notes,
     patchGraphNode: (from, to, t) => graphPanel?.patchGraphNode(from, to, t),
-    showToast,
-    notifySaved: () => sync.notifySaved(),
     getNoteBody: () => noteBody,
     getTitleTextarea: () => titleTextarea,
     getNoteId: () => noteId,
@@ -161,6 +119,23 @@
     },
     onNoteRenamed: tabNoteTransition.handleNoteRenamed,
     navigate,
+  });
+
+  const sync = createSyncManager({
+    session,
+    showToast,
+    onRename: (fromId, toId, title) => {
+      tabsStore.applyRename(fromId, toId);
+      graphPanel?.patchGraphNode(fromId, toId, title);
+      if (noteId === fromId) {
+        tabNoteTransition.setPreviousNoteId(toId);
+        navigate(`/note/${encodeURIComponent(toId)}`);
+      }
+    },
+    pruneTabsForDeletedIds: (goneIds) => {
+      const gone = new Set(goneIds);
+      tabsStore.pruneMissingNoteIds((id) => !gone.has(id));
+    },
   });
 
   const noteActions = createCurrentNoteActions({
@@ -361,7 +336,7 @@
         toastMessage,
         hash: window.location.hash,
         editorContent: editor?.getContent() ?? '',
-        savePending: session.isSavePending(),
+        savePending: session.savePending,
       }),
     });
   });

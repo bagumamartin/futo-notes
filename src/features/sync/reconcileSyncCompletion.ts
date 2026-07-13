@@ -4,6 +4,7 @@ import {
   readNote,
   refreshNotesFromStorage,
 } from '$features/notes/notes.svelte';
+import type { NoteSession } from '$features/notes/noteSession.svelte';
 import { engineNotify } from '$features/search/searchEngine';
 import { updateAppState } from '$shared/state/appState';
 
@@ -18,20 +19,10 @@ type ExternalChangeCoordinator = Pick<
 >;
 
 interface SyncCompletionDependencies {
-  applyExternalContent: (content: string) => void;
-  applyRemoteRename: (newId: string, newTitle: string) => void;
-  cancelAndClear: () => void;
-  getEditVersion: () => number;
-  getEditorContent: () => string | undefined;
-  getOriginalId: () => string | null;
-  hasOpenDraftChanges: () => boolean;
-  isEditorFocused: () => boolean;
-  navigate: (path: string) => void;
-  onAnySyncRename?: (fromId: string, toId: string) => void;
-  patchGraphNode: (from: string, to: string, title: string) => void;
-  pruneTabsForDeletedIds?: (goneIds: string[]) => void;
-  setPrevNoteId: (id: string | null | undefined) => void;
+  session: NoteSession;
   showToast: (message: string) => void;
+  onRename: (fromId: string, toId: string, title: string) => void;
+  pruneTabsForDeletedIds: (goneIds: string[]) => void;
 }
 
 interface SyncCompletionOptions {
@@ -70,15 +61,12 @@ export function findActiveSyncRename(
 export function createSyncCompletionReconciler(options: SyncCompletionOptions) {
   const { dependencies, externalChanges, writeSuppressor } = options;
 
-  function applyActiveRename(fromId: string, toId: string): void {
-    const newTitle = getNoteById(toId)?.title ?? toId;
-    dependencies.applyRemoteRename(toId, newTitle);
-    dependencies.patchGraphNode(fromId, toId, newTitle);
-
-    const currentPath = window.location.hash.slice(1) || '/';
-    if (currentPath === `/note/${encodeURIComponent(fromId)}`) {
-      dependencies.setPrevNoteId(toId);
-      dependencies.navigate(`/note/${encodeURIComponent(toId)}`);
+  function applyRename(fromId: string, toId: string): void {
+    const slash = toId.lastIndexOf('/');
+    const newTitle = getNoteById(toId)?.title ?? (slash === -1 ? toId : toId.slice(slash + 1));
+    dependencies.onRename(fromId, toId, newTitle);
+    if (dependencies.session.originalId === fromId) {
+      dependencies.session.applyRemoteRename(toId, newTitle);
     }
   }
 
@@ -89,7 +77,6 @@ export function createSyncCompletionReconciler(options: SyncCompletionOptions) {
       writeSuppressor.recordSyncWrite(`${rename.fromId}.md`);
       writeSuppressor.recordSyncWrite(`${rename.toId}.md`);
       writeSuppressor.recordRemoteRename(rename.fromId, rename.toId);
-      dependencies.onAnySyncRename?.(rename.fromId, rename.toId);
       void engineNotify('rename', `${rename.toId}.md`, `${rename.fromId}.md`);
     }
   }
@@ -106,35 +93,36 @@ export function createSyncCompletionReconciler(options: SyncCompletionOptions) {
     setTimeout(() => void externalChanges.runRescan(), 50);
   }
 
-  function reconcileActiveRename(summary: SyncSummary): void {
-    const originalId = dependencies.getOriginalId();
-    const activeRename = originalId ? findActiveSyncRename(summary, originalId) : null;
-    if (!activeRename) return;
-
-    applyActiveRename(activeRename.fromId, activeRename.toId);
-    const wasExplicit = summary.renamed.some(
-      (rename) => rename.fromId === activeRename.fromId && rename.toId === activeRename.toId,
-    );
-    if (!wasExplicit) {
+  function reconcileRenames(summary: SyncSummary): void {
+    const activeBeforeRenames = dependencies.session.originalId;
+    const activeRename = activeBeforeRenames
+      ? findActiveSyncRename(summary, activeBeforeRenames)
+      : null;
+    const applied = new Set<string>();
+    for (const rename of summary.renamed) {
+      applyRename(rename.fromId, rename.toId);
+      applied.add(`${rename.fromId}\n${rename.toId}`);
+    }
+    if (activeRename && !applied.has(`${activeRename.fromId}\n${activeRename.toId}`)) {
       writeSuppressor.recordRemoteRename(activeRename.fromId, activeRename.toId);
-      dependencies.onAnySyncRename?.(activeRename.fromId, activeRename.toId);
+      applyRename(activeRename.fromId, activeRename.toId);
     }
   }
 
   async function reconcileOpenNote(summary: SyncSummary): Promise<string | null> {
-    const openId = dependencies.getOriginalId();
+    const openId = dependencies.session.originalId;
     const openDeleted = !!openId && summary.deletedIds.includes(openId);
     const openUpdated = !!openId && summary.updatedIds.includes(openId);
     if (!openId || !(openDeleted || openUpdated)) return null;
 
     let keptDraftId: string | null = null;
     const closeOrKeepDeletedOpenNote = async (): Promise<void> => {
-      if (dependencies.hasOpenDraftChanges()) {
+      if (dependencies.session.dirty) {
         keptDraftId = openId;
         dependencies.showToast('Open note was deleted during sync; keeping local draft');
         await refreshNotesFromStorage();
       } else {
-        dependencies.cancelAndClear();
+        dependencies.session.cancelAndClear();
         dependencies.showToast('Note was deleted during sync');
       }
     };
@@ -147,7 +135,7 @@ export function createSyncCompletionReconciler(options: SyncCompletionOptions) {
         openNoteGone = true;
       }
     }
-    if (dependencies.getOriginalId() !== openId) return keptDraftId;
+    if (dependencies.session.originalId !== openId) return keptDraftId;
     if (openNoteGone) {
       await closeOrKeepDeletedOpenNote();
       return keptDraftId;
@@ -163,26 +151,26 @@ export function createSyncCompletionReconciler(options: SyncCompletionOptions) {
           vanished = true;
         }
       }
-      if (dependencies.getOriginalId() !== openId) return keptDraftId;
+      if (dependencies.session.originalId !== openId) return keptDraftId;
       if (vanished) {
         await closeOrKeepDeletedOpenNote();
         return keptDraftId;
       }
-      if (freshContent !== dependencies.getEditorContent()) {
+      if (freshContent !== dependencies.session.editorContent) {
         const editedDuringSync =
-          dependencies.getEditVersion() !== options.getSyncStartEditVersion();
-        if (!editedDuringSync && !dependencies.hasOpenDraftChanges()) {
-          if (dependencies.isEditorFocused()) {
+          dependencies.session.editVersion !== options.getSyncStartEditVersion();
+        if (!editedDuringSync && !dependencies.session.dirty) {
+          if (dependencies.session.editorFocused) {
             externalChanges.deferAdopt(openId, freshContent);
           } else {
-            dependencies.applyExternalContent(freshContent);
+            dependencies.session.applyExternalContent(freshContent);
           }
         }
       }
       const meta = getNoteById(openId);
-      if (meta) dependencies.applyRemoteRename(openId, meta.title);
+      if (meta) dependencies.session.applyRemoteRename(openId, meta.title);
     } catch {
-      if (dependencies.getOriginalId() !== openId) return keptDraftId;
+      if (dependencies.session.originalId !== openId) return keptDraftId;
       dependencies.showToast('Open note changed during sync; keeping local draft');
     }
     return keptDraftId;
@@ -204,7 +192,7 @@ export function createSyncCompletionReconciler(options: SyncCompletionOptions) {
 
     recordSyncedFiles(summary);
     reindexPeerChanges(summary);
-    reconcileActiveRename(summary);
+    reconcileRenames(summary);
     const keptDeletedDraftId = await reconcileOpenNote(summary);
 
     const pruneCandidates = summary.deletedIds.filter((id) => id !== keptDeletedDraftId);
@@ -212,7 +200,7 @@ export function createSyncCompletionReconciler(options: SyncCompletionOptions) {
       pruneCandidates.map((id) => noteExists(id).catch(() => true)),
     );
     const goneIds = pruneCandidates.filter((_, index) => !pruneExistence[index]);
-    if (goneIds.length > 0) dependencies.pruneTabsForDeletedIds?.(goneIds);
+    if (goneIds.length > 0) dependencies.pruneTabsForDeletedIds(goneIds);
 
     const totalChanges =
       summary.updatedIds.length + summary.deletedIds.length + summary.renamed.length;

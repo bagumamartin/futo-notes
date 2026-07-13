@@ -3,19 +3,14 @@ import {
   readNote,
   refreshNotesFromStorage,
 } from '$features/notes/notes.svelte';
+import type { NoteSession } from '$features/notes/noteSession.svelte';
 import { hasFileSystem } from '$lib/platform';
 import type { FileChangeEvent } from '$lib/platform/types';
 import { createWatcherBatch } from './watcherBatch';
 import type { WriteSuppressor } from './writeSuppression';
 
 interface ExternalChangeDependencies {
-  applyExternalContent: (content: string) => void;
-  cancelAndClear: () => void;
-  getEditorContent: () => string | undefined;
-  getOriginalId: () => string | null;
-  hasOpenDraftChanges: () => boolean;
-  isEditorFocused: () => boolean;
-  isSavePending: () => boolean;
+  session: NoteSession;
   notifySaved: () => void;
   showToast: (message: string) => void;
   writeSuppressor: WriteSuppressor;
@@ -67,12 +62,12 @@ export function createExternalChangeCoordinator(dependencies: ExternalChangeDepe
 
     const pending = pendingAdopt;
     pendingAdopt = null;
-    if (dependencies.getOriginalId() !== pending.id) return;
-    if (pending.content === dependencies.getEditorContent()) return;
-    if (dependencies.hasOpenDraftChanges()) {
+    if (dependencies.session.originalId !== pending.id) return;
+    if (pending.content === dependencies.session.editorContent) return;
+    if (dependencies.session.dirty) {
       await preserveLocalDraft();
     } else {
-      dependencies.applyExternalContent(pending.content);
+      dependencies.session.applyExternalContent(pending.content);
     }
   }
 
@@ -85,13 +80,9 @@ export function createExternalChangeCoordinator(dependencies: ExternalChangeDepe
     const id = filename.replace(/\.md$/, '');
     if (type === 'unlink' && suppressor.getRecentRemoteRename(id)) return;
 
-    const activeId = dependencies.getOriginalId();
-    if (id === activeId && dependencies.isSavePending() && type === 'change') return;
-    if (
-      id === activeId &&
-      dependencies.hasOpenDraftChanges() &&
-      (type === 'change' || type === 'unlink')
-    ) {
+    const activeId = dependencies.session.originalId;
+    if (id === activeId && dependencies.session.savePending && type === 'change') return;
+    if (id === activeId && dependencies.session.dirty && (type === 'change' || type === 'unlink')) {
       if (type === 'unlink') {
         dependencies.showToast('Open note was deleted externally; keeping local draft');
         await refreshNotesFromStorage();
@@ -102,16 +93,16 @@ export function createExternalChangeCoordinator(dependencies: ExternalChangeDepe
     }
 
     if (type === 'unlink' && id === activeId) {
-      dependencies.cancelAndClear();
+      dependencies.session.cancelAndClear();
       dependencies.showToast('Note was deleted externally');
     } else if (type === 'change' && id === activeId) {
       const content = await readNote(id).catch(() => null);
       if (content !== null) {
         // Replacing a focused CM6 document can corrupt an active selection or IME session.
-        if (dependencies.isEditorFocused()) {
+        if (dependencies.session.editorFocused) {
           pendingAdopt = { id, content };
         } else {
-          dependencies.applyExternalContent(content);
+          dependencies.session.applyExternalContent(content);
         }
       }
     }
@@ -122,7 +113,7 @@ export function createExternalChangeCoordinator(dependencies: ExternalChangeDepe
 
   async function handleBulkRefresh(events: FileChangeEvent[]): Promise<void> {
     scheduleRescan(250);
-    const activeId = dependencies.getOriginalId();
+    const activeId = dependencies.session.originalId;
     if (!activeId) return;
 
     const activeEvent = events.find((event) => event.filename === `${activeId}.md`);

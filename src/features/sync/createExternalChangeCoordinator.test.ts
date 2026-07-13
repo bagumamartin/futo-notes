@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { NoteSession } from '$features/notes/noteSession.svelte';
 import { createWriteSuppressor } from './writeSuppression';
 
 const noteMocks = vi.hoisted(() => ({
@@ -23,14 +24,33 @@ describe('createExternalChangeCoordinator', () => {
     noteMocks.readNote.mockRejectedValueOnce(new Error('transient read failure'));
     noteMocks.handleExternalFileChange.mockResolvedValueOnce(undefined);
     const notifySaved = vi.fn();
-    const coordinator = createExternalChangeCoordinator({
-      applyExternalContent: vi.fn(),
+    const session = {
+      title: 'active',
+      content: 'local content',
+      originalId: 'active',
+      titleWarning: '',
+      loading: false,
+      editVersion: 0,
+      lastEditTime: 0,
+      savePending: false,
+      dirty: false,
+      editorContent: 'local content',
+      editorFocused: false,
+      composing: false,
+      debouncedSave: vi.fn(),
+      flushSave: vi.fn(async () => {}),
+      loadNote: vi.fn(async () => {}),
+      handleTitleInput: vi.fn(),
+      handleTitleKeydown: vi.fn(),
+      handleTitleFocus: vi.fn(),
+      handleTitlePointerDown: vi.fn(),
+      seedOpenNote: vi.fn(),
       cancelAndClear: vi.fn(),
-      getEditorContent: () => 'local content',
-      getOriginalId: () => 'active',
-      hasOpenDraftChanges: () => false,
-      isEditorFocused: () => false,
-      isSavePending: () => false,
+      applyExternalContent: vi.fn(),
+      applyRemoteRename: vi.fn(),
+    } satisfies NoteSession;
+    const coordinator = createExternalChangeCoordinator({
+      session,
       notifySaved,
       showToast: vi.fn(),
       writeSuppressor: createWriteSuppressor(),

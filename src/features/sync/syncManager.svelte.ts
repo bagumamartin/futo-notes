@@ -1,7 +1,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { isTauri } from '$lib/platform';
-import { writeSuppressor as sharedWriteSuppressor, type WriteSuppressor } from './writeSuppression';
-import type { WatcherBatch } from './watcherBatch';
+import type { NoteSession } from '$features/notes/noteSession.svelte';
+import { writeSuppressor } from './writeSuppression';
 import { createSyncCoordinator, type SyncCoordinator } from './syncCoordinator';
 import type { FileChangeEvent } from '$lib/platform/types';
 import type { SyncSummary } from './syncServiceE2ee';
@@ -11,33 +11,13 @@ import { getSyncErrorMessage } from './syncErrorMessage';
 import { createSyncCompletionReconciler } from './reconcileSyncCompletion';
 
 export { findActiveSyncRename } from './reconcileSyncCompletion';
+export { getSyncErrorMessage } from './syncErrorMessage';
 
 export interface SyncManagerDeps {
-  getOriginalId: () => string | null;
-  getEditVersion: () => number;
-  isSavePending: () => boolean;
-  hasOpenDraftChanges: () => boolean;
-  getLastEditTime: () => number;
-  applyExternalContent: (content: string) => void;
-  applyRemoteRename: (newId: string, newTitle: string) => void;
-  cancelAndClear: () => void;
-  flushSave: () => Promise<void>;
-  seedOpenNote?: (id: string, body: string) => void;
-
-  getEditorContent: () => string | undefined;
-  isComposing: () => boolean;
-  isEditorFocused: () => boolean;
-
-  patchGraphNode: (from: string, to: string, title: string) => void;
-  clearGraphData: () => void;
-
+  session: NoteSession;
   showToast: (message: string) => void;
-  navigate: (path: string) => void;
-  getNoteId: () => string | null;
-  getPrevNoteId: () => string | null | undefined;
-  setPrevNoteId: (id: string | null | undefined) => void;
-  onAnySyncRename?: (fromId: string, toId: string) => void;
-  pruneTabsForDeletedIds?: (goneIds: string[]) => void;
+  onRename: (fromId: string, toId: string, title: string) => void;
+  pruneTabsForDeletedIds: (goneIds: string[]) => void;
 }
 
 export interface SyncManager {
@@ -47,9 +27,6 @@ export interface SyncManager {
   readonly syncError: boolean;
   readonly syncErrorMessage: string;
   readonly live: boolean;
-
-  readonly writeSuppressor: WriteSuppressor;
-  readonly watcherBatch: WatcherBatch;
 
   enqueueFileChange: (event: FileChangeEvent) => void;
 
@@ -98,20 +75,12 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
     syncErrorSource = null;
   }
 
-  const writeSuppressor = sharedWriteSuppressor;
-
   const notifySaved = () => {
     notifySavedV2();
   };
 
   const externalChanges = createExternalChangeCoordinator({
-    applyExternalContent: deps.applyExternalContent,
-    cancelAndClear: deps.cancelAndClear,
-    getEditorContent: deps.getEditorContent,
-    getOriginalId: deps.getOriginalId,
-    hasOpenDraftChanges: deps.hasOpenDraftChanges,
-    isEditorFocused: deps.isEditorFocused,
-    isSavePending: deps.isSavePending,
+    session: deps.session,
     notifySaved,
     showToast: deps.showToast,
     writeSuppressor,
@@ -147,10 +116,10 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
     syncCoord = createSyncCoordinator(
       {
         watcherBatch,
-        getEditVersion: () => deps.getEditVersion(),
-        isSavePending: () => deps.isSavePending(),
-        isComposing: () => deps.isComposing(),
-        getLastEditTime: () => deps.getLastEditTime(),
+        getEditVersion: () => deps.session.editVersion,
+        isSavePending: () => deps.session.savePending,
+        isComposing: () => deps.session.composing,
+        getLastEditTime: () => deps.session.lastEditTime,
       },
       {
         onStatusMessage: (msg) => {
@@ -171,7 +140,7 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
         raiseSyncError(getSyncErrorMessage(err));
         console.warn('Auto-sync error:', err);
       },
-      flushPendingSave: deps.flushSave,
+      flushPendingSave: deps.session.flushSave,
       shouldDeferSync: coord.shouldDeferSync,
       onOfflineChange: coord.onOfflineChange,
       onSyncStateChange: coord.onSyncStateChange,
@@ -215,9 +184,6 @@ export function createSyncManager(deps: SyncManagerDeps): SyncManager {
     get live() {
       return live;
     },
-
-    writeSuppressor,
-    watcherBatch,
 
     enqueueFileChange: (event: FileChangeEvent) => watcherBatch.enqueue(event),
     handleEditorFocusChange: externalChanges.handleEditorFocusChange,

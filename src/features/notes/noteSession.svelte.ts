@@ -1,6 +1,7 @@
 import { hasFileSystem } from '$lib/platform';
 import { sanitizeFilename } from '$lib/rules';
 import type { NotePreview } from '$shared/types/note';
+import { notifySavedV2 } from '$features/sync/autoSyncV2';
 import { createNoteSaveQueue } from './noteSaveQueue';
 import { createNoteTitleController } from './createNoteTitleController.svelte';
 import { createNotePersistence } from './createNotePersistence';
@@ -18,11 +19,10 @@ export interface NoteSessionDeps {
   getEditorContent: () => string | undefined;
   setEditorContent: (text: string, opts?: { preserveSelection?: boolean }) => void;
   focusEditor: () => void;
-  focusTitle: () => void;
+  isEditorFocused: () => boolean;
+  isComposing: () => boolean;
   getNotes: () => NotePreview[];
   patchGraphNode: (fromId: string, toId: string, newTitle: string) => void;
-  showToast: (message: string) => void;
-  notifySaved: () => void;
   getNoteBody: () => HTMLElement | undefined;
   getTitleTextarea: () => HTMLTextAreaElement | undefined;
   getNoteId: () => string | null;
@@ -37,14 +37,16 @@ export interface NoteSession {
   readonly title: string;
   readonly content: string;
   readonly originalId: string | null;
-  readonly savedTitle: string;
   readonly titleWarning: string;
   readonly loading: boolean;
 
   readonly editVersion: number;
   readonly lastEditTime: number;
-  isSavePending: () => boolean;
-  hasOpenDraftChanges: () => boolean;
+  readonly savePending: boolean;
+  readonly dirty: boolean;
+  readonly editorContent: string | undefined;
+  readonly editorFocused: boolean;
+  readonly composing: boolean;
   debouncedSave: (content?: string) => void;
   flushSave: () => Promise<void>;
   loadNote: (id: string | null) => Promise<void>;
@@ -52,10 +54,8 @@ export interface NoteSession {
   handleTitleKeydown: (event: KeyboardEvent) => void;
   handleTitleFocus: (event: FocusEvent) => void;
   handleTitlePointerDown: (event: PointerEvent) => void;
-  autoResizeTitleTextarea: () => void;
   seedOpenNote: (id: string, body: string) => void;
   cancelAndClear: () => void;
-  setPrevNoteId: (id: string) => void;
   applyExternalContent: (freshContent: string) => void;
   applyRemoteRename: (toId: string, newTitle: string) => void;
 }
@@ -89,6 +89,7 @@ function hasDuplicateNoteTitle(
 const BODY_SAVE_DEBOUNCE_MS = 500;
 const TITLE_SAVE_DEBOUNCE_MS = 10_000;
 
+// eslint-disable-next-line max-lines-per-function -- One Svelte rune factory owns the draft baseline and serialized save lifecycle.
 export function createNoteSession(deps: NoteSessionDeps): NoteSession {
   let title = $state('');
   let content = $state('');
@@ -142,7 +143,7 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
   const saveQueue = createNoteSaveQueue({
     save: saveNote,
     hasUnseenChanges: hasUnseenEditorChanges,
-    notifySaved: deps.notifySaved,
+    notifySaved: notifySavedV2,
   });
   const loadNote = createNoteLoader({
     flushSave: saveQueue.flush,
@@ -187,8 +188,10 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     });
   }
 
-  function setPrevNoteId(id: string): void {
-    deps.setPrevNoteId(id);
+  function isDirty(): boolean {
+    const noteId = deps.getNoteId();
+    if (!originalId && noteId !== 'new') return false;
+    return saveQueue.isPending() || hasUnseenEditorChanges();
   }
 
   return {
@@ -204,9 +207,6 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     get originalId() {
       return originalId;
     },
-    get savedTitle() {
-      return savedTitle;
-    },
     get titleWarning() {
       return titleController.warning;
     },
@@ -219,13 +219,20 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     get lastEditTime() {
       return saveQueue.lastEditTime;
     },
-    isSavePending: saveQueue.isPending,
-    hasOpenDraftChanges(): boolean {
-      const noteId = deps.getNoteId();
-      if (!originalId && noteId !== 'new') return false;
-      if (saveQueue.isPending()) return true;
-      const currentContent = deps.getEditorContent() ?? content;
-      return currentContent !== savedContent || title !== savedTitle;
+    get savePending() {
+      return saveQueue.isPending();
+    },
+    get dirty() {
+      return isDirty();
+    },
+    get editorContent() {
+      return deps.getEditorContent();
+    },
+    get editorFocused() {
+      return deps.isEditorFocused();
+    },
+    get composing() {
+      return deps.isComposing();
     },
     debouncedSave,
     flushSave: saveQueue.flush,
@@ -234,7 +241,6 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     handleTitleKeydown: titleController.handleKeydown,
     handleTitleFocus: titleController.handleFocus,
     handleTitlePointerDown: titleController.handlePointerDown,
-    autoResizeTitleTextarea: titleController.autoResizeTextarea,
     seedOpenNote: externalActions.seedOpenNote,
     cancelAndClear: externalActions.cancelAndClear,
     applyExternalContent: (freshContent) => {
@@ -243,6 +249,5 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
       suppressSaveOnChange = false;
     },
     applyRemoteRename: externalActions.applyRemoteRename,
-    setPrevNoteId,
   };
 }

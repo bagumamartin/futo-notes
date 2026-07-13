@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 vi.mock('$lib/platform', () => ({
   hasFileSystem: true,
 }));
+vi.mock('$features/sync/autoSyncV2', () => ({ notifySavedV2: vi.fn() }));
 
 vi.mock('./notes.svelte', () => ({
   updateNote: vi.fn(),
@@ -156,11 +157,10 @@ describe('title debounce vs body debounce (character-loss race)', () => {
         editorContent = text;
       }),
       focusEditor: vi.fn(),
-      focusTitle: vi.fn(),
+      isEditorFocused: () => false,
+      isComposing: () => false,
       getNotes: () => [],
       patchGraphNode: vi.fn(),
-      showToast: vi.fn(),
-      notifySaved: vi.fn(),
       getNoteBody: () => undefined,
       getTitleTextarea: () => undefined,
       getNoteId: () => 'new',
@@ -228,6 +228,22 @@ describe('title debounce vs body debounce (character-loss race)', () => {
     await vi.runAllTicks();
     expect(updateNote).toHaveBeenCalledTimes(1);
   });
+
+  it('flushes editor content even when rAF never delivered onchange', async () => {
+    const session = createNoteSession(makeDeps());
+    await session.loadNote('new');
+    editorContent = '# hidden-window keystroke';
+
+    await session.flushSave();
+
+    const { updateNote } = await import('./notes.svelte');
+    expect(updateNote).toHaveBeenCalledWith(
+      'Untitled',
+      'Untitled',
+      '# hidden-window keystroke',
+      undefined,
+    );
+  });
 });
 
 describe('loadNote focus routing', () => {
@@ -236,11 +252,10 @@ describe('loadNote focus routing', () => {
       getEditorContent: () => '',
       setEditorContent: vi.fn(),
       focusEditor: vi.fn(),
-      focusTitle: vi.fn(),
+      isEditorFocused: () => false,
+      isComposing: () => false,
       getNotes: () => [],
       patchGraphNode: vi.fn(),
-      showToast: vi.fn(),
-      notifySaved: vi.fn(),
       getNoteBody: () => undefined,
       getTitleTextarea: () => undefined,
       getNoteId: () => noteId,
@@ -265,7 +280,6 @@ describe('loadNote focus routing', () => {
     const deps = makeDeps();
     await createNoteSession(deps).loadNote('new');
     expect(deps.focusEditor).toHaveBeenCalledOnce();
-    expect(deps.focusTitle).not.toHaveBeenCalled();
   });
 
   it('opens a broken-wikilink target as an empty deferred note (no eager create, no forced focus)', async () => {
@@ -297,11 +311,10 @@ describe('opening a note is read-only (no autosave on line-ending normalization)
         editorDoc = text.replace(/\r\n?/g, '\n');
       }),
       focusEditor: vi.fn(),
-      focusTitle: vi.fn(),
+      isEditorFocused: () => false,
+      isComposing: () => false,
       getNotes: () => [],
       patchGraphNode: vi.fn(),
-      showToast: vi.fn(),
-      notifySaved: vi.fn(),
       getNoteBody: () => undefined,
       getTitleTextarea: () => undefined,
       getNoteId: () => 'old note',
