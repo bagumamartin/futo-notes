@@ -514,7 +514,12 @@ async function runCheckbox(scn, note) {
   }
 
   // Native: resolve the task line rect, tap near its left (checkbox glyph).
+  // Re-seed first — the CM6 leg SAVED its toggle ("- [x]") to the shared note
+  // file, so without this the native leg would open "- [x]" and correctly
+  // toggle it back to "- [ ]", failing the checkedMarker check on a working
+  // editor. Both legs must start from the same unchecked source.
   setNativePref(true);
+  pushNote(note.title, scn.note ?? generate(scn.generate));
   launchApp();
   const s0 = await openNoteAndWait(note.title, "native");
   await delay(600);
