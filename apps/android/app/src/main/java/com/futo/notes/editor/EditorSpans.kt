@@ -3,6 +3,7 @@ package com.futo.notes.editor
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Typeface
 import android.text.TextPaint
 import android.text.style.AbsoluteSizeSpan
 import android.text.style.BackgroundColorSpan
@@ -97,6 +98,165 @@ class FutoImageSpan(private val bitmap: Bitmap) : ReplacementSpan(), FutoSpan {
         paint: Paint,
     ) {
         canvas.drawBitmap(bitmap, x, top.toFloat(), null)
+    }
+}
+
+/**
+ * A short text glyph drawn over an inline list/label marker range: the bullet
+ * dot (`•`/`◦`/`▪`), the ordered-list number label (`N. `), or a fenced-code
+ * language label (`JavaScript`). The concealed source (`-`, `2. `, ` ```js `)
+ * stays in the Editable underneath — revealing the line (caret enters) drops
+ * the widget and shows the raw marker for editing. The engine chooses the glyph
+ * string ([WidgetKind.display_text]); Kotlin only paints it (D1).
+ */
+class FutoGlyphSpan(
+    private val glyph: String,
+    private val color: Int,
+    private val bold: Boolean = false,
+) : ReplacementSpan(), FutoSpan {
+    // Derived paint is built once (text size is constant for the lines these
+    // appear on) and reused — getSize/draw are on the scroll hot path, so they
+    // must not allocate per call.
+    private var derived: TextPaint? = null
+
+    private fun paintFor(base: Paint): TextPaint =
+        derived ?: TextPaint(base).apply {
+            color = this@FutoGlyphSpan.color
+            if (bold) typeface = Typeface.create(typeface, Typeface.BOLD)
+        }.also { derived = it }
+
+    override fun getSize(
+        paint: Paint,
+        text: CharSequence?,
+        start: Int,
+        end: Int,
+        fm: Paint.FontMetricsInt?,
+    ): Int = paintFor(paint).measureText(glyph).toInt().coerceAtLeast(1)
+
+    override fun draw(
+        canvas: Canvas,
+        text: CharSequence?,
+        start: Int,
+        end: Int,
+        x: Float,
+        top: Int,
+        y: Int,
+        bottom: Int,
+        paint: Paint,
+    ) {
+        canvas.drawText(glyph, x, y.toFloat(), paintFor(paint))
+    }
+}
+
+/**
+ * A task checkbox drawn over the whole `- [ ] `/`- [x] ` marker run: a rounded
+ * square, filled + ticked when checked. Its width reserves the box plus a gap
+ * so the task text starts just after it (the analog of the engine's `paint_text`
+ * "    " reservation). Drawn, not a Unicode glyph, so it renders identically on
+ * every device font. The source markers stay in the Editable (reveal → raw).
+ */
+class FutoCheckboxSpan(
+    private val checked: Boolean,
+    private val boxColor: Int,
+    private val checkColor: Int,
+) : ReplacementSpan(), FutoSpan {
+    // Paints/geometry objects are reused across draws (scroll hot path) — only
+    // their size-dependent fields are set per draw.
+    private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = if (checked) Paint.Style.FILL else Paint.Style.STROKE
+        color = boxColor
+    }
+    private val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = checkColor
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val rect = android.graphics.RectF()
+    private val tick = android.graphics.Path()
+
+    override fun getSize(
+        paint: Paint,
+        text: CharSequence?,
+        start: Int,
+        end: Int,
+        fm: Paint.FontMetricsInt?,
+    ): Int {
+        val fmi = paint.fontMetrics
+        val box = (fmi.descent - fmi.ascent) * BOX_FRACTION
+        return (box + box * GAP_FRACTION).toInt().coerceAtLeast(1)
+    }
+
+    override fun draw(
+        canvas: Canvas,
+        text: CharSequence?,
+        start: Int,
+        end: Int,
+        x: Float,
+        top: Int,
+        y: Int,
+        bottom: Int,
+        paint: Paint,
+    ) {
+        val fmi = paint.fontMetrics
+        val box = (fmi.descent - fmi.ascent) * BOX_FRACTION
+        // Vertically center the box on the line's text band.
+        val bt = top + (bottom - top - box) / 2f
+        val r = box * 0.2f
+        rect.set(x, bt, x + box, bt + box)
+        if (checked) {
+            boxPaint.strokeWidth = maxOf(2f, box * 0.08f)
+            canvas.drawRoundRect(rect, r, r, boxPaint)
+            tickPaint.strokeWidth = maxOf(2.5f, box * 0.12f)
+            tick.rewind()
+            tick.moveTo(x + box * 0.24f, bt + box * 0.52f)
+            tick.lineTo(x + box * 0.42f, bt + box * 0.70f)
+            tick.lineTo(x + box * 0.76f, bt + box * 0.30f)
+            canvas.drawPath(tick, tickPaint)
+        } else {
+            boxPaint.strokeWidth = maxOf(2f, box * 0.08f)
+            canvas.drawRoundRect(rect, r, r, boxPaint)
+        }
+    }
+
+    private companion object {
+        const val BOX_FRACTION = 0.72f
+        const val GAP_FRACTION = 0.55f
+    }
+}
+
+/**
+ * A horizontal rule drawn over a whole thematic-break line (`---`/`***`). The
+ * source stays in the Editable (reveal → raw markers); a thin centered rule is
+ * painted across the content width.
+ */
+class FutoHrSpan(private val width: Float, private val color: Int) : ReplacementSpan(), FutoSpan {
+    private val rule = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        color = this@FutoHrSpan.color
+    }
+
+    override fun getSize(
+        paint: Paint,
+        text: CharSequence?,
+        start: Int,
+        end: Int,
+        fm: Paint.FontMetricsInt?,
+    ): Int = width.toInt().coerceAtLeast(1)
+
+    override fun draw(
+        canvas: Canvas,
+        text: CharSequence?,
+        start: Int,
+        end: Int,
+        x: Float,
+        top: Int,
+        y: Int,
+        bottom: Int,
+        paint: Paint,
+    ) {
+        val mid = (top + bottom) / 2f
+        rule.strokeWidth = maxOf(2f, (bottom - top) * 0.05f)
+        canvas.drawLine(x, mid, x + width, mid, rule)
     }
 }
 

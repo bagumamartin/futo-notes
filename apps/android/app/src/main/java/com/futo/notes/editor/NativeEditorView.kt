@@ -99,6 +99,24 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
 
     private var palette = EditorPalette.of(dark = false)
 
+    /** DIAGNOSTIC (ship-gate-1 Part 1): skip ALL span application when set, to
+     *  isolate span cost from intrinsic EditText/Layout cost. Re-read per
+     *  setContent so an A/B leg can flip it via run-as without a rebuild. */
+    private var diagDisableSpans = false
+
+    /** Viewport-scoped styling (ship-gate-1 Part 2). Styling all 10k lines up
+     *  front is a ~7s main-thread block (span application + layout reflow, NOT
+     *  the µs-cheap engine call), which blows the open gate. Instead we style a
+     *  contiguous prefix [0..styledThrough] — an initial batch at open, extended
+     *  on scroll as new lines approach the viewport, and NEVER un-styled (so
+     *  scrolling back up never reflows). `-1` = nothing styled yet. */
+    private var styledThrough = -1
+
+    /** Cached line-start UTF-16 offsets (null = rebuild on next use). Scroll
+     *  maps a pixel offset → visual line → char offset → document line via this;
+     *  invalidated on every user edit (offsets shift). */
+    private var lineStartsCache: IntArray? = null
+
     init {
         setBackgroundColor(Color.TRANSPARENT)
         // Multi-line editing; keep autocorrect/suggestions ON so the IME
@@ -132,16 +150,37 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
     fun setContent(markdown: String) {
         if (markdown == lastPushedContent) return
         lastPushedContent = markdown
+        if (BuildConfig.DEBUG) {
+            diagDisableSpans = context
+                .getSharedPreferences("futo_prefs", Context.MODE_PRIVATE)
+                .getBoolean("editor_diag_disable_spans", false)
+        }
+        val tBuild = android.os.SystemClock.elapsedRealtime()
         runCatching { engine?.close() }
         val engine = EditorEngine(markdown)
+        if (BuildConfig.DEBUG && markdown.length > 1000) {
+            Log.d(TAG, "engine build: ${markdown.length} chars in ${android.os.SystemClock.elapsedRealtime() - tBuild}ms")
+        }
         this.engine = engine
         pendingDamage.clear()
         tablePlans.clear()
         bitmapCache.clear()
+        lineStartsCache = null
+        styledThrough = -1
         suppressWatcher = true
         setText(markdown)
         suppressWatcher = false
-        applyStyles(0 until engine.lineCount().toInt())
+        // Style only an initial prefix — enough to fill any phone viewport at the
+        // top-anchored open. The rest styles on scroll (advanceStylingTo). This is
+        // what turns the ~7s full-doc block into an <100ms open.
+        val initial = minOf(engine.lineCount().toInt() - 1, INITIAL_STYLE_LINES)
+        if (BuildConfig.DEBUG) {
+            val t0 = android.os.SystemClock.elapsedRealtime()
+            advanceStylingTo(initial)
+            Log.d(TAG, "initial styling: ${styledThrough + 1}/${engine.lineCount()} lines in ${android.os.SystemClock.elapsedRealtime() - t0}ms")
+        } else {
+            advanceStylingTo(initial)
+        }
     }
 
     fun setNoteIds(ids: List<String>) {
@@ -157,6 +196,7 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         val editable = text ?: return
         val replacement = editable.subSequence(start, start + count).toString()
         val damage = engine.replaceRange(start.toULong(), (start + before).toULong(), replacement)
+        lineStartsCache = null // offsets shifted; scroll mapping must rebuild
 
         if (BuildConfig.DEBUG) {
             Log.d(TAG, "edit @$start del=$before ins=$count composing=${isComposing()} repl=${replacement.take(8).replace("\n", "\\n")}")
@@ -269,17 +309,60 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
 
     // ── styling ──
 
-    /** Line-start UTF-16 offsets recomputed per flush from the current text
-     *  (spike simplicity; iOS maintains this incrementally for 10k-note perf —
-     *  a named optimization to port if the perf leg needs it). */
+    /** Line-start UTF-16 offsets, cached until the next user edit (offsets shift
+     *  on edit). Scroll maps pixel → visual line → char offset → document line
+     *  through this, so it must not be an O(doc) scan per scroll event. */
     private fun lineStarts(s: CharSequence): IntArray {
+        lineStartsCache?.let { return it }
         val starts = ArrayList<Int>()
         starts.add(0)
         for (i in s.indices) if (s[i] == '\n') starts.add(i + 1)
-        return starts.toIntArray()
+        return starts.toIntArray().also { lineStartsCache = it }
+    }
+
+    /** Extend the styled prefix up to (and including) [targetLine], styling only
+     *  the not-yet-styled lines (styledThrough+1 .. target), capped per call so a
+     *  giant jump can't reintroduce a long block. Contiguous-from-0 by
+     *  construction, so scrolling back up never restyles (no reflow). */
+    private fun advanceStylingTo(targetLine: Int) {
+        val engine = engine ?: return
+        val lineCount = engine.lineCount().toInt()
+        val target = targetLine.coerceAtMost(lineCount - 1)
+        if (target <= styledThrough) return
+        val from = styledThrough + 1
+        val to = target.coerceAtMost(from + MAX_ADVANCE_LINES - 1)
+        applyStyles(from..to)
+        styledThrough = to
+    }
+
+    /** The document line at the bottom of the current viewport (scroll pos +
+     *  height), or -1 pre-layout. Uses the wrapped Layout for the visual→char
+     *  mapping, then the cached line starts for char→document line. */
+    private fun visibleBottomDocLine(): Int {
+        val layout = layout ?: return -1
+        val editable = text ?: return -1
+        val visualLine = layout.getLineForVertical(scrollY + height)
+        val charOffset = layout.getLineEnd(visualLine)
+        val starts = lineStarts(editable)
+        // Largest start <= charOffset (binary search).
+        var lo = 0
+        var hi = starts.size - 1
+        while (lo < hi) {
+            val mid = (lo + hi + 1) / 2
+            if (starts[mid] <= charOffset) lo = mid else hi = mid - 1
+        }
+        return lo
+    }
+
+    override fun onScrollChanged(l: Int, t: Int, oldl: Int, oldt: Int) {
+        super.onScrollChanged(l, t, oldl, oldt)
+        if (styledThrough < 0) return
+        val bottom = visibleBottomDocLine()
+        if (bottom >= 0) advanceStylingTo(bottom + SCROLL_MARGIN_LINES)
     }
 
     private fun applyStyles(lines: IntRange) {
+        if (diagDisableSpans) return
         val engine = engine ?: return
         val editable = text ?: return
         val starts = lineStarts(editable)
@@ -333,17 +416,32 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
             for (kind in span.styles) applyKind(editable, kind, s, e)
         }
 
-        // Image widgets (E4): a bitmap ReplacementSpan over the `![alt](src)`
-        // source range — block (sole-image line) OR inline (mid-paragraph). A
-        // missing/undecodable file stamps nothing, so the raw source shows
-        // (and stays editable). Bullets/checkboxes remain raw source markers.
+        // Widgets (E4 + ship-gate-1): each is a ReplacementSpan over the
+        // engine's line-local source range — bullet/number/checkbox/code-label
+        // glyphs, HR rules, and inline/block images. The concealed source stays
+        // in the Editable, so revealing the line (caret enters) drops the widget
+        // and the raw marker shows for editing (the engine's reveal semantics do
+        // the omission — Kotlin renders exactly what lineDecor reports, D1).
         for (widget in render.widgets) {
-            val kind = widget.kind
-            if (kind !is WidgetKind.Image) continue
-            val bmp = loadBitmap(kind.src) ?: continue
             val s = (lineStart + widget.start.toInt()).coerceIn(lineStart, lineEnd)
             val e = (lineStart + widget.end.toInt()).coerceIn(s, lineEnd)
-            if (e > s) add(editable, FutoImageSpan(bmp), s, e)
+            if (e <= s) continue
+            when (val kind = widget.kind) {
+                is WidgetKind.Image -> loadBitmap(kind.src)?.let { add(editable, FutoImageSpan(it), s, e) }
+                is WidgetKind.Bullet ->
+                    add(editable, FutoGlyphSpan(bulletGlyph(kind.depth.toInt()), palette.text), s, e)
+                is WidgetKind.Number ->
+                    add(editable, FutoGlyphSpan("${kind.n}. ", palette.text), s, e)
+                is WidgetKind.Checkbox ->
+                    add(editable, FutoCheckboxSpan(kind.checked, palette.accent, palette.checkboxTick), s, e)
+                is WidgetKind.CodeLangLabel ->
+                    add(editable, FutoGlyphSpan(kind.label, palette.marker, bold = false), s, e)
+                is WidgetKind.Hr ->
+                    add(editable, FutoHrSpan(contentWidth(), palette.tableBorder), s, e)
+                // Table handled by applyTableLine; wikilink display substitution
+                // is out of this spike's scope (brackets are concealed instead).
+                is WidgetKind.Table, is WidgetKind.WikilinkDisplay -> {}
+            }
         }
 
         // Concealed marker ranges (plan D5.1): ~1px + transparent, applied
@@ -526,6 +624,20 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         editable.setSpan(span, s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
     }
 
+    private fun bulletGlyph(depth: Int): String =
+        when (depth % 3) {
+            0 -> "•" // •
+            1 -> "◦" // ◦
+            else -> "▪" // ▪
+        }
+
+    /** The editable's content width (view width minus padding); falls back to
+     *  the display width pre-layout. Used to size whole-line widgets (HR). */
+    private fun contentWidth(): Float =
+        (width - paddingLeft - paddingRight)
+            .let { if (it > 0) it else resources.displayMetrics.widthPixels }
+            .toFloat()
+
     private fun headingScale(level: Int): Float =
         when (level.coerceIn(1, 6)) {
             1 -> 1.65f
@@ -541,12 +653,21 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
      *  restyle the first time we get a real width, and on width changes. */
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
-        val engine = engine ?: return
+        engine ?: return
         if (w > 0 && w != oldw && (text?.isNotEmpty() == true)) {
+            // Widget geometry (image scale, HR/table widths) depends on width, so
+            // re-run the styled PREFIX only — never the whole doc (that was the
+            // ~7s block). Newly-exposed lines still style on scroll. Then top up
+            // the viewport in case the real height exposed more than the pre-
+            // layout initial batch.
             bitmapCache.clear()
             post {
                 tablePlans.clear()
-                applyStyles(0 until engine.lineCount().toInt())
+                val prefix = styledThrough
+                styledThrough = -1
+                if (prefix >= 0) advanceStylingTo(prefix)
+                val bottom = visibleBottomDocLine()
+                if (bottom >= 0) advanceStylingTo(bottom + SCROLL_MARGIN_LINES)
             }
         }
     }
@@ -560,9 +681,27 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
     /** Test hook: the raw engine, for the layer-2 conformance runner's oracle. */
     val engineForTesting: EditorEngine? get() = engine
 
+    /** Test hooks for the viewport-scoped styling (ship-gate-1 Part 2). */
+    val styledThroughForTesting: Int get() = styledThrough
+
+    fun advanceStylingToForTesting(line: Int) = advanceStylingTo(line)
+
     private companion object {
         const val TAG = "FutoNativeEditor"
         const val BODY_SP = 17f
+
+        /** Lines styled at open — comfortably more than any phone viewport of
+         *  document lines, so the top-anchored open shows fully-styled content
+         *  without needing the layout (which doesn't exist pre-measure). */
+        const val INITIAL_STYLE_LINES = 150
+
+        /** Lines styled ahead of the viewport bottom on scroll, so lines are
+         *  styled (and reflowed) in the off-screen margin before they appear. */
+        const val SCROLL_MARGIN_LINES = 40
+
+        /** Max lines styled in a single advance call, so a giant jump (e.g. a
+         *  programmatic far-scroll) can't reintroduce a multi-hundred-ms block. */
+        const val MAX_ADVANCE_LINES = 400
     }
 }
 
@@ -576,6 +715,7 @@ private data class EditorPalette(
     val tagBg: Int,
     val tableHeaderBg: Int,
     val tableBorder: Int,
+    val checkboxTick: Int,
 ) {
     companion object {
         fun of(dark: Boolean): EditorPalette {
@@ -589,6 +729,9 @@ private data class EditorPalette(
                 tagBg = Color.argb(0x26, Color.red(accent), Color.green(accent), Color.blue(accent)),
                 tableHeaderBg = if (dark) Color.argb(0x24, 0xFF, 0xFF, 0xFF) else Color.argb(0x14, 0x00, 0x00, 0x00),
                 tableBorder = if (dark) Color.rgb(0x55, 0x55, 0x55) else Color.rgb(0xC8, 0xC8, 0xC8),
+                // Tick drawn on the accent-filled checkbox; near-white in both
+                // themes for contrast against the orange fill.
+                checkboxTick = if (dark) Color.rgb(0x1A, 0x1A, 0x1A) else Color.rgb(0xFF, 0xFF, 0xFF),
             )
         }
     }

@@ -29,4 +29,10 @@ object Prefs {
     // WebView editor (docs/plan/editor-decision.md E1 / P0-4). Default OFF; the
     // WebView stays the shipping editor. Gated behind BuildConfig.DEBUG in the UI.
     const val NATIVE_EDITOR_ENABLED = "native_editor_enabled"
+
+    // DIAGNOSTIC-ONLY (ship-gate-1 Part 1): when true the native editor applies
+    // NO spans at all (raw text). Used to isolate whether 10k scroll jank is
+    // span-driven or intrinsic EditText/Layout cost. Read at setContent so it
+    // can be toggled via run-as between A/B legs without a rebuild. Debug only.
+    const val EDITOR_DIAG_DISABLE_SPANS = "editor_diag_disable_spans"
 }
