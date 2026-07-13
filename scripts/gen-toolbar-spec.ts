@@ -2,8 +2,8 @@
 // toolbar manifest (packages/editor/src/toolbar.ts — the single source of
 // truth for the mobile toolbar surface).
 //
-//   node scripts/gen-toolbar-spec.ts --write   (just toolbar-spec)
-//   node scripts/gen-toolbar-spec.ts --check   (just toolbar-spec-check)
+//   pnpm exec tsx scripts/gen-toolbar-spec.ts --write   (just toolbar-spec)
+//   pnpm exec tsx scripts/gen-toolbar-spec.ts --check   (just toolbar-spec-check)
 //
 // Targets:
 //   apps/ios/Sources/ToolbarSpec.swift                              (consumed by EditorToolbar.swift)
