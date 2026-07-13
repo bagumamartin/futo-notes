@@ -209,6 +209,113 @@ class NativeEditorWidgetTest {
         }
     }
 
+    // ── inline marker widgets (ship-gate-1: bullet/number/checkbox/label/hr) ──
+
+    /**
+     * Each list marker the engine reports as a widget carries the matching
+     * ReplacementSpan over EXACTLY the engine's line-local widget range:
+     * bullet/number/code-label → [FutoGlyphSpan], task → [FutoCheckboxSpan].
+     * The engine owns the ranges + kinds; the adapter only maps kind→span (D1).
+     */
+    @Test
+    fun listMarkerWidgetsRenderAsSpansOverEngineRanges() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val ctx = instrumentation.targetContext
+        val md = "- bullet one\n- [ ] pending\n- [x] done\n3. numbered\n```js\ncode()\n```"
+
+        instrumentation.runOnMainSync {
+            val view = NativeEditorView(ctx)
+            view.setContent(md)
+            val editable = view.text!!
+            val engine = view.engineForTesting!!
+            val starts = lineStarts(editable)
+            val failures = StringBuilder()
+
+            for (line in 0 until engine.lineCount().toInt()) {
+                val lineStart = starts[line]
+                for (widget in engine.lineDecor(line.toUInt()).widgets) {
+                    val s = lineStart + widget.start.toInt()
+                    val e = lineStart + widget.end.toInt()
+                    val wantGlyph = widget.kind is WidgetKind.Bullet ||
+                        widget.kind is WidgetKind.Number ||
+                        widget.kind is WidgetKind.CodeLangLabel
+                    val wantCheckbox = widget.kind is WidgetKind.Checkbox
+                    if (wantGlyph) {
+                        val spans = editable.getSpans(s, e, FutoGlyphSpan::class.java)
+                        if (spans.size != 1 || editable.getSpanStart(spans[0]) != s || editable.getSpanEnd(spans[0]) != e) {
+                            failures.append("line $line ${widget.kind}: glyph span mismatch over [$s,$e)\n")
+                        }
+                    } else if (wantCheckbox) {
+                        val spans = editable.getSpans(s, e, FutoCheckboxSpan::class.java)
+                        if (spans.size != 1 || editable.getSpanStart(spans[0]) != s || editable.getSpanEnd(spans[0]) != e) {
+                            failures.append("line $line ${widget.kind}: checkbox span mismatch over [$s,$e)\n")
+                        }
+                    }
+                }
+            }
+            if (failures.isNotEmpty()) throw AssertionError("List-marker widget fidelity:\n$failures")
+        }
+    }
+
+    /** A thematic break renders as one [FutoHrSpan] over the whole line. */
+    @Test
+    fun horizontalRuleRendersAsHrSpan() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val ctx = instrumentation.targetContext
+        instrumentation.runOnMainSync {
+            val view = NativeEditorView(ctx)
+            view.setContent("before\n\n---\n\nafter")
+            val editable = view.text!!
+            val engine = view.engineForTesting!!
+            val hrLine = (0 until engine.lineCount().toInt())
+                .firstOrNull { engine.lineDecor(it.toUInt()).blockRole == BlockRole.HR }
+            assertTrue("engine reports an HR line", hrLine != null)
+            val starts = lineStarts(editable)
+            val ls = starts[hrLine!!]
+            val le = if (hrLine + 1 < starts.size) starts[hrLine + 1] - 1 else editable.length
+            assertEquals("one HR span on the rule line", 1, editable.getSpans(ls, le, FutoHrSpan::class.java).size)
+        }
+    }
+
+    // ── viewport-scoped styling (ship-gate-1 Part 2) ─────────────────────────
+
+    /**
+     * A large note styles only an initial prefix at open (not all lines — that
+     * was the ~7s block), then extends the contiguous styled prefix when the
+     * viewport advances (the scroll path). Lines beyond the frontier carry no
+     * FutoSpans until reached.
+     */
+    @Test
+    fun viewportStylingStylesPrefixThenExtendsOnAdvance() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val ctx = instrumentation.targetContext
+        val md = (1..400).joinToString("\n") { "- [ ] task $it" }
+
+        instrumentation.runOnMainSync {
+            val view = NativeEditorView(ctx)
+            view.setContent(md)
+            val editable = view.text!!
+            val starts = lineStarts(editable)
+
+            // Initial batch is a bounded prefix, not the whole 400-line doc.
+            val frontier = view.styledThroughForTesting
+            assertTrue("initial prefix is bounded ($frontier)", frontier in 1 until 399)
+
+            fun checkboxCountOnLine(line: Int): Int {
+                val ls = starts[line]
+                val le = if (line + 1 < starts.size) starts[line + 1] - 1 else editable.length
+                return editable.getSpans(ls, le, FutoCheckboxSpan::class.java).size
+            }
+            assertEquals("styled line has its checkbox", 1, checkboxCountOnLine(0))
+            assertEquals("beyond-frontier line is unstyled", 0, checkboxCountOnLine(399))
+
+            // Advancing the viewport styles the newly-exposed lines.
+            view.advanceStylingToForTesting(399)
+            assertEquals("frontier extended to end", 399, view.styledThroughForTesting)
+            assertEquals("previously-unstyled line now styled", 1, checkboxCountOnLine(399))
+        }
+    }
+
     private fun lineStarts(s: CharSequence): IntArray {
         val out = ArrayList<Int>()
         out.add(0)
