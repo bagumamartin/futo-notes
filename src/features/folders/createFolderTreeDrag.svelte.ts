@@ -147,7 +147,7 @@ export function createFolderTreeDrag(callbacks: FolderTreeDragCallbacks) {
 
   function handleRootDragLeave(event: DragEvent): void {
     const related = event.relatedTarget as Node | null;
-    if (related && (event.currentTarget as Node).contains(related)) return;
+    if (!related || (event.currentTarget as Node).contains(related)) return;
     dropTarget = null;
     clearHoverTimer();
   }
