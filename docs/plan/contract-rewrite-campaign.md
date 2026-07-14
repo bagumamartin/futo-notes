@@ -145,3 +145,16 @@ until discovery's top candidate no longer clears the payoff bar.
   would reintroduce the mock HTTP client the rewrite deleted).
   Workstream B remaining: /sync-adversarial run vs the new crate — QUEUED
   behind the mr82 rebase (both are heavy on this host; local-starvation rule).
+- 2026-07-14: **!82 gate in progress.** Rebase done (31 conflicts; PKT-10
+  create_note_if_absent re-homed into futo-notes-store with its 4 tests; !81
+  overlap deduped). F13 iOS search-retry drop adjudicated → re-homed into the
+  store (15s cooldown, all platforms — closes the banked Android alignment
+  follow-up). spec-gaps probe mis-scoping found+fixed (generated uniffi/
+  bindings excluded from UI-affordance probes). Android device QA: ALL PASS,
+  disk-evidenced. iOS: compiles on the Mac (universal-slice fix confirmed);
+  sim QA in flight. **Codex gate: 4 findings (A1-A4)** — A1 HIGH create
+  no-replace hole (concurrent-writer clobber), A2 HIGH .sf-bak crash-strand
+  with no bootstrap recovery, A3 P1 desktop bootstrap aborts on search-start
+  failure (vault renders empty), A4 MED unbounded+poisonable desktop search
+  readiness wait. Punch list dispatched; the adversarial pass catching the
+  crash/concurrency class pre-merge is the campaign thesis working.
