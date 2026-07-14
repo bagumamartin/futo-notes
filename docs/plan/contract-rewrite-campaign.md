@@ -152,9 +152,20 @@ until discovery's top candidate no longer clears the payoff bar.
   follow-up). spec-gaps probe mis-scoping found+fixed (generated uniffi/
   bindings excluded from UI-affordance probes). Android device QA: ALL PASS,
   disk-evidenced. iOS: compiles on the Mac (universal-slice fix confirmed);
-  sim QA in flight. **Codex gate: 4 findings (A1-A4)** — A1 HIGH create
-  no-replace hole (concurrent-writer clobber), A2 HIGH .sf-bak crash-strand
-  with no bootstrap recovery, A3 P1 desktop bootstrap aborts on search-start
-  failure (vault renders empty), A4 MED unbounded+poisonable desktop search
-  readiness wait. Punch list dispatched; the adversarial pass catching the
-  crash/concurrency class pre-merge is the campaign thesis working.
+  sim QA in flight. **Codex review ladder** (each scoped
+  pass reviews the previous round's fixes; every finding reproduced-real):
+  Round 1 A1-A4 (create no-replace hole, .sf-bak crash-strand, desktop
+  bootstrap gated on search-start failure, unbounded search wait) → Round 2
+  B1-B4 (symlink recursion in the recovery sweep, restore TOCTOU, suppression
+  eats peer event, rename rollback strands duplicate) → Round 3 C1-C2
+  (retained-backup resurrection hazard → terminal recovery; pre-write
+  suppression invariant restored) → Round 4 D1-D4: **two-strikes invoked on
+  create-path watcher suppression** (third ordering failure) — redesign
+  directive: evaluate dropping create-path suppression + idempotent own-echo
+  handling; D1 park → single atomic rename; D3 error-path cancel; D4 nested
+  recovered notes keep their folder. iOS sim QA (Mac): ALL PASS incl. PKT-10
+  flush + PKT-12 wikilink-cover survival; residual = peer-delete banner needs
+  a 2-client harness scenario. MR !82 un-drafted with gate history in its
+  description; stack at a3be575e + D round in flight. Lesson accruing:
+  filesystem-atomicity/recovery code needs the full review ladder — 14 real
+  defects across 4 rounds, none caught by the 481-test ledger or device QA.
