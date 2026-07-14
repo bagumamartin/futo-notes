@@ -1,0 +1,130 @@
+# Contract-Rewrite Campaign — the deslop plan
+
+Status: ACTIVE (adopted 2026-07-14, Justin's decision). Successor strategy to the
+surgical P1 packet queue in `architecture-hardening.md` — that doc remains the
+historical record and findings inventory; THIS doc is the live work queue.
+
+## 0. Goal and strategy
+
+Target: a codebase that is the **best simple system for now**
+(https://dannorth.net/blog/best-simple-system-for-now/) — lean, one owner per
+concern, no accidental architecture, no AI slop.
+
+Method: instead of surgically fixing findings one packet at a time, rewrite
+whole subsystems from their observable behavioral contract using the
+`rewrite-from-contract` skill (Codex) / `contract-rewrite` (Claude), gated by
+the external suites. Evidence this works (all merged):
+
+| MR | Subsystem | Result |
+|---|---|---|
+| !74 | futo-notes-sync | 11,498 → 2,607 production lines (−77%); orchestrator.rs (8,519 lines) deleted |
+| !80 | NotesShell/noteSession/syncManager | −616 production lines (−24.9%); 37→15 dependency callbacks; 61-test ledger |
+| !81 | search | duplicate MiniSearch index retired; 57s startup burst on 2.6k-note vault eliminated |
+
+The durable asset is the **executable contract + the rewrite playbook**
+(learnings docs with test ledgers), not the current code. Code is replaceable.
+
+**The known weakness** (Justin's concern, orchestrator-confirmed): contracts are
+incomplete in one predictable direction — crash windows, concurrency,
+multi-client interleavings. Every hole ever found in the external suites has
+this shape (rename-vs-edit loss, F32 crash-cursor, !80's own fault-injection
+admission). Mitigations are Workstream B (invariant carry-forward audit +
+adversarial passes) and Workstream C (contract-strength maintenance).
+
+## 1. Repo inventory (2026-07-14)
+
+- main @ `df7f844d`, pipeline green. Today's history: !72/!73/!75/!76/!77/!78
+  (hardening packets) + !74/!80/!81 (rewrites) + interaction-judge fix pass
+  (`9f892bec`) + GAPS skew repair (`9ebce6ac`).
+- New sync crate: 4 files (http/store/sync/live), ~68 tests (was ~150+).
+  Claim-by-rename machinery and pull-cursor persistence verifiably carried
+  over; per-invariant test carry-forward NOT yet audited (Workstream B).
+- 5 open MRs — ALL to merge under this campaign, each needs ≥1 Codex review
+  (standing rule, no exceptions):
+
+| MR | What | State | Blockers |
+|---|---|---|---|
+| !55 | gardener docs (iOS SettingsView path) | green, mergeable | Codex review only |
+| !57 | gardener docs (hr-scroll pointer) | green, mergeable | Codex review only |
+| !83 | gardener docs (orchestrator.rs pointer) | green, mergeable | Codex review only |
+| !82 | **local note engine rewrite** (futo-notes-store; 481-test ledger) | DRAFT, conflicts, pipeline red | rebase (both failures are stale-base: GAPS skew + iOS packaging predates main fixes); full gate below |
+| !79 | src/ reorganize by feature ownership | green but conflicts | rebase AFTER !82 (mechanical moves rebase cheaply over a rewrite; the reverse is painful) |
+
+- Retired (subsumed by rewrites, formally closed): L1-1 specta (mirrors get
+  deleted by rewrites; drift registry deny-defaults new ones), L1-2b relink
+  (subsumed by !82's "duplicated relink choreography" removal — VERIFY at !82
+  gate), L1-3 FFI constants + L1-5 fixture locks (re-scope at !82 gate against
+  the thin-projection architecture), all four banked PKT-10 follow-ups
+  (re-examine against rewritten layers at !82 gate).
+- Still standing from the old plan: L1-4 iOS test target (now Workstream C),
+  editor-surface freeze (pending editor-decision), PKT-15 deferred.
+
+## 2. Workstream A — merge queue (order matters)
+
+1. **!55, !57, !83**: Codex review each → merge on green. Docs-only, cheap.
+2. **!82** — the heavyweight. Gate:
+   a. Rebase onto current main. Semantic collisions to resolve deliberately:
+      PKT-10 iOS semantics merged AFTER its branch cut (`create_note_if_absent`
+      CAS, per-episode flush snapshot, peer-delete close/keep) and !81 already
+      retired MiniSearch (dedupe overlap). A modify/delete conflict on a file
+      !82 deletes stays deleted only after inspecting what main added to it.
+   b. Invariant carry-forward check: every PKT-10/L1-2/F33 behavior has a
+      surviving red-capable test in the new architecture.
+   c. Codex review + Codex adversarial (this is a 4-platform FFI-shape change).
+   d. Device QA: iOS on the Mac host + Android emulator (M9: rebuild FFI
+      bindings first).
+   e. Un-draft, pipeline green, merge.
+3. **!79**: rebase over post-!82 main (re-derive moves where files were
+   rewritten/deleted), Codex review, merge.
+
+## 3. Workstream B — trust-the-contract audit (runs parallel to A)
+
+Bounded, ~a day, all on the Linux host:
+1. Build the Tier-1 invariant list from architecture-hardening.md: F1-F10,
+   F32 crash-cursor + 0-seed migration, F33, PKT-2 S-series (claim-by-rename,
+   tombstone verify, cursor cap), push-first, 413 oversize handling.
+2. For each: locate the surviving test in the new sync crate / harness; record
+   in a carry-forward matrix (append to docs/learnings/sync-rewrite.md).
+3. Mutation-spot-check ≥5 of them (break the behavior, prove a test goes red).
+4. Run `/sync-adversarial` against the new crate (3-for-3 historical hit rate).
+5. Anything unprotected → immediate test-restoration MR (not a rewrite).
+
+## 4. Workstream C — prevention deltas (the "#2 is mostly covered" gaps)
+
+1. **Merge-skew killer**: main-branch pipeline runs the generated-inventory
+   checks (spec-gaps/toolbar/bridge/drift) — fired twice, one-line rules fix.
+2. **R4 enforcement**: every incident/bug fix must add an external-contract
+   test (not just a unit test in the current architecture) — MR template
+   checkbox + /bugfix skill step. This is what makes rewrites safe forever.
+3. **iOS test target** (old L1-4): prerequisite before ANY Swift-shell rewrite;
+   first contents = validateServerURL conformance + bridge coverage.
+4. **Ratchet the lean metrics**: add production-LOC per subsystem and
+   dependency-callback counts to scripts/debt-ratchet.json so "lean" is
+   enforced, not aspirational.
+
+## 5. Workstream D — discovery loop (after !82 lands)
+
+Run the skill's discovery mode: ranked candidates with evidence + sharp cut
+line, no implementation, orchestrator + Justin pick. Known candidates to score:
+apps/tauri command layer (post-!82 residue), appState/preferences/config,
+scripts/ (28+ node scripts), factory/ harness. Constraint: editor surface
+(CM6/markdown-spec territory) FROZEN until the native-editor decision.
+
+Loop: discovery → rewrite (worktree, ledger, external gate) → Codex review →
+device QA where shells are touched → merge → re-measure ratchets → repeat,
+until discovery's top candidate no longer clears the payoff bar.
+
+## 6. Risks / constraints
+
+- Contract incompleteness (crash/concurrency) — Workstream B before trusting
+  any further sync-adjacent rewrite; adversarial pass on every rewrite MR.
+- Two rewrites colliding (the !78×!80 GAPS skew, !81×!82 MiniSearch overlap):
+  ONE rewrite in flight at a time from here on.
+- Mac host required for iOS legs (!82 gate, iOS test target); Linux for the rest.
+- Every MR: ≥1 Codex review, merge on green under Justin's standing
+  authorization, squash=false.
+
+## 7. Status log
+
+- 2026-07-14: Campaign adopted. Plan written; inventory done. Next actions:
+  Codex reviews on !55/!57/!83; !82 rebase dispatch; Workstream B dispatch.
