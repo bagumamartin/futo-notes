@@ -45,7 +45,7 @@ adversarial passes) and Workstream C (contract-strength maintenance).
 
 | MR | What | State | Blockers |
 |---|---|---|---|
-| !79 | src/ reorganize by feature ownership | integrated + locally green | pipeline then merge; full browser 420/420 and cross-platform 30/30 green |
+| !79 | src/ reorganize by feature ownership | **MERGED** (`eba7b805`, squash=false) | complete |
 | !85 | sync organization rewrite | waiting | review only after !79 merges and main/source SHAs refresh |
 | !87 | remove shared package | draft, waiting | review only after !85 merges and main/source SHAs refresh |
 
@@ -195,3 +195,9 @@ until discovery's top candidate no longer clears the payoff bar.
   two-client cross-platform sync 30/30. Final diff check is clean. Remote branch
   remained at the reviewed SHA; next action is one push → one !79 pipeline →
   merge, with !85/!87 held idle.
+- 2026-07-14: **!79 MERGED (`eba7b805`, squash=false).** Pipeline 30768 was
+  fully green under main's validation-first rules: the validation job passed
+  before heavy work started, then both native builds, all three browser shards,
+  workspace + macOS Rust, macOS desktop smoke, dependency guard, and
+  cross-platform sync passed. No other MR pipeline ran concurrently. Refresh
+  main and the open-MR/source-SHA inventory before reviewing !85.
