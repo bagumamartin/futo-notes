@@ -39,16 +39,15 @@ adversarial passes) and Workstream C (contract-strength maintenance).
 - New sync crate: 4 files (http/store/sync/live), ~68 tests (was ~150+).
   Claim-by-rename machinery and pull-cursor persistence verifiably carried
   over; per-invariant test carry-forward NOT yet audited (Workstream B).
-- 5 open MRs — ALL to merge under this campaign, each needs ≥1 Codex review
-  (standing rule, no exceptions):
+- 3 open MRs remain — ALL to merge under this campaign, each needs ≥1 Codex
+  review (standing rule, no exceptions). Pipelines run strictly one at a time
+  because a coworker is also landing MR work:
 
 | MR | What | State | Blockers |
 |---|---|---|---|
-| !55 | gardener docs (iOS SettingsView path) | green, mergeable | Codex review only |
-| !57 | gardener docs (hr-scroll pointer) | green, mergeable | Codex review only |
-| !83 | gardener docs (orchestrator.rs pointer) | green, mergeable | Codex review only |
-| !82 | **local note engine rewrite** (futo-notes-store; 481-test ledger) | DRAFT, conflicts, pipeline red | rebase (both failures are stale-base: GAPS skew + iOS packaging predates main fixes); full gate below |
-| !79 | src/ reorganize by feature ownership | green but conflicts | rebase AFTER !82 (mechanical moves rebase cheaply over a rewrite; the reverse is painful) |
+| !79 | src/ reorganize by feature ownership | integrated + locally green | pipeline then merge; full browser 420/420 and cross-platform 30/30 green |
+| !85 | sync organization rewrite | waiting | review only after !79 merges and main/source SHAs refresh |
+| !87 | remove shared package | draft, waiting | review only after !85 merges and main/source SHAs refresh |
 
 - Retired (subsumed by rewrites, formally closed): L1-1 specta (mirrors get
   deleted by rewrites; drift registry deny-defaults new ones), L1-2b relink
@@ -187,3 +186,12 @@ until discovery's top candidate no longer clears the payoff bar.
   Rust-store rescan edge. Three stale pipelines for !79/!85/!87 were canceled
   so only one heavyweight MR used CI at a time; future MRs rebase onto the new
   main and follow its newly-landed pipeline rules sequentially.
+- 2026-07-14: **!79 integrated and reviewed locally; pipeline not started yet.**
+  The old mechanical branch was merged with post-!82 main rather than replayed
+  blindly: !82's Rust-owned local-store/search semantics were re-homed into the
+  organized `src/app` + feature layout, while retired pre-rewrite owners stayed
+  deleted. Main's new MR-pipeline rules are carried byte-for-byte. Verification:
+  `just check` green; Vitest 792 passed / 10 skipped; Playwright 420/420; real
+  two-client cross-platform sync 30/30. Final diff check is clean. Remote branch
+  remained at the reviewed SHA; next action is one push → one !79 pipeline →
+  merge, with !85/!87 held idle.
