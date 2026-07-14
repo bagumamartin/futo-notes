@@ -1,34 +1,58 @@
-# AI Codebase Layout Blueprint
+# Codebase Architecture and Layout Standard
 
 ## Purpose
 
-Use this document as the default architecture and code-organization standard
-for a new or existing application. It is written as instructions for an AI
-coding agent, but it should also be readable by human contributors.
+Place this document at a stable path inside the codebase and treat it as the
+standing architecture and code-organization standard. Every AI coding agent and
+human contributor must read and apply it before adding, changing, moving,
+renaming, or deleting code.
+
+The repository's normal task instructions, contributor guidance, or automation
+entry point should reference this document with an instruction equivalent to:
+
+> Before adding or changing code, read and follow the Codebase Architecture and
+> Layout Standard.
+
+This is a continuing development standard, not a one-time project-generation or
+immediate whole-codebase refactoring prompt.
 
 The goal is a codebase whose structure explains the system before any
 individual file is opened. A reader should be able to infer where behavior
 belongs, how data moves, which code is shared, and what a file is responsible
 for from names and placement alone.
 
-This blueprint is intentionally framework-tolerant. Adapt reserved filenames
+This standard is intentionally framework-tolerant. Adapt reserved filenames
 such as route, page, layout, controller, handler, or middleware to the framework
 in use, while preserving the ownership and dependency rules below.
 
-## Instruction Priority
+## Standing Authority and Required Use
 
-When making a change, apply guidance in this order:
+Consult this document for every code change, including small fixes, new
+features, tests, configuration changes, dependency updates, file moves, and
+deletions. Apply guidance in this order:
 
 1. The product specifications in `spec/` define what the system must do.
-2. This blueprint defines how the codebase must be organized and written.
+2. This standard defines how the codebase must be organized and written.
 3. Framework conventions define the behavior of framework-reserved files and directories.
 4. Existing code supplies implementation knowledge and behavior that may not yet be captured in `spec/`.
 
-For a new project, apply the blueprint from the first file. For a refactoring
-project, treat the blueprint as the target architecture for the entire
-codebase. Move, rename, split, combine, and rewrite existing code wherever
-needed to reach that target while preserving specified behavior. Do not keep a
-poor boundary or placement merely because the existing code uses it.
+Apply this standard to all new code and to every existing file materially
+changed by the current task. Existing code within the task's scope may be
+rewritten, moved, renamed, split, combined, or reorganized when its current
+implementation does not fit this standard. Bring the affected ownership
+boundary—such as the function, module, feature, route, or capability—into
+alignment when necessary for a clear and coherent result. Preserve specified
+behavior and supported external contracts unless the task explicitly changes
+them.
+
+This authorization applies to code within the task's scope; it is not a
+requirement or authorization to refactor unrelated parts of the codebase.
+Existing untouched code may remain until a requested change brings it into
+scope. Do not preserve a poor in-scope structure merely to minimize the diff or
+imitate an existing pattern. Restructuring beyond the affected ownership
+boundary should happen when the task requests it, when the specification
+requires it, or when it is necessary to implement the current change safely and
+clearly.
 
 ## Core Principles
 
@@ -523,9 +547,23 @@ Do not turn context into a global dumping ground. Scope providers to the smalles
 
 ## Function and Utility Design
 
-### One function, one domain action
+### One readable narrative per function
 
-A function may perform several technical steps when those steps form one named domain operation. Split it when distinct responsibilities can be named and tested independently.
+A function may coordinate several technical steps and distinct outcomes when
+they form one understandable workflow. The primary extraction criterion is
+readability: the parent function should read as a clear narrative at a
+consistent level of abstraction.
+
+Extract a block when its implementation details interrupt that narrative and a
+descriptive helper name lets the reader understand the step without decoding
+the details in place. The extracted helper does not need to be reused, publicly
+exported, or independently tested to justify its existence. A meaningful
+readability improvement is sufficient.
+
+Keep a block inline when it is already immediately understandable. Do not
+extract simple branches, assignments, or error recording merely because nearby
+complex behavior was extracted. Asymmetric extraction is often the clearest
+result: one large branch may call a helper while short branches remain inline.
 
 Good orchestration:
 
@@ -545,6 +583,21 @@ export default async function updateResourceSettings({
 ```
 
 Each helper states a meaningful step. The orchestration remains readable.
+
+### Use a functional core and imperative shell where it improves readability
+
+Separating pure policy from effectful orchestration is often useful:
+
+- A pure helper may select, filter, classify, diff, parse, or transform values.
+- An effectful helper may own one cohesive transaction such as fetching,
+  decoding, resolving, writing, and updating related state.
+- The parent function may retain iteration, dispatch, and short outcome handling
+  so the overall workflow remains visible.
+
+Treat this as a readability tool, not a mandate to maximize purity or helper
+count. Do not extract every operation from an imperative function. Extract the
+parts whose details make the surrounding workflow harder to read, and leave
+simple operations in place when their inline form is clearer.
 
 ### Use parameter objects for cohesive multi-value inputs
 
@@ -952,19 +1005,45 @@ Test through public behavior. Export private helpers only when they are cohesive
 
 ## Extraction Rules
 
-Extraction is a judgment about ownership and readability, not a line-count
-contest. A long orchestration file is a warning when it contains multiple
-independently nameable behaviors. Length alone is not the problem; mixed
-ownership is.
+Extraction is first a judgment about readability and then about ownership,
+testing, and reuse. It is not a line-count contest. The question is whether a
+descriptive helper makes the calling function easier to read without forcing
+the reader through unnecessary indirection.
+
+Read a candidate parent function as a narrative. At each step, ask:
+
+- Can the reader understand this step from the surrounding code immediately?
+- Does this block require the reader to pause and decode a dense pipeline,
+  nested condition, or multi-step transaction?
+- Would a precise helper name communicate the operation more quickly than its
+  inline implementation?
+- After extraction, does the parent remain the best place to understand the
+  overall control flow?
+
+Extract when the answers show that naming the operation reduces cognitive load.
+Keep code inline when the implementation is clearer than an extra function
+call. A long orchestration file or function is a warning when it contains
+multiple independently nameable behaviors, but length alone is not the problem.
 
 ### Extract a function when
 
 - A block has a meaningful verb-and-noun name.
-- Pure computation is mixed into side-effecting orchestration.
+- A dense filtering, mapping, classification, or diffing pipeline represents a
+  policy that is easier to understand by name.
+- Pure computation is mixed into side-effecting orchestration and separating it
+  clarifies the workflow.
+- One conditional or match branch contains a substantial multi-step operation
+  that obscures the surrounding dispatch logic.
+- A cohesive effectful transaction can be named, such as fetching the current
+  value, decoding it, resolving it, writing it, and updating related state.
 - The same behavior appears more than once.
 - A branch has enough detail to obscure the main workflow.
 - Independent error handling or testing is valuable.
 - A provider-specific operation can be hidden behind an application-oriented action.
+
+Reuse and independent testing strengthen the case for extraction but are not
+prerequisites. A private helper used once is appropriate when it materially
+improves the readability of its caller.
 
 ### Keep a function local when
 
@@ -972,6 +1051,15 @@ ownership is.
 - Moving it would force several private details into a wider scope.
 - Its name would add little beyond the code itself.
 - It is a small event handler tightly coupled to local state.
+- Its implementation is immediately understandable in the parent workflow.
+- It is a short success, failure, or fallback branch whose inline state changes
+  communicate the behavior directly.
+- Extracting it would add a function jump without reducing mental effort.
+
+Do not extract sibling branches symmetrically merely because one complex branch
+needed a helper. Evaluate every block independently. It is correct for one
+branch to call a substantial helper while adjacent simple branches remain
+inline.
 
 ### Extract a file when
 
@@ -988,10 +1076,16 @@ ownership is.
 - The new file has no clear owner.
 - Callers must pass most of their private state through a large parameter list merely to satisfy the abstraction.
 - The result forces readers to jump between modules for trivial details.
+- The only motivation is line count, stylistic symmetry, theoretical purity, or
+  the fact that extraction is technically possible.
 
-Extract logical operations into focused files, then let the module entry point
-compose them. Stop extracting when additional files would reduce locality
-without creating a clearer responsibility.
+Extract logical operations into focused helpers or files, then let the parent
+workflow or module entry point compose them. Stop extracting when additional
+indirection would reduce locality without creating a clearer responsibility.
+
+Start a one-caller extraction as a private helper in the same file. Move it to a
+separate file only when it establishes a real module boundary, has independent
+ownership, is reused, or the containing file is no longer the clearest home.
 
 ## Worked Examples
 
@@ -1234,6 +1328,79 @@ const { permissionsToAdd, permissionsToRemove } = getPermissionChanges(
 
 await updatePermissions(userId, permissionsToAdd, permissionsToRemove);
 ```
+
+#### Extract dense operations while keeping simple branches inline
+
+Consider a function that selects deletion candidates, calls a remote delete
+operation, and handles written, conflict, and error outcomes. The candidate
+selection is a dense policy, and conflict recovery is a large multi-step
+transaction. The successful-delete and error outcomes are short and already
+clear.
+
+Prefer this shape:
+
+```rust
+fn eligible_deletions(
+    missing: Vec<MissingObject>,
+    claimed: &HashSet<String>,
+    state: &ConnectedState,
+) -> Vec<DeletionCandidate> {
+    missing
+        .into_iter()
+        .filter(|object| !claimed.contains(&object.name))
+        .filter(|object| is_syncable_filename(&object.name))
+        .filter_map(|object| state.deletion_candidate(object))
+        .collect()
+}
+
+async fn apply_delete_conflict(
+    context: &mut DeleteContext<'_>,
+    candidate: &DeletionCandidate,
+) -> Result<(), DeleteError> {
+    let remote = context.fetch_current(candidate).await?;
+    let decoded = context.decode(remote).await?;
+    let target = context.resolve_target(&decoded)?;
+    context.write_target(&target, &decoded)?;
+    context.record_conflict_resolution(candidate, target);
+    Ok(())
+}
+
+async fn delete_missing_objects(
+    context: &mut DeleteContext<'_>,
+    missing: Vec<MissingObject>,
+    claimed: &HashSet<String>,
+) -> Result<(), DeleteError> {
+    let candidates = eligible_deletions(missing, claimed, context.state);
+
+    for candidate in candidates {
+        match context.delete(&candidate).await {
+            Ok(DeleteResult::Written(version)) => {
+                context.state.record_deletion(&candidate, version);
+                context.summary.deleted += 1;
+            }
+            Ok(DeleteResult::Conflict) => {
+                apply_delete_conflict(context, &candidate).await?;
+            }
+            Err(error) => context.summary.failures.push(error.into()),
+        }
+    }
+
+    Ok(())
+}
+```
+
+The two helpers are extracted for readability:
+
+- `eligible_deletions` names a dense pure selection and transformation policy.
+- `apply_delete_conflict` hides one cohesive effectful recovery transaction.
+- `delete_missing_objects` retains iteration and outcome dispatch, so it remains
+  the best place to understand the complete workflow.
+- The written and error branches remain inline because they are simple enough
+  to understand immediately.
+
+Do not extract `record_successful_delete` and `record_delete_failure` merely to
+make every match branch look symmetrical. Those helpers would replace obvious
+code with extra navigation and make the workflow less readable.
 
 ### Example 5: Name files and functions precisely
 
@@ -1779,7 +1946,7 @@ Do not split a cohesive helper solely to shorten `mod.rs`. Small private
 functions that make the orchestration easier to read may remain in the entry
 point.
 
-## Refactoring Moves, Dependencies, and Compatibility
+## Structural Changes, Dependencies, and Compatibility
 
 ### Complete every move or rename
 
@@ -1806,7 +1973,7 @@ After restructuring code, audit dependencies and compatibility scaffolding.
 
 Remove:
 
-- Imports made unused by the refactor.
+- Imports made unused by the current change.
 - Dependencies with no remaining runtime, build, development, or test consumer.
 - Internal adapters for implementations that no longer exist.
 - Deprecated aliases and migration paths that no supported consumer can use.
@@ -1834,6 +2001,10 @@ Do not enforce rigid line limits, but treat these as review prompts:
 - A utility file with unrelated verbs should be split by operation or domain.
 - A component with many unrelated state variables may contain multiple workflows.
 - A function with deeply nested branches should be flattened with guard clauses or named helpers.
+- A dense pipeline or large conditional branch that interrupts an otherwise
+  clear workflow should be considered for a descriptively named helper.
+- Several short branches beside one complex branch do not need helpers merely
+  for symmetry.
 - A props interface that mirrors an entire parent state object may indicate a poorly chosen component boundary.
 
 A long file is acceptable when it is cohesive and splitting would hide an
@@ -1841,6 +2012,10 @@ important sequence. Operational scripts and data catalogs are common examples.
 Prefer one cohesive 200-line file over five ambiguous 40-line files. Prefer a
 focused folder of related modules over ten capability files scattered across
 the source root.
+
+The same principle applies inside a function. Prefer a parent function whose
+control flow is obvious and whose complex steps have useful names. Do not pursue
+the fewest lines per function or the largest possible number of helpers.
 
 A successful layout allows a reader to:
 
@@ -1852,14 +2027,18 @@ A successful layout allows a reader to:
 
 ## AI Implementation Workflow
 
-For every requested change, follow this sequence.
+For every requested change, consult this standard again, review the sections
+relevant to the work, and follow this sequence. Do not rely on memory from a
+previous task.
 
 ### 1. Read before editing
 
 - Read the relevant files in `spec/` completely.
 - Inspect the target route or feature directory.
 - Inspect its nearest modules, components, types, capability folders, and tests.
-- Compare existing patterns with this blueprint; preserve behavior and retain only patterns that fit the target architecture.
+- Compare existing patterns with this standard. Preserve required behavior,
+  follow compliant local conventions, and do not reproduce patterns that
+  conflict with this document.
 - Inspect project configuration, framework constraints, and the current working-tree state.
 
 ### 2. State ownership
@@ -1883,9 +2062,16 @@ Before creating a file, answer:
 ### 4. Implement in readable order
 
 - Make boundary and module entry files read as orchestration.
+- Make each parent function readable as a narrative at a consistent abstraction
+  level.
 - Use guard clauses for invalid prerequisites.
 - Use descriptive intermediate values.
-- Extract named concepts, not arbitrary blocks.
+- Extract dense policies and substantial cohesive operations when their details
+  interrupt the parent workflow.
+- Keep simple success, error, and fallback handling inline when it is clearer
+  than an additional helper call.
+- Do not extract sibling branches solely for symmetry, purity, line count, or
+  helper-count consistency.
 - Add comments only under the comment standard above.
 - Keep behavior consistent across client and server boundaries.
 
@@ -1918,12 +2104,15 @@ Before finishing, confirm:
 - Names explain the code without requiring narration.
 - Comments explain intent, constraints, phases, or navigation—not syntax.
 - The implementation matches `spec/`.
-- The full declared refactoring or greenfield scope consistently follows the blueprint.
+- All code added or materially changed by the task follows this standard.
+- Necessary cleanup within the affected ownership boundary is complete.
+- Unrelated legacy code was not treated as an automatic whole-codebase refactor.
 - The result favors clarity and ownership over file-count or folder-count goals.
 
 ## Architecture Review Checklist
 
-Use this checklist when creating or reviewing a feature.
+Use this checklist for every code addition or change. Apply each item that is
+relevant to the task, even when the task is small.
 
 ### Structure
 
@@ -1962,7 +2151,15 @@ Use this checklist when creating or reviewing a feature.
 
 ### Functions and boundaries
 
-- [ ] Pure transformations are separate from side effects.
+- [ ] Pure transformations are separated from side effects when doing so makes
+  the workflow easier to read or test.
+- [ ] Parent functions read as coherent narratives at a consistent abstraction
+  level.
+- [ ] Dense policies and substantial multi-step branches use descriptive
+  helpers when their inline details would interrupt the workflow.
+- [ ] Simple branches remain inline when extraction would only add indirection.
+- [ ] Helpers were not created solely for symmetry, line count, theoretical
+  purity, or because extraction was technically possible.
 - [ ] Multi-step operations read top to bottom.
 - [ ] Required async work is awaited.
 - [ ] Inputs are validated at trust boundaries.
@@ -1992,9 +2189,12 @@ Use this checklist when creating or reviewing a feature.
 
 ## Compact Directive for an AI Agent
 
-When a shorter prompt is needed, use this directive together with the full blueprint:
+When a shorter prompt is needed, use this directive together with the full
+standard:
 
-> Organize code by feature, route, resource, or provider ownership. Keep
+> Before adding or changing code, read and follow the repository's Codebase
+> Architecture and Layout Standard. Organize code by feature, route, resource,
+> or provider ownership. Keep
 > feature-specific components, types, helpers, and tests beside their owner;
 > promote code only when independent consumers genuinely share the same
 > behavior. Group several files that implement one capability in a descriptively
@@ -2003,8 +2203,13 @@ When a shorter prompt is needed, use this directive together with the full bluep
 > folders such as `commands/` and `utils/` are optional. Make pages and API
 > handlers thin orchestrators that validate inputs, call precisely named
 > helpers, update state or map responses, and handle boundary errors. Prefer
-> functions and plain typed data over classes. Separate pure transformations
-> from side effects and group external integrations by provider and service
+> functions and plain typed data over classes. Make each function read as a
+> coherent narrative at a consistent abstraction level. Extract a dense pure
+> policy or substantial cohesive operation when its details interrupt that
+> narrative; keep simple success, error, and fallback branches inline when they
+> are already clear. Do not extract for line count, symmetry, theoretical
+> purity, or helper count. Use a functional core and imperative shell when it
+> improves readability. Group external integrations by provider and service
 > area. Prefer descriptive standalone names, while retaining established or
 > contractual abbreviations such as `sync`, `fs`, and `e2ee`. Use comments for
 > non-obvious intent, ordering constraints, polling/retry behavior, major JSX or
