@@ -5,7 +5,7 @@ import {
   refreshNotesFromStorage,
 } from '$features/notes/notes.svelte';
 import type { NoteSession } from '$features/notes/noteSession.svelte';
-import { engineNotify } from '$features/search/searchEngine';
+import { getLocalNoteStore } from '$lib/localNoteStore';
 import { updateAppState } from '$shared/state/appState';
 
 import type { SyncTrigger } from './autoSyncV2';
@@ -77,7 +77,6 @@ export function createSyncCompletionReconciler(options: SyncCompletionOptions) {
       writeSuppressor.recordSyncWrite(`${rename.fromId}.md`);
       writeSuppressor.recordSyncWrite(`${rename.toId}.md`);
       writeSuppressor.recordRemoteRename(rename.fromId, rename.toId);
-      void engineNotify('rename', `${rename.toId}.md`, `${rename.fromId}.md`);
     }
   }
 
@@ -88,8 +87,9 @@ export function createSyncCompletionReconciler(options: SyncCompletionOptions) {
       summary.renamed.length > 0;
     if (!hasPeerNoteChanges) return;
 
-    for (const id of summary.peerUpdatedIds) void engineNotify('change', `${id}.md`);
-    for (const id of summary.peerDeletedIds) void engineNotify('unlink', `${id}.md`);
+    // Sync writes bypass LocalNoteStore mutation methods, so reconcile its
+    // Rust-owned index once for the complete peer batch.
+    void getLocalNoteStore().then((store) => store.rescan());
     setTimeout(() => void externalChanges.runRescan(), 50);
   }
 

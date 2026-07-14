@@ -11,7 +11,6 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('$lib/platform', () => ({ isTauri: true }));
-vi.mock('$features/search/searchEngine', () => ({ engineNotify: vi.fn() }));
 vi.mock('$lib/platform/tauri', () => ({
   onFileChange: mocks.onFileChange,
   onMenuAction: mocks.onMenuAction,

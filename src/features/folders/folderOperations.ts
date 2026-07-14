@@ -1,4 +1,4 @@
-import { getFS } from '$lib/platform';
+import { getLocalNoteStore, type LocalNoteRename } from '$lib/localNoteStore';
 import {
   hasCaseInsensitiveSiblingCollision,
   isValidFolderName,
@@ -56,7 +56,7 @@ export async function createFolder(
 
   const path = parentPath ? `${parentPath}/${name}` : name;
   try {
-    await getFS().createFolder?.(path);
+    await (await getLocalNoteStore()).createFolder(path);
     openFolderAndAncestors(path);
     return { ok: true, path };
   } catch (cause) {
@@ -89,7 +89,9 @@ export async function renameOrMoveFolder(
   }
 
   try {
-    await getFS().renameFolder?.(fromPath, toPath);
+    const mutation = await (await getLocalNoteStore()).renameFolder(fromPath, toPath);
+    const { _applyLocalMutation } = await import('$features/notes/notes.svelte');
+    _applyLocalMutation(mutation);
     rebaseOpenFolders(fromPath, toPath);
     rebaseEmptyFolders(fromPath, toPath);
     return { ok: true };
@@ -98,12 +100,16 @@ export async function renameOrMoveFolder(
   }
 }
 
-export async function deleteFolder(path: string): Promise<{ ok: boolean; error?: string }> {
+export async function deleteFolder(
+  path: string,
+): Promise<{ ok: boolean; error?: string; renames?: LocalNoteRename[] }> {
   try {
-    await getFS().deleteFolder?.(path);
+    const mutation = await (await getLocalNoteStore()).deleteFolder(path);
+    const { _applyLocalMutation } = await import('$features/notes/notes.svelte');
+    _applyLocalMutation(mutation);
     removeOpenFolderTree(path);
     removeEmptyFolderTree(path);
-    return { ok: true };
+    return { ok: true, renames: mutation.renamed };
   } catch (cause) {
     return { ok: false, error: folderOperationError(cause, 'Failed to delete folder') };
   }

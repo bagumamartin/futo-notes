@@ -106,46 +106,22 @@ export async function confirmDeleteSidebarFolder(
     return;
   }
 
-  const parent = path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
   const prefix = `${path}/`;
-  const noteIds = getAllNotes()
-    .filter((note) => note.id.startsWith(prefix))
-    .map((note) => note.id);
-  const movedNotes = new Map<string, string>();
-  let failedCount = 0;
-
-  for (const id of noteIds) {
-    const tail = id.slice(prefix.length);
-    const target = parent ? `${parent}/${tail}` : tail;
-    try {
-      movedNotes.set(id, (await moveNote(id, target)).id);
-    } catch {
-      failedCount += 1;
-    }
-  }
-  // CRITICAL: never remove the folder while even one contained note failed
-  // to move. Desktop trash and native hard-delete would both take that note
-  // with the folder, causing silent data loss.
-  if (failedCount > 0) {
-    await refreshSidebarFolders();
-    showGlobalToast(
-      `Folder NOT deleted — ${failedCount} note${failedCount === 1 ? '' : 's'} could not move`,
-    );
-    return;
-  }
-
+  // The shared store plans collisions, moves every note with rollback on
+  // failure, rewrites backlinks, then removes the remaining folder tree.
   const result = await deleteFolder(path);
   if (!result.ok) {
     showGlobalToast(result.error ?? 'Failed to delete folder');
     return;
   }
   await refreshSidebarFolders();
+  const movedNotes = new Map(result.renames?.map((rename) => [rename.from, rename.to]) ?? []);
 
   const activeId = options.getActiveNoteId();
   if (activeId && activeId !== 'new' && activeId.startsWith(prefix)) {
     options.onSelect(movedNotes.get(activeId) ?? '__home__');
   }
-  const movedCount = movedNotes.size;
+  const movedCount = result.renames?.length ?? 0;
   showGlobalToast(
     movedCount > 0
       ? `Folder deleted; moved ${movedCount} note${movedCount === 1 ? '' : 's'}`

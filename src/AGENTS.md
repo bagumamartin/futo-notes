@@ -9,9 +9,9 @@ From the monorepo root, prefer `just build`, `just tauri-dev`, `just test-unit`,
 - **`app/`** owns application composition, routing, bootstrap, and native-shell wiring. `App.svelte` and `main.ts` are thin framework entry points.
 - **`features/`** owns complete capabilities. Components, reactive state, boundary shims, and tests stay with the feature that changes them.
 - **`features/editor/`** owns the CodeMirror editor, live preview, toolbar behavior, links, images, and editor UX extensions.
-- **`features/notes/`** owns reactive note state. `notes.svelte.ts` holds `notesCache`, the single UI source of truth, and wraps canonical Rust note operations.
+- **`features/notes/`** owns reactive note projection state. `notes.svelte.ts` holds `notesCache`, applies committed `LocalNoteMutation` results, and never predicts collision, relink, migration, or search behavior.
 - **`features/sync/`** owns the E2EE client, sync lifecycle, watcher batching, write suppression, and external-change coordination.
-- **`features/search/`** owns the Rust search shim and metadata-only warm-up search.
+- **`features/search/`** owns search presentation. The Rust local-note store owns the sole BM25 lifecycle.
 - **`features/images/`** owns image-file listing, deletion, and renderable vault URLs; sidebar and editor consume that boundary.
 - **`lib/platform/`** is the platform boundary. Components and features use `PlatformFS`; native command details stay in the Tauri adapter.
 - **`shared/`** contains small, genuinely cross-feature contracts and named capabilities for async work, dialogs, DOM behavior, media rules, notifications, persisted state, and time formatting.
@@ -29,7 +29,7 @@ From the monorepo root, prefer `just build`, `just tauri-dev`, `just test-unit`,
 - **Adding markdown elements**: Put traversal in `features/editor/live-preview/buildLiveMarkdownDecorations.ts`, element-specific processing in the matching `live-preview/*Decorations.ts` module, and styling in the matching `styles/markdown-*.css` capability file. Keep `liveMarkdownTransform.ts` and `styles/markdown.css` as public facades. Test with `tests/gfm-test-note.md`.
 - **Theme tokens**: `src/styles/theme.css` → `@theme` block (primary, text, border, surface, muted, bg).
 - **Platform-specific behavior**: Implement in `PlatformFS` interface, never branch on platform in components.
-- **Search**: Full-text search is owned solely by the shared Rust `futo-notes-search` engine (Tantivy BM25, reached via `search_query`/`search_status`/`search_rebuild`/`search_notify`). During its brief startup reconcile, `features/search/noteSearch.ts` may filter the already-loaded note metadata; it must not build, persist, or maintain a second body index in JavaScript. Synchronous wikilink completion filters note IDs from `notesCache`.
+- **Search**: Full-text search is owned solely by the shared Rust local-note store. UI code consumes ranked note IDs and must not build, persist, or maintain a second body index in JavaScript. Synchronous wikilink completion filters note IDs from `notesCache`.
 
 ## Tauri MCP Shortcuts
 

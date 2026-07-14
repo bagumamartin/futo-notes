@@ -1,87 +1,136 @@
 import type { NotePreview } from '$shared/types/note';
+import type { SearchResultItem } from '$shared/types/search';
 import {
-  writeNote,
-  deleteNoteFileToTrash,
-  deleteAllContent,
-  createNoteFile,
-  moveNoteFile,
-} from './noteFiles';
-import { getFS, getPlatformFS } from '$lib/platform';
-import { idLeaf } from '$lib/platform/pathSafety';
-import { makePreview, noteTags, convertTxtToMd } from './notesIndex';
-import { engineNotify } from '$features/search/searchEngine';
-import { rewriteWikilinksForRename as rewriteWikilinkReferences } from './rewriteWikilinksForRename';
-import { refreshEmptyFolders } from '$features/folders/emptyFolders.svelte';
-import { writeSuppressor } from '$lib/platform/writeSuppression';
+  currentLocalNoteStore,
+  getLocalNoteStore,
+  type LocalNoteMetadata,
+  type LocalNoteMutation,
+  type LocalNoteSnapshot,
+} from '$lib/localNoteStore';
+import { pauseSyncV2, resumeSyncV2, waitForSyncIdleV2 } from '$features/sync/autoSyncV2';
+import { disconnectE2ee, stopLiveSync } from '$features/sync/syncServiceE2ee';
+import { setFolderSnapshot } from '$features/folders/emptyFolders.svelte';
 
 let notesCache = $state<NotePreview[]>([]);
 let initialized = false;
 let notesReadyResolve: (() => void) | null = null;
-const notesReadyPromise: Promise<void> = new Promise((resolve) => {
+const notesReadyPromise = new Promise<void>((resolve) => {
   notesReadyResolve = resolve;
 });
+let searchReady: Promise<void> | null = null;
+
+/** Upper bound on how long a search waits for the index to become ready before
+ * degrading to whatever the store returns (empty until ready). Prevents a
+ * never-ready engine from hanging every search forever (A4). */
+let searchReadyTimeoutMs = 4000;
+
+/** Test seam: shorten the bounded search-readiness wait. */
+export function _setSearchReadyTimeoutForTest(ms: number): void {
+  searchReadyTimeoutMs = ms;
+}
+
+const sortedNotes = $derived.by(() =>
+  [...notesCache].sort(
+    (left, right) =>
+      right.modificationTime - left.modificationTime || left.id.localeCompare(right.id),
+  ),
+);
+
+function preview(note: LocalNoteMetadata): NotePreview {
+  return {
+    id: note.id,
+    title: note.title,
+    preview: note.preview,
+    modificationTime: note.modifiedMs,
+    tags: note.tags,
+  };
+}
+
+function replaceFromSnapshot(snapshot: LocalNoteSnapshot): void {
+  notesCache = snapshot.notes.map(preview);
+  setFolderSnapshot(snapshot.folders, notesCache);
+}
+
+/** The only cache mutation seam. Rust has already committed the complete
+ * vault operation and returns every affected note, including backlink edits. */
+export function _applyLocalMutation(mutation: LocalNoteMutation): void {
+  const removed = new Set(mutation.removed);
+  const next = new Map(
+    notesCache.filter((note) => !removed.has(note.id)).map((note) => [note.id, note]),
+  );
+  for (const metadata of mutation.upserted) next.set(metadata.id, preview(metadata));
+  notesCache = [...next.values()];
+  for (const warning of mutation.warnings) console.warn(`[local-notes] ${warning}`);
+}
+
+function finalId(mutation: LocalNoteMutation, fallback: string): string {
+  return (
+    mutation.renamed[mutation.renamed.length - 1]?.to ??
+    mutation.upserted[mutation.upserted.length - 1]?.id ??
+    fallback
+  );
+}
+
+function mtimeFor(mutation: LocalNoteMutation, id: string): number {
+  return mutation.upserted.find((note) => note.id === id)?.modifiedMs ?? Date.now();
+}
 
 export function whenNotesReady(): Promise<void> {
   return notesReadyPromise;
 }
 
-const sortedNotes = $derived.by(() =>
-  [...notesCache].sort(
-    (a, b) => b.modificationTime - a.modificationTime || a.id.localeCompare(b.id),
-  ),
-);
+export function whenSearchIndexReady(): Promise<void> {
+  return searchReady ?? Promise.resolve();
+}
+
+export async function initNotes(onStep?: (label: string) => void): Promise<void> {
+  if (initialized) return;
+  onStep?.('initNotes: local store');
+  const store = await getLocalNoteStore();
+  onStep?.('initNotes: bootstrap');
+  const bootstrap = await store.bootstrap();
+  replaceFromSnapshot(bootstrap.snapshot);
+  for (const warning of bootstrap.warnings) console.warn(`[local-notes] ${warning}`);
+
+  // Index reconciliation remains background work. A user search can await this
+  // promise, but initial list rendering never does.
+  searchReady = waitUntilSearchReady(store);
+  initialized = true;
+  notesReadyResolve?.();
+  notesReadyResolve = null;
+  onStep?.('initNotes: done');
+}
+
+async function waitUntilSearchReady(
+  store: Awaited<ReturnType<typeof getLocalNoteStore>>,
+): Promise<void> {
+  const deadline = Date.now() + searchReadyTimeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      if ((await store.searchStatus()).keyword.ready) return;
+    } catch (err) {
+      // A transient status-probe rejection must NOT poison this shared promise
+      // (every search awaits it) — log and keep polling until the deadline.
+      console.warn('[local-notes] search status probe failed:', err);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  // Deadline hit without readiness: degrade. store.search returns empty until
+  // the index opens (it self-heals via the retry cooldown), so a never-ready
+  // engine can never hang search.
+}
+
+/** Test/embed seam: no disk or search side effects. */
+export function setNotesUniverse(previews: NotePreview[]): void {
+  notesCache = previews;
+}
 
 export function _injectTestNote(id: string, title: string): void {
   notesCache.push({ id, title, preview: '', modificationTime: Date.now(), tags: [] });
 }
 
-export function setNotesUniverse(previews: NotePreview[]): void {
-  notesCache = previews;
-}
-
 export function noteTitleFromId(id: string): string {
-  return idLeaf(id);
-}
-
-export async function initNotes(onStep?: (label: string) => void): Promise<void> {
-  if (initialized) return;
-
-  onStep?.('initNotes: getPlatformFS');
-  const fs = await getPlatformFS();
-
-  onStep?.('initNotes: convertTxtToMd');
-  await convertTxtToMd(fs).catch((err) => console.warn('.txt migration failed:', err));
-
-  onStep?.('initNotes: seedIfEmpty');
-  await fs.seedIfEmpty().catch((err) => console.warn('Welcome-note seed failed:', err));
-
-  onStep?.('initNotes: notes_scan');
-  const previews = await fs.scanNotes();
-  notesCache = previews;
-
-  void refreshEmptyFolders(previews).catch((err) => {
-    console.warn('Empty-folder refresh failed:', err);
-  });
-
-  onStep?.('initNotes: done');
-  initialized = true;
-  notesReadyResolve?.();
-  notesReadyResolve = null;
-}
-
-export async function refreshNotesFromStorage(): Promise<void> {
-  const previews = await getFS().scanNotes();
-  notesCache = previews;
-  void refreshEmptyFolders(previews).catch((err) => {
-    console.warn('Empty-folder refresh failed:', err);
-  });
-}
-
-export async function refreshNotesAfterSync(
-  _updatedIds: string[],
-  _deletedIds: string[],
-): Promise<void> {
-  await refreshNotesFromStorage();
+  return id.slice(id.lastIndexOf('/') + 1);
 }
 
 export function getAllNotes(): NotePreview[] {
@@ -89,30 +138,26 @@ export function getAllNotes(): NotePreview[] {
 }
 
 export function getNoteById(id: string): NotePreview | undefined {
-  return notesCache.find((n) => n.id === id);
+  return notesCache.find((note) => note.id === id);
+}
+
+export async function readNote(id: string): Promise<string> {
+  return (await getLocalNoteStore()).read(id);
+}
+
+export async function noteExists(id: string): Promise<boolean> {
+  return (await getLocalNoteStore()).exists(id);
 }
 
 export async function createNote(
   id: string,
   content: string,
 ): Promise<{ id: string; mtime: number }> {
-  const slash = id.lastIndexOf('/');
-  const folder = slash === -1 ? '' : id.slice(0, slash);
-  const title = slash === -1 ? id : id.slice(slash + 1);
-  const created = await createNoteFile(folder, title, content);
-  id = created.id;
-  const mtime = created.mtime;
-
-  const note: NotePreview = {
-    id,
-    title: noteTitleFromId(id),
-    preview: makePreview(content),
-    modificationTime: mtime,
-    tags: noteTags(content),
-  };
-  notesCache.push(note);
-
-  return { id, mtime };
+  const store = await getLocalNoteStore();
+  const mutation = await store.save(null, id, content);
+  _applyLocalMutation(mutation);
+  const createdId = finalId(mutation, id);
+  return { id: createdId, mtime: mtimeFor(mutation, createdId) };
 }
 
 export async function updateNote(
@@ -122,53 +167,11 @@ export async function updateNote(
   originalId?: string,
   overrideMtime?: number,
 ): Promise<{ id: string; mtime: number }> {
-  let finalId: string;
-  let mtime: number;
-
-  if (!originalId) {
-    const slash = id.lastIndexOf('/');
-    const folder = slash === -1 ? '' : id.slice(0, slash);
-    const title = slash === -1 ? id : id.slice(slash + 1);
-    const created = await createNoteFile(folder, title, content);
-    finalId = created.id;
-    mtime = created.mtime;
-  } else if (originalId !== id) {
-    // Persist the current body to the existing id before the atomic rename.
-    // A failed write therefore leaves the note intact at its original path.
-    mtime = await writeNote(originalId, content, overrideMtime);
-    finalId = await moveNoteFile(originalId, id);
-    void engineNotify('change', `${finalId}.md`);
-    await rewriteWikilinksForRename(originalId, finalId);
-  } else {
-    finalId = id;
-    mtime = await writeNote(finalId, content, overrideMtime);
-  }
-
-  const preview: NotePreview = {
-    id: finalId,
-    title: noteTitleFromId(finalId),
-    preview: makePreview(content),
-    modificationTime: mtime,
-    tags: noteTags(content),
-  };
-  let idx = notesCache.findIndex((n) => n.id === (originalId ?? finalId));
-  if (idx < 0 && originalId) idx = notesCache.findIndex((n) => n.id === finalId);
-  if (idx >= 0) notesCache[idx] = preview;
-  else notesCache.push(preview);
-
-  return { id: finalId, mtime };
-}
-
-export async function rewriteWikilinksForRename(oldId: string, newId: string): Promise<void> {
-  await rewriteWikilinkReferences({
-    oldId,
-    newId,
-    notes: notesCache.slice(),
-    replacePreview: (currentId, preview) => {
-      const index = notesCache.findIndex((note) => note.id === currentId);
-      if (index >= 0) notesCache[index] = preview;
-    },
-  });
+  const store = await getLocalNoteStore();
+  const mutation = await store.save(originalId ?? null, id, content, overrideMtime);
+  _applyLocalMutation(mutation);
+  const savedId = finalId(mutation, id);
+  return { id: savedId, mtime: mtimeFor(mutation, savedId) };
 }
 
 export async function moveNote(
@@ -176,115 +179,78 @@ export async function moveNote(
   toId: string,
 ): Promise<{ id: string; mtime: number }> {
   if (fromId === toId) {
-    const note = notesCache.find((n) => n.id === fromId);
-    return { id: fromId, mtime: note?.modificationTime ?? Date.now() };
+    return {
+      id: fromId,
+      mtime: getNoteById(fromId)?.modificationTime ?? Date.now(),
+    };
   }
-  const idx = notesCache.findIndex((n) => n.id === fromId);
-  const prev = idx >= 0 ? notesCache[idx] : null;
-  if (prev) {
-    notesCache[idx] = { ...prev, id: toId, title: noteTitleFromId(toId) };
-  }
-  try {
-    const finalId = await moveNoteFile(fromId, toId);
-    if (finalId !== toId && prev) {
-      notesCache[idx] = { ...notesCache[idx], id: finalId, title: noteTitleFromId(finalId) };
-    }
-    const mtime = prev?.modificationTime ?? Date.now();
-    await rewriteWikilinksForRename(fromId, finalId);
-    return { id: finalId, mtime };
-  } catch (err) {
-    if (prev && idx >= 0) notesCache[idx] = prev;
-    throw err;
-  }
+  const mutation = await (await getLocalNoteStore()).move(fromId, toId);
+  _applyLocalMutation(mutation);
+  const id = finalId(mutation, toId);
+  return { id, mtime: mtimeFor(mutation, id) };
 }
 
 export async function moveNotesUnderPrefix(fromPrefix: string, toPrefix: string): Promise<void> {
   if (fromPrefix === toPrefix) return;
-  const fs = getFS();
-  const pairs: Array<[string, string]> = [];
-  for (const note of notesCache) {
-    if (note.id === fromPrefix || note.id.startsWith(`${fromPrefix}/`)) {
-      const tail = note.id === fromPrefix ? '' : note.id.slice(fromPrefix.length + 1);
-      const newId = tail ? `${toPrefix}/${tail}` : toPrefix;
-      pairs.push([note.id, newId]);
-    }
-  }
-  for (const [oldId, newId] of pairs) {
-    writeSuppressor.recordWrite(`${oldId}.md`);
-    writeSuppressor.recordWrite(`${newId}.md`);
-  }
-  if (fs.renameFolder) {
-    try {
-      await fs.renameFolder(fromPrefix, toPrefix);
-    } catch (err) {
-      const msg = (err as Error).message ?? '';
-      if (!/does not exist/i.test(msg)) {
-        console.warn(`[moveNotesUnderPrefix] renameFolder failed: ${msg}`);
-      }
-    }
-  }
-  await refreshNotesFromStorage();
-  for (const [oldId, newId] of pairs) {
-    await rewriteWikilinksForRename(oldId, newId);
-  }
+  const mutation = await (await getLocalNoteStore()).renameFolder(fromPrefix, toPrefix);
+  _applyLocalMutation(mutation);
+  const snapshot = await currentLocalNoteStore().snapshot();
+  setFolderSnapshot(snapshot.folders, notesCache);
 }
 
 export async function deleteNote(id: string): Promise<void> {
-  await deleteNoteFileToTrash(id);
-  notesCache = notesCache.filter((n) => n.id !== id);
+  const mutation = await (await getLocalNoteStore()).delete(id);
+  _applyLocalMutation(mutation);
 }
 
-export async function deleteAllNotesFromVault(): Promise<void> {
-  await deleteAllContent();
-  notesCache = [];
+export async function refreshNotesFromStorage(): Promise<void> {
+  const snapshot = await (await getLocalNoteStore()).snapshot();
+  replaceFromSnapshot(snapshot);
+}
+
+export async function refreshNotesAfterSync(
+  _updatedIds: string[],
+  _deletedIds: string[],
+): Promise<void> {
+  await refreshNotesFromStorage();
+  await currentLocalNoteStore().rescan();
 }
 
 export async function handleExternalFileChange(filename: string): Promise<NotePreview | null> {
+  await refreshNotesFromStorage();
   const id = filename.replace(/\\/g, '/').replace(/\.md$/, '');
-  if (!id) return null;
+  return getNoteById(id) ?? null;
+}
 
+export async function deleteAllNotes(): Promise<void> {
+  pauseSyncV2();
   try {
-    const fs = getFS();
-    const exists = await fs.noteExists(id);
-    if (!exists) {
-      const had = notesCache.some((n) => n.id === id);
-      if (had) {
-        notesCache = notesCache.filter((n) => n.id !== id);
-      }
-      return null;
-    }
-
-    const body = await fs.readNote(id);
-    const mtime = await mtimeForId(fs, id);
-    const preview: NotePreview = {
-      id,
-      title: noteTitleFromId(id),
-      preview: makePreview(body),
-      modificationTime: mtime,
-      tags: noteTags(body),
-    };
-    const idx = notesCache.findIndex((n) => n.id === id);
-    if (idx >= 0) notesCache[idx] = preview;
-    else notesCache.push(preview);
-    return preview;
-  } catch (err) {
-    console.warn(`[note-change] incremental update for "${id}" failed; full rescan:`, err);
-    await refreshNotesFromStorage();
-    return getNoteById(id) ?? null;
+    await stopLiveSync();
+    await waitForSyncIdleV2();
+    await disconnectE2ee();
+    await (await getLocalNoteStore()).reset();
+    notesCache = [];
+    setFolderSnapshot([], []);
+    searchReady = Promise.resolve();
+  } finally {
+    resumeSyncV2();
   }
 }
 
-async function mtimeForId(fs: ReturnType<typeof getFS>, id: string): Promise<number> {
-  try {
-    const files = await fs.listNoteFiles();
-    const target = `${id}.md`;
-    for (const f of files) {
-      if (f.name.replace(/\\/g, '/') === target) return f.mtime;
-    }
-  } catch {
-    /* Intentionally ignored: the operation is best-effort. */
+export async function search(query: string): Promise<SearchResultItem[]> {
+  if (!query.trim()) {
+    return getAllNotes().map((note) => ({ note, snippet: null }));
   }
-  return getNoteById(id)?.modificationTime ?? Date.now();
+  // Never let a rejected readiness promise throw out of search — degrade to the
+  // store query, which returns empty gracefully when the index isn't ready (A4).
+  if (searchReady) await searchReady.catch(() => {});
+  const hits = await currentLocalNoteStore().search(query);
+  const byId = new Map(notesCache.map((note) => [note.id, note]));
+  return hits.flatMap((hit) => {
+    const note = byId.get(hit.noteId);
+    if (!note) return [];
+    return [{ note, snippet: note.preview || null }];
+  });
 }
 
-export { readNote, noteExists } from './noteFiles';
+export const searchKeyword = search;

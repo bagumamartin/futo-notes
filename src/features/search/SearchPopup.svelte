@@ -1,36 +1,36 @@
 <script lang="ts">
   import type { SearchResultItem } from '$shared/types/search';
-  import type { NotePreview } from '$shared/types/note';
+  import { search } from '$features/notes/notes.svelte';
   import { shouldPreventScrollChaining } from '$shared/dom/shouldPreventScrollChaining';
-  import { searchNotePreviews } from './noteSearch';
-  import SearchResults from './SearchResults.svelte';
-  import './searchPopup.css';
 
   interface Props {
-    notes: NotePreview[];
     onclose: () => void;
     onselect: (id: string, event?: MouseEvent) => void;
   }
 
-  let { notes, onclose, onselect }: Props = $props();
+  let { onclose, onselect }: Props = $props();
 
   let query = $state('');
   let overlayEl: HTMLDivElement | undefined = $state(undefined);
   let inputEl: HTMLInputElement | undefined = $state(undefined);
   let selectedIndex = $state(-1);
+  let resultEls: HTMLElement[] = $state([]);
   let lastTouchY = 0;
 
   let results: SearchResultItem[] = $state([]);
 
   let keywordRequestId = 0;
 
+  // Debounced keyword search through the Rust-owned local-note store.
   $effect(() => {
     const q = query;
     const requestId = ++keywordRequestId;
 
     if (!q.trim()) {
-      searchNotePreviews('', notes)
+      search('')
         .then((r) => {
+          // Empty query shows the 8 most-recent notes (search.md), not the
+          // whole vault — search('') returns all notes most-recent-first.
           if (requestId === keywordRequestId) results = r.slice(0, 8);
         })
         .catch(() => {
@@ -40,7 +40,7 @@
     }
 
     const timer = setTimeout(() => {
-      searchNotePreviews(q, notes)
+      search(q)
         .then((r) => {
           if (requestId === keywordRequestId && q === query) results = r;
         })
@@ -52,9 +52,17 @@
     return () => clearTimeout(timer);
   });
 
+  // Reset selection when results change
   $effect(() => {
     results; // track
     selectedIndex = -1;
+  });
+
+  // Scroll selected item into view
+  $effect(() => {
+    if (selectedIndex >= 0 && resultEls[selectedIndex]) {
+      resultEls[selectedIndex].scrollIntoView({ block: 'nearest' });
+    }
   });
 
   function handleKeydown(event: KeyboardEvent): void {
@@ -202,12 +210,197 @@
       {/if}
     </div>
 
-    <SearchResults
-      {query}
-      {results}
-      {selectedIndex}
-      {onselect}
-      onhover={(index) => (selectedIndex = index)}
-    />
+    <div class="search-results">
+      {#each results as result, i (result.note.id)}
+        <button
+          class="search-result-item"
+          class:selected={i === selectedIndex}
+          bind:this={resultEls[i]}
+          onclick={(e) => onselect(result.note.id, e)}
+          onauxclick={(e) => {
+            if (e.button === 1) {
+              e.preventDefault();
+              onselect(result.note.id, e);
+            }
+          }}
+          onpointerenter={() => {
+            selectedIndex = i;
+          }}
+        >
+          <div class="search-result-title">
+            <span class="search-result-leaf">{result.note.title.split('/').pop()}</span>
+            {#if result.note.id.includes('/')}
+              {@const parent = result.note.id.split('/').slice(-2, -1)[0]}
+              <span class="search-result-folder-badge" data-testid="folder-badge">{parent}</span>
+            {/if}
+          </div>
+          {#if result.snippet && result.snippet.length > 0}
+            <div class="search-result-preview">{result.snippet}</div>
+          {:else if result.note.preview}
+            <div class="search-result-preview">{result.note.preview}</div>
+          {/if}
+        </button>
+      {:else}
+        {#if query}
+          <div class="search-empty">No notes found</div>
+        {/if}
+      {/each}
+    </div>
   </div>
 </div>
+
+<style>
+  .search-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(var(--ink-rgb), 0.35);
+    z-index: 200;
+    display: flex;
+    align-items: flex-start;
+    justify-content: center;
+    padding-top: max(60px, calc(40px + env(safe-area-inset-top)));
+  }
+
+  .search-panel {
+    background: var(--color-bg);
+    border-radius: 16px;
+    width: min(480px, calc(100vw - 32px));
+    max-height: 80vh;
+    box-shadow:
+      0 16px 48px rgba(var(--ink-rgb), 0.2),
+      0 0 0 1px rgba(var(--ink-rgb), 0.05);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .search-input-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 14px 16px;
+    border-bottom: 1px solid var(--color-border);
+    flex-shrink: 0;
+  }
+
+  .search-icon {
+    color: var(--color-muted);
+    flex-shrink: 0;
+  }
+
+  .search-input {
+    flex: 1;
+    border: none;
+    background: transparent;
+    font-size: 16px;
+    font-family: inherit;
+    color: var(--color-text);
+    outline: none;
+  }
+
+  .search-input::placeholder {
+    color: var(--color-muted);
+  }
+
+  .search-clear {
+    width: 32px;
+    height: 32px;
+    border: none;
+    background: transparent;
+    color: var(--color-muted);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    flex-shrink: 0;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .search-clear:active {
+    background: rgba(var(--ink-rgb), 0.06);
+  }
+
+  .search-results {
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    /* iOS WKWebView: when the list has nothing (or little) to scroll
+       and the keyboard is up, a touchmove here would otherwise pan the
+       visual viewport and drag the whole app behind the popup. */
+    overscroll-behavior: contain;
+    touch-action: pan-y;
+  }
+
+  .search-result-item {
+    width: 100%;
+    padding: 12px 16px;
+    border: none;
+    border-bottom: 1px solid var(--color-border);
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    font-family: inherit;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .search-result-item:active {
+    background: rgba(var(--ink-rgb), 0.04);
+  }
+
+  .search-result-item.selected {
+    background: rgba(var(--primary-rgb), 0.08);
+  }
+
+  .search-result-item:last-child {
+    border-bottom: none;
+  }
+
+  .search-result-title {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--color-text);
+    line-height: 1.3;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .search-result-leaf {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /** Folder-membership badge — shows the immediate parent folder of a
+   *  note returned by search. Per spec §UI/Search the older "outside
+   *  the main vault" wording is gone; this is now a flat badge that
+   *  applies to any note inside any folder. */
+  .search-result-folder-badge {
+    font-size: 10px;
+    font-weight: 600;
+    padding: 1px 6px;
+    border-radius: 3px;
+    line-height: 1.2;
+    flex-shrink: 0;
+    background: color-mix(in srgb, var(--color-muted, #888) 15%, transparent);
+    color: var(--color-muted, #555);
+    text-transform: none;
+  }
+
+  .search-result-preview {
+    font-size: 13px;
+    color: var(--color-muted);
+    line-height: 1.3;
+    margin-top: 2px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .search-empty {
+    padding: 24px 16px;
+    text-align: center;
+    color: var(--color-muted);
+    font-size: 14px;
+  }
+</style>

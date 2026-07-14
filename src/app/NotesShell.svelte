@@ -467,7 +467,6 @@
 
 {#if searchOpen && SearchPopup}
   <SearchPopup
-    {notes}
     onclose={() => {
       searchOpen = false;
     }}

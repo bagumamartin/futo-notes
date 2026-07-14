@@ -5,7 +5,6 @@
     "src/app/startNativeShell.ts",
     "src/features/editor/imagePaste.ts",
     "src/features/editor/openUrl.ts",
-    "src/features/search/searchEngine.ts",
     "src/features/settings/SettingsScreen.svelte",
     "src/features/sync/autoSyncV2.ts",
     "src/features/sync/syncManager.svelte.ts",

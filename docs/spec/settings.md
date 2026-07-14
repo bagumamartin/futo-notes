@@ -84,4 +84,4 @@ SettingsScreen.kt *(Android)*, SettingsView.swift *(iOS)*
   wiped, so a racing sync cannot push the wipe or resurrect files. The native
   shells implement the same contract (see "Native shells" above). →
   SettingsScreen.svelte (`confirmDialog`), app/resetAllNotes.ts `resetAllNotes`,
-  notes.svelte.ts `deleteAllNotesFromVault`
+  notes.svelte.ts `deleteAllNotes`

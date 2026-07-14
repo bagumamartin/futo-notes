@@ -1,4 +1,3 @@
-import { engineNotify } from '$features/search/searchEngine';
 import { isTauri } from '$lib/platform';
 import type { FileChangeEvent } from '$lib/platform';
 
@@ -28,7 +27,6 @@ export function startNativeShell(options: NativeShellOptions): () => void {
       }),
       onFileChange((event) => {
         options.enqueueFileChange(event);
-        void engineNotify(event.type, event.filename, event.from);
       }),
     ].forEach(registerCleanup);
   });

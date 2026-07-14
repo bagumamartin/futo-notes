@@ -2,11 +2,10 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mount, unmount, flushSync } from 'svelte';
 import FolderTreeView from './FolderTreeView.svelte';
-import { refreshEmptyFolders } from './emptyFolders.svelte';
+import { setFolderSnapshot } from './emptyFolders.svelte';
 import { setFolderOpen } from './folderExpansion.svelte';
 import type { NotePreview } from '$shared/types/note';
 
-const fsState = vi.hoisted(() => ({ folders: [] as { path: string }[] }));
 const platformState = vi.hoisted(() => ({ isLinux: false }));
 vi.mock('$lib/platform', async (importOriginal) => {
   const mod = await importOriginal<typeof import('$lib/platform')>();
@@ -15,7 +14,6 @@ vi.mock('$lib/platform', async (importOriginal) => {
     get isLinux() {
       return platformState.isLinux;
     },
-    getFS: () => ({ listFolders: async () => fsState.folders }),
   };
 });
 
@@ -48,13 +46,11 @@ describe('FolderTreeView per-folder empty state', () => {
     }
     target.remove();
     setFolderOpen('Empty', false);
-    fsState.folders = [];
-    await refreshEmptyFolders([]);
+    setFolderSnapshot([], []);
   });
 
   it('shows "Nothing here yet" inside an expanded empty folder', async () => {
-    fsState.folders = [{ path: 'Empty' }];
-    await refreshEmptyFolders([]);
+    setFolderSnapshot(['Empty'], []);
     setFolderOpen('Empty', true);
 
     app = mount(FolderTreeView, { target, props: { items: [] } });
@@ -67,8 +63,7 @@ describe('FolderTreeView per-folder empty state', () => {
   });
 
   it('hides the placeholder when the folder is collapsed', async () => {
-    fsState.folders = [{ path: 'Empty' }];
-    await refreshEmptyFolders([]);
+    setFolderSnapshot(['Empty'], []);
     setFolderOpen('Empty', false);
 
     app = mount(FolderTreeView, { target, props: { items: [] } });

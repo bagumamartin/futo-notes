@@ -2,16 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import FolderPickerModal from './FolderPickerModal.svelte';
-import { refreshEmptyFolders } from './emptyFolders.svelte';
-
-const fsState = vi.hoisted(() => ({ folders: [] as { path: string }[] }));
-vi.mock('$lib/platform', async (importOriginal) => {
-  const platform = await importOriginal<typeof import('$lib/platform')>();
-  return {
-    ...platform,
-    getFS: () => ({ listFolders: async () => fsState.folders }),
-  };
-});
+import { setFolderSnapshot } from './emptyFolders.svelte';
 
 describe('FolderPickerModal', () => {
   let target: HTMLDivElement;
@@ -28,13 +19,11 @@ describe('FolderPickerModal', () => {
       app = null;
     }
     target.remove();
-    fsState.folders = [];
-    await refreshEmptyFolders([]);
+    setFolderSnapshot([], []);
   });
 
   it('lists folders that contain no notes', async () => {
-    fsState.folders = [{ path: 'Empty' }, { path: 'Empty/Nested' }];
-    await refreshEmptyFolders([]);
+    setFolderSnapshot(['Empty', 'Empty/Nested'], []);
 
     app = mount(FolderPickerModal, {
       target,

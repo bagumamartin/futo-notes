@@ -7,7 +7,7 @@ import { applyThemePreference, watchSystemThemeTauri } from '$features/system/th
 
 interface AppBootstrapDependencies {
   initializeCrashReporting: () => Promise<void>;
-  installDevelopmentHooks: () => void;
+  installDevelopmentHooks: () => void | Promise<void>;
 }
 
 export function createAppBootstrap({
@@ -35,7 +35,7 @@ export function createAppBootstrap({
     void initNotes((nextStep) => {
       step = nextStep;
     })
-      .then(installDevelopmentHooks)
+      .then(() => installDevelopmentHooks())
       .catch((error) => console.warn('initNotes failed:', error));
   }
 
