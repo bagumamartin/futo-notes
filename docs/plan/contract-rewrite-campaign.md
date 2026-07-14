@@ -46,7 +46,7 @@ adversarial passes) and Workstream C (contract-strength maintenance).
 | MR | What | State | Blockers |
 |---|---|---|---|
 | !79 | src/ reorganize by feature ownership | **MERGED** (`eba7b805`, squash=false) | complete |
-| !85 | sync organization rewrite | integrated + locally green | one pipeline then merge; !87 held idle |
+| !85 | sync organization rewrite | **MERGED** (`46323920`, squash=false) | complete |
 | !87 | remove shared package | draft, waiting | review only after !85 merges and main/source SHAs refresh |
 
 - Retired (subsumed by rewrites, formally closed): L1-1 specta (mirrors get
@@ -210,3 +210,8 @@ until discovery's top candidate no longer clears the payoff bar.
   consumer check; `just check` (Vitest 792/10 skipped, editor 337/337, build);
   real two-client sync 30/30; diff check clean. Review found no blocking defect.
   Push !85 once, run its pipeline alone, merge on green; !87 remains idle.
+- 2026-07-14: **!85 MERGED (`46323920`, squash=false).** Pipeline 30771 was
+  fully green under the validation-first rules: all Rust/workspace/macOS and
+  dependency checks, both native builds, both browser shards, and cross-platform
+  sync passed. No other MR pipeline ran concurrently. Refresh and validate
+  post-merge main before reviewing the final open MR, !87.
