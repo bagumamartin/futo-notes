@@ -215,3 +215,17 @@ until discovery's top candidate no longer clears the payoff bar.
   dependency checks, both native builds, both browser shards, and cross-platform
   sync passed. No other MR pipeline ran concurrently. Refresh and validate
   post-merge main before reviewing the final open MR, !87.
+- 2026-07-14: **!87 integrated and reviewed locally; pipeline not started yet.**
+  Owner boundary: editor hot-path image rules, Rust/UniFFI native projection,
+  generated bridge + Tauri sync contracts, and a shared TS/Rust path-safety
+  corpus; behavior/protocol remain fixed. The stale branch was merged with
+  post-!79/!82/!85 main while preserving main's validation-first CI graph and
+  current feature/Rust owners. Integration review found and fixed two stale-
+  layout defects before push: the generated sync type exposed required wire
+  fields missing from a dev-only fake summary, and the generated contract's
+  Prettier-ignore path still named the retired `src/lib` location. GAPS was
+  regenerated after the combined spec edits (12 gaps unchanged). Verification
+  on merge commit `0627e180`: `just check` (788 root tests / 10 skipped, 341
+  editor tests); `cargo test --workspace`; Android JVM/native-binding gate;
+  Playwright 420/420; real two-client sync 30/30; diff integrity clean. !87 is
+  the only open MR and will receive the only MR pipeline after one push.
