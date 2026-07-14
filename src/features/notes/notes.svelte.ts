@@ -1,5 +1,4 @@
 import type { NotePreview } from '$shared/types/note';
-import type { SearchResultItem } from '$shared/types/search';
 import {
   writeNote,
   deleteNoteFileToTrash,
@@ -9,14 +8,11 @@ import {
 } from './noteFiles';
 import { getFS, getPlatformFS } from '$lib/platform';
 import { idLeaf } from '$lib/platform/pathSafety';
-import { pauseSyncV2, resumeSyncV2, waitForSyncIdleV2 } from '$features/sync/autoSyncV2';
-import { disconnectE2ee, stopLiveSync } from '$features/sync/syncServiceE2ee';
 import { makePreview, noteTags, convertTxtToMd } from './notesIndex';
-import { searchNotePreviews } from '$features/search/noteSearch';
-import { engineNotify, engineRebuild } from '$features/search/searchEngine';
+import { engineNotify } from '$features/search/searchEngine';
 import { rewriteWikilinksForRename as rewriteWikilinkReferences } from './rewriteWikilinksForRename';
 import { refreshEmptyFolders } from '$features/folders/emptyFolders.svelte';
-import { writeSuppressor } from '$features/sync/writeSuppression';
+import { writeSuppressor } from '$lib/platform/writeSuppression';
 
 let notesCache = $state<NotePreview[]>([]);
 let initialized = false;
@@ -238,22 +234,9 @@ export async function deleteNote(id: string): Promise<void> {
   notesCache = notesCache.filter((n) => n.id !== id);
 }
 
-export async function deleteAllNotes(): Promise<void> {
-  pauseSyncV2();
-  try {
-    await stopLiveSync();
-    await waitForSyncIdleV2();
-    await disconnectE2ee();
-    await deleteAllContent();
-    notesCache = [];
-    void engineRebuild();
-  } finally {
-    resumeSyncV2();
-  }
-}
-
-export async function search(query: string): Promise<SearchResultItem[]> {
-  return searchNotePreviews(query, getAllNotes());
+export async function deleteAllNotesFromVault(): Promise<void> {
+  await deleteAllContent();
+  notesCache = [];
 }
 
 export async function handleExternalFileChange(filename: string): Promise<NotePreview | null> {

@@ -2,7 +2,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWatcherBatch, type WatcherBatchOptions } from './watcherBatch';
-import { createWriteSuppressor } from './writeSuppression';
+import { createWriteSuppressor } from '$lib/platform/writeSuppression';
 import type { FileChangeEvent } from '$lib/platform/types';
 
 function makeOptions(overrides?: Partial<WatcherBatchOptions>): WatcherBatchOptions {

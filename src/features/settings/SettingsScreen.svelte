@@ -2,7 +2,7 @@
   import './settings.css';
 
   import { hasFileSystem, isDesktop } from '$lib/platform';
-  import { deleteAllNotes } from '$features/notes/notes.svelte';
+  import { resetAllNotes } from '$app/resetAllNotes';
   import { getCachedPreferences, savePreferences } from '$shared/state/appState';
   import { applyThemePreference, type ThemePreference } from '$features/system/theme';
   import type { SyncSummary } from '$features/sync/syncServiceE2ee';
@@ -147,7 +147,7 @@
     nuking = true;
     nukeError = '';
     try {
-      await deleteAllNotes();
+      await resetAllNotes();
       window.location.reload();
     } catch (e) {
       nukeError = getErrorMessage(e);

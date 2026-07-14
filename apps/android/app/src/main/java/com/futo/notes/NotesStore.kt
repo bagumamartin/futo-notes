@@ -153,7 +153,7 @@ class NotesStore(notesRoot: File) {
 
     /** When true, mutations do NOT signal [onLocalChange] — set by the full-
      *  reset flow so the bulk wipe can't trigger an auto-push mid-delete
-     *  [settings.md:43]. Mirrors desktop `deleteAllNotes` pausing auto-sync. */
+     *  [settings.md:43]. Mirrors desktop `resetAllNotes` pausing auto-sync. */
     var suppressAutoPush = false
 
     /** The BM25 keyword search engine. Set once by the Activity
@@ -427,8 +427,8 @@ class NotesStore(notesRoot: File) {
     }
 
     /** Full reset [settings.md:43]: delete every note, folder, and `.crashlogs`
-     *  under the vault root. Parity model: desktop `deleteAllNotes`
-     *  (src/features/notes/notes.svelte.ts). Callers pause sync + set [suppressAutoPush]
+     *  under the vault root. Parity model: desktop `resetAllNotes`
+     *  (src/app/resetAllNotes.ts). Callers pause sync + set [suppressAutoPush]
      *  for the duration and disconnect sync afterwards. */
     suspend fun deleteAll() {
         withContext(Dispatchers.IO) {

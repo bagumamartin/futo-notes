@@ -13,8 +13,15 @@ export function startNativeShell(options: NativeShellOptions): () => void {
   if (!isTauri) return () => undefined;
 
   const cleanups: Array<() => void> = [];
+  let disposed = false;
+
+  function registerCleanup(cleanup: () => void): void {
+    if (disposed) cleanup();
+    else cleanups.push(cleanup);
+  }
+
   void import('$lib/platform/tauri').then(({ onFileChange, onMenuAction }) => {
-    cleanups.push(
+    [
       onMenuAction((action) => {
         if (action === 'toggle-sidebar') options.toggleSidebar();
         if (action === 'new-note') options.createNote();
@@ -23,11 +30,15 @@ export function startNativeShell(options: NativeShellOptions): () => void {
         options.enqueueFileChange(event);
         void engineNotify(event.type, event.filename, event.from);
       }),
-    );
+    ].forEach(registerCleanup);
   });
 
-  void installCloseHandler(options.flushSave).then((cleanup) => cleanups.push(cleanup));
-  return () => cleanups.splice(0).forEach((cleanup) => cleanup());
+  void installCloseHandler(options.flushSave).then(registerCleanup);
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    cleanups.splice(0).forEach((cleanup) => cleanup());
+  };
 }
 
 async function installCloseHandler(flushSave: () => Promise<void>): Promise<() => void> {

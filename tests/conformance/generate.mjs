@@ -44,7 +44,7 @@ import {
   resolveWikilink,
   shortestUniqueSuffix,
   rewriteWikilinks,
-} from '../../src/features/editor/wikilinks.ts';
+} from '../../src/shared/note/wikilinks.ts';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -341,7 +341,7 @@ const preview = {
   ],
 };
 
-// ── Wikilink rules (src/features/editor/wikilinks.ts ↔ Rust wikilinks.rs ports) ─────
+// ── Wikilink rules (src/shared/note/wikilinks.ts ↔ Rust wikilinks.rs ports) ─────────
 //
 // Curated id universe: nested folders, ambiguous leaves (`pasta`,
 // `folder-support`, `notes`), unicode + emoji ids, and a deep path for the

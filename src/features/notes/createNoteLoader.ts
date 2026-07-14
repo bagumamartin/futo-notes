@@ -23,6 +23,7 @@ interface CreateNoteLoaderOptions {
   getNotes: () => NotePreview[];
   navigate: (path: string) => void;
   patchState: (patch: NoteLoadPatch) => void;
+  resetState: () => void;
   setEditorContent: (content: string) => void;
 }
 
@@ -54,7 +55,7 @@ export function createNoteLoader(options: CreateNoteLoaderOptions) {
     });
   }
 
-  return async function loadNote(id: string | null): Promise<void> {
+  async function load(id: string | null): Promise<void> {
     const version = ++loadVersion;
     await options.flushSave();
     if (version !== loadVersion) return;
@@ -65,14 +66,7 @@ export function createNoteLoader(options: CreateNoteLoaderOptions) {
     if (noteBody) noteBody.scrollTop = 0;
 
     if (!id) {
-      options.patchState({
-        title: '',
-        content: '',
-        savedContent: '',
-        savedTitle: '',
-        originalId: null,
-        loading: false,
-      });
+      options.resetState();
       return;
     }
 
@@ -81,7 +75,10 @@ export function createNoteLoader(options: CreateNoteLoaderOptions) {
       finishNewNote(version, getNextUntitledTitle(options.getNotes()));
       return;
     }
-    if (!hasFileSystem) return;
+    if (!hasFileSystem) {
+      options.patchState({ loading: false });
+      return;
+    }
 
     try {
       const loadedContent = await readNote(id);
@@ -109,10 +106,16 @@ export function createNoteLoader(options: CreateNoteLoaderOptions) {
       // wikilink opens through the success path and is created on first save.
       // A rejection is a genuine backend read failure; never turn it into an
       // eager create that could resurrect a note deleted during sync.
-      options.patchState({ loading: false });
+      options.resetState();
       options.navigate('/');
       return;
     }
     options.patchState({ loading: false });
-  };
+  }
+
+  function cancel(): void {
+    loadVersion += 1;
+  }
+
+  return { load, cancel };
 }

@@ -17,12 +17,21 @@ vi.mock('./searchEngine', () => ({
 
 import { testFS } from '$lib/platform';
 import { engineNotify } from './searchEngine';
+import { searchNotePreviews } from './noteSearch';
 
 const notify = engineNotify as unknown as ReturnType<typeof vi.fn>;
 
 async function freshNotes() {
   vi.resetModules();
   return import('$features/notes/notes.svelte');
+}
+
+async function freshNotesWithSearch() {
+  const notes = await freshNotes();
+  return {
+    ...notes,
+    search: (query: string) => searchNotePreviews(query, notes.getAllNotes()),
+  };
 }
 
 beforeEach(() => {
@@ -40,7 +49,7 @@ afterAll(() => {
 });
 
 // Warm the module-transform cache before any timed test runs (PKT-20): see
-// src/lib/notes.test.ts for why this must happen outside the test timer, and
+// src/features/notes/notes.test.ts for why this must happen outside the test timer, and
 // for why the explicit timeout below is needed (default hookTimeout is 10s;
 // this hook absorbs an unbounded one-time transform cost, observed 5-15s+
 // under CI load).
@@ -129,7 +138,7 @@ describe('Rust-owned full-text search', () => {
     engineMocks.query.mockResolvedValue([]);
     engineMocks.status.mockResolvedValue({ keyword: { ready: true } });
 
-    const { initNotes, search } = await freshNotes();
+    const { initNotes, search } = await freshNotesWithSearch();
     await initNotes();
 
     await expect(search('needle')).resolves.toEqual([]);
@@ -141,7 +150,7 @@ describe('Rust-owned full-text search', () => {
     engineMocks.query.mockResolvedValue([]);
     engineMocks.status.mockResolvedValue({ keyword: { ready: false } });
 
-    const { initNotes, search } = await freshNotes();
+    const { initNotes, search } = await freshNotesWithSearch();
     await initNotes();
 
     const results = await search('needle');

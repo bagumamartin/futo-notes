@@ -299,6 +299,55 @@ describe('loadNote focus routing', () => {
     expect(session.originalId).toBe('missing note');
     expect(deps.focusEditor).not.toHaveBeenCalled();
   });
+
+  it('clears the complete session after a backend read failure', async () => {
+    const { readNote } = await import('./notes.svelte');
+    vi.mocked(readNote)
+      .mockResolvedValueOnce('stale body')
+      .mockRejectedValueOnce(new Error('temporary read failure'));
+    const deps = makeDeps('broken');
+    const session = createNoteSession(deps);
+    await session.loadNote('previous');
+
+    await session.loadNote('broken');
+
+    expect(session.title).toBe('');
+    expect(session.content).toBe('');
+    expect(session.originalId).toBeNull();
+    expect(session.loading).toBe(false);
+    expect(deps.navigate).toHaveBeenLastCalledWith('/');
+  });
+
+  it('does not let a deferred read repopulate a cancelled session', async () => {
+    const { readNote } = await import('./notes.svelte');
+    let resolveRead!: (content: string) => void;
+    let markReadStarted!: () => void;
+    const readStarted = new Promise<void>((resolve) => {
+      markReadStarted = resolve;
+    });
+    const pendingRead = new Promise<string>((resolve) => {
+      resolveRead = resolve;
+    });
+    vi.mocked(readNote).mockImplementationOnce(() => {
+      markReadStarted();
+      return pendingRead;
+    });
+    const deps = makeDeps('slow');
+    const session = createNoteSession(deps);
+
+    const load = session.loadNote('slow');
+    await readStarted;
+    session.cancelAndClear();
+    resolveRead('late content');
+    await load;
+
+    expect(session.title).toBe('');
+    expect(session.content).toBe('');
+    expect(session.originalId).toBeNull();
+    expect(session.loading).toBe(false);
+    expect(deps.setEditorContent).not.toHaveBeenCalledWith('late content');
+    expect(deps.navigate).toHaveBeenLastCalledWith('/');
+  });
 });
 
 describe('opening a note is read-only (no autosave on line-ending normalization)', () => {

@@ -11,7 +11,7 @@ vi.mock('$features/search/searchEngine', () => ({
 
 import { testFS } from '$lib/platform';
 import { deleteNoteFileToTrash } from '$features/notes/noteFiles';
-import { writeSuppressor } from '$features/sync/writeSuppression';
+import { writeSuppressor } from '$lib/platform/writeSuppression';
 
 beforeEach(() => {
   testFS._reset();

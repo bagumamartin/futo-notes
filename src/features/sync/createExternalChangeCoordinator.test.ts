@@ -2,7 +2,7 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { NoteSession } from '$features/notes/noteSession.svelte';
-import { createWriteSuppressor } from './writeSuppression';
+import { createWriteSuppressor } from '$lib/platform/writeSuppression';
 
 const noteMocks = vi.hoisted(() => ({
   handleExternalFileChange: vi.fn(async () => {}),

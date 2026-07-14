@@ -6,8 +6,8 @@ import { createNoteSaveQueue } from './noteSaveQueue';
 import { createNoteTitleController } from './createNoteTitleController.svelte';
 import { createNotePersistence } from './createNotePersistence';
 import { createNoteLoader } from './createNoteLoader';
-import { createNoteExternalActions } from './createNoteExternalActions';
 import { editorHasUnseenChanges, isEditorChangeEcho } from './noteSessionChanges';
+import { getNoteById } from './notes.svelte';
 
 export {
   editorHasUnseenChanges,
@@ -109,6 +109,15 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     if (patch.loading !== undefined) loading = patch.loading;
   }
 
+  function resetSessionState(): void {
+    title = '';
+    content = '';
+    originalId = null;
+    savedTitle = '';
+    savedContent = '';
+    loading = false;
+  }
+
   const hasDuplicateTitle = (value: string) =>
     hasDuplicateNoteTitle(value, deps.getNotes(), originalId, deps.getPendingFolder?.() ?? null);
 
@@ -145,7 +154,7 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     hasUnseenChanges: hasUnseenEditorChanges,
     notifySaved: notifySavedV2,
   });
-  const loadNote = createNoteLoader({
+  const noteLoader = createNoteLoader({
     flushSave: saveQueue.flush,
     getNotes: deps.getNotes,
     getEditorContent: deps.getEditorContent,
@@ -156,15 +165,7 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     clearTitleWarning: titleController.clearWarning,
     navigate: deps.navigate,
     patchState,
-  });
-  const externalActions = createNoteExternalActions({
-    getOriginalId: () => originalId,
-    cancelPendingSave: saveQueue.cancelPending,
-    clearTitleWarning: titleController.clearWarning,
-    setEditorContent: deps.setEditorContent,
-    setPrevNoteId: deps.setPrevNoteId,
-    navigate: deps.navigate,
-    patchState,
+    resetState: resetSessionState,
   });
 
   function debouncedSave(nextContent?: string): void {
@@ -192,6 +193,51 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     const noteId = deps.getNoteId();
     if (!originalId && noteId !== 'new') return false;
     return saveQueue.isPending() || hasUnseenEditorChanges();
+  }
+
+  function applyExternalContent(freshContent: string): void {
+    content = freshContent;
+    savedContent = freshContent;
+    suppressSaveOnChange = true;
+    try {
+      deps.setEditorContent(freshContent, { preserveSelection: true });
+    } finally {
+      suppressSaveOnChange = false;
+    }
+
+    const meta = originalId ? getNoteById(originalId) : null;
+    if (meta) {
+      title = meta.title;
+      savedTitle = meta.title;
+    }
+    titleController.clearWarning();
+  }
+
+  function applyRemoteRename(toId: string, newTitle: string): void {
+    originalId = toId;
+    title = newTitle;
+    savedTitle = newTitle;
+    titleController.clearWarning();
+  }
+
+  function seedOpenNote(id: string, body: string): void {
+    originalId = id;
+    title = id;
+    savedTitle = id;
+    content = body;
+    savedContent = body;
+    deps.setEditorContent(body);
+    deps.setPrevNoteId(id);
+    titleController.clearWarning();
+    deps.navigate(`/note/${encodeURIComponent(id)}`);
+  }
+
+  function cancelAndClear(): void {
+    noteLoader.cancel();
+    saveQueue.cancelPending();
+    titleController.clearWarning();
+    resetSessionState();
+    deps.navigate('/');
   }
 
   return {
@@ -236,18 +282,14 @@ export function createNoteSession(deps: NoteSessionDeps): NoteSession {
     },
     debouncedSave,
     flushSave: saveQueue.flush,
-    loadNote,
+    loadNote: noteLoader.load,
     handleTitleInput: titleController.handleInput,
     handleTitleKeydown: titleController.handleKeydown,
     handleTitleFocus: titleController.handleFocus,
     handleTitlePointerDown: titleController.handlePointerDown,
-    seedOpenNote: externalActions.seedOpenNote,
-    cancelAndClear: externalActions.cancelAndClear,
-    applyExternalContent: (freshContent) => {
-      suppressSaveOnChange = true;
-      externalActions.applyExternalContent(freshContent);
-      suppressSaveOnChange = false;
-    },
-    applyRemoteRename: externalActions.applyRemoteRename,
+    seedOpenNote,
+    cancelAndClear,
+    applyExternalContent,
+    applyRemoteRename,
   };
 }

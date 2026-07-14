@@ -4,7 +4,7 @@ import type { EditorView } from '@codemirror/view';
 
 import { getAllNotes } from '$features/notes/notes.svelte';
 
-import { resolveWikilink, shortestUniqueSuffix, WIKILINK_RE } from '../wikilinks';
+import { resolveWikilink, shortestUniqueSuffix, WIKILINK_RE } from '$shared/note/wikilinks';
 import type { PendingDecoration } from './decorationTypes';
 import { isCodeNode } from './markdownNodes';
 import { selectionTouchesRange } from './selectionReveal';

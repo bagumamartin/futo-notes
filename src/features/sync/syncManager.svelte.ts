@@ -1,7 +1,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { isTauri } from '$lib/platform';
 import type { NoteSession } from '$features/notes/noteSession.svelte';
-import { writeSuppressor } from './writeSuppression';
+import { writeSuppressor } from '$lib/platform/writeSuppression';
 import { createSyncCoordinator, type SyncCoordinator } from './syncCoordinator';
 import type { FileChangeEvent } from '$lib/platform/types';
 import type { SyncSummary } from './syncServiceE2ee';

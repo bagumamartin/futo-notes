@@ -1,58 +1,25 @@
 import { describe, it, expect, beforeAll, beforeEach, afterEach, afterAll, vi } from 'vitest';
 
-const autoSyncMocks = vi.hoisted(() => ({
-  events: [] as string[],
-  pauseSyncV2: vi.fn(),
-  resumeSyncV2: vi.fn(),
-  waitForSyncIdleV2: vi.fn(),
-}));
-
-const e2eeMocks = vi.hoisted(() => ({
-  stopLiveSync: vi.fn(),
-  disconnectE2ee: vi.fn(),
-}));
-
 vi.mock('$lib/platform');
-vi.mock('$features/sync/autoSyncV2', () => ({
-  pauseSyncV2: autoSyncMocks.pauseSyncV2,
-  resumeSyncV2: autoSyncMocks.resumeSyncV2,
-  waitForSyncIdleV2: autoSyncMocks.waitForSyncIdleV2,
-}));
-vi.mock('$features/sync/syncServiceE2ee', () => ({
-  stopLiveSync: e2eeMocks.stopLiveSync,
-  disconnectE2ee: e2eeMocks.disconnectE2ee,
-}));
 
 import { testFS } from '$lib/platform';
+import { searchNotePreviews } from '$features/search/noteSearch';
 
 async function freshNotes() {
   vi.resetModules();
   return import('./notes.svelte');
 }
 
+async function freshNotesWithSearch() {
+  const notes = await freshNotes();
+  return {
+    ...notes,
+    search: (query: string) => searchNotePreviews(query, notes.getAllNotes()),
+  };
+}
+
 beforeEach(() => {
   testFS._reset();
-  autoSyncMocks.events = [];
-  autoSyncMocks.pauseSyncV2.mockReset();
-  autoSyncMocks.resumeSyncV2.mockReset();
-  autoSyncMocks.waitForSyncIdleV2.mockReset();
-  e2eeMocks.stopLiveSync.mockReset();
-  e2eeMocks.disconnectE2ee.mockReset();
-  autoSyncMocks.pauseSyncV2.mockImplementation(() => {
-    autoSyncMocks.events.push('pause');
-  });
-  autoSyncMocks.resumeSyncV2.mockImplementation(() => {
-    autoSyncMocks.events.push('resume');
-  });
-  autoSyncMocks.waitForSyncIdleV2.mockImplementation(async () => {
-    autoSyncMocks.events.push('wait-idle');
-  });
-  e2eeMocks.stopLiveSync.mockImplementation(async () => {
-    autoSyncMocks.events.push('stop-live');
-  });
-  e2eeMocks.disconnectE2ee.mockImplementation(async () => {
-    autoSyncMocks.events.push('disconnect');
-  });
 });
 
 afterAll(() => {
@@ -114,37 +81,16 @@ describe('initNotes', () => {
   });
 });
 
-describe('deleteAllNotes', () => {
-  it('stops live sync and disconnects before wiping the vault', async () => {
+describe('deleteAllNotesFromVault', () => {
+  it('wipes the vault and clears the reactive cache', async () => {
     await testFS.writeNote('reset-me', 'body');
-    const realDeleteAllContent = testFS.deleteAllContent.bind(testFS);
-    const deleteAllContentSpy = vi
-      .spyOn(testFS, 'deleteAllContent')
-      .mockImplementation(async () => {
-        autoSyncMocks.events.push('delete-all');
-        await realDeleteAllContent();
-      });
+    const { initNotes, deleteAllNotesFromVault, getAllNotes } = await freshNotes();
+    await initNotes();
 
-    try {
-      const { initNotes, deleteAllNotes, getAllNotes } = await freshNotes();
-      await initNotes();
+    await deleteAllNotesFromVault();
 
-      await deleteAllNotes();
-
-      expect(getAllNotes()).toEqual([]);
-      expect(e2eeMocks.stopLiveSync).toHaveBeenCalledTimes(1);
-      expect(e2eeMocks.disconnectE2ee).toHaveBeenCalledTimes(1);
-      expect(autoSyncMocks.events).toEqual([
-        'pause',
-        'stop-live',
-        'wait-idle',
-        'disconnect',
-        'delete-all',
-        'resume',
-      ]);
-    } finally {
-      deleteAllContentSpy.mockRestore();
-    }
+    expect(getAllNotes()).toEqual([]);
+    expect(await testFS.listNoteFiles()).toEqual([]);
   });
 });
 
@@ -386,7 +332,7 @@ describe('search', () => {
     await testFS.writeNote('one', 'first note');
     await testFS.writeNote('two', 'second note');
 
-    const { initNotes, search } = await freshNotes();
+    const { initNotes, search } = await freshNotesWithSearch();
     await initNotes();
 
     const results = await search('');
@@ -399,7 +345,7 @@ describe('search', () => {
     await testFS.writeNote('alpha', 'uniqueword123 in this note');
     await testFS.writeNote('beta', 'something else entirely');
 
-    const { initNotes, search } = await freshNotes();
+    const { initNotes, search } = await freshNotesWithSearch();
     await initNotes();
 
     const results = await search('uniqueword123');
@@ -411,7 +357,7 @@ describe('search', () => {
     await testFS.writeNote('banana-recipe', 'This is about cooking');
     await testFS.writeNote('grocery-list', 'eggs, milk, bread');
 
-    const { initNotes, search } = await freshNotes();
+    const { initNotes, search } = await freshNotesWithSearch();
     await initNotes();
 
     const results = await search('banana');
@@ -420,7 +366,7 @@ describe('search', () => {
   });
 
   it('returns empty results when index is populated but query has no matches', async () => {
-    const { initNotes, createNote, search } = await freshNotes();
+    const { initNotes, createNote, search } = await freshNotesWithSearch();
     await initNotes();
 
     await createNote('real-note', 'this is about apples and oranges');
@@ -433,7 +379,7 @@ describe('search', () => {
     await testFS.writeNote('pre-existing-a', 'content contains zebraword123');
     await testFS.writeNote('pre-existing-b', 'content contains whaleword456');
 
-    const { initNotes, search, createNote } = await freshNotes();
+    const { initNotes, search, createNote } = await freshNotesWithSearch();
     await initNotes();
 
     await createNote('new-note', 'boring content');
@@ -443,10 +389,10 @@ describe('search', () => {
     expect(results[0].note.id).toBe('pre-existing-a');
   });
 
-  it('removes deleted notes from search index', async () => {
+  it('omits deleted notes from later search results', async () => {
     await testFS.writeNote('will-delete', 'this has ghostword789');
 
-    const { initNotes, deleteNote, search } = await freshNotes();
+    const { initNotes, deleteNote, search } = await freshNotesWithSearch();
     await initNotes();
 
     let results = await search('ghostword789');
@@ -458,10 +404,10 @@ describe('search', () => {
     expect(results).toHaveLength(0);
   });
 
-  it('removes renamed id from search index and finds under new id', async () => {
+  it('finds a renamed note only under its new id', async () => {
     await testFS.writeNote('old-id', 'content has phoenixword321');
 
-    const { initNotes, updateNote, search } = await freshNotes();
+    const { initNotes, updateNote, search } = await freshNotesWithSearch();
     await initNotes();
 
     await updateNote('new-id', 'New Id', 'content has phoenixword321', 'old-id');
@@ -496,7 +442,8 @@ describe('handleExternalFileChange (F18: incremental, no full rescan)', () => {
     await testFS.writeNote('keep', 'keepword survives');
     await testFS.writeNote('gone', 'gone has vanishword111');
 
-    const { initNotes, handleExternalFileChange, getNoteById, search } = await freshNotes();
+    const { initNotes, handleExternalFileChange, getNoteById, search } =
+      await freshNotesWithSearch();
     await initNotes();
 
     expect((await search('vanishword111')).length).toBe(1);
@@ -514,10 +461,11 @@ describe('handleExternalFileChange (F18: incremental, no full rescan)', () => {
     scanSpy.mockRestore();
   });
 
-  it('adds a brand-new note that appeared externally, indexing it for search', async () => {
+  it('makes a brand-new external note available to search', async () => {
     await testFS.writeNote('existing', 'existing body');
 
-    const { initNotes, handleExternalFileChange, getNoteById, search } = await freshNotes();
+    const { initNotes, handleExternalFileChange, getNoteById, search } =
+      await freshNotesWithSearch();
     await initNotes();
 
     await testFS.writeNote('appeared', 'appeared has freshword222');
@@ -588,7 +536,7 @@ describe('folder support: path-as-ID', () => {
     await testFS.writeNote('Specs/folder-support', '# Folder support');
     await testFS.writeNote('Other/note', 'see [[Specs/folder-support]] for details');
 
-    const { initNotes, moveNote, search, readNote } = await freshNotes();
+    const { initNotes, moveNote, search, readNote } = await freshNotesWithSearch();
     await initNotes();
 
     await moveNote('Specs/folder-support', 'Specs/folders');

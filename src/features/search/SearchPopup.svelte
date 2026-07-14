@@ -1,16 +1,18 @@
 <script lang="ts">
   import type { SearchResultItem } from '$shared/types/search';
-  import { search } from '$features/notes/notes.svelte';
+  import type { NotePreview } from '$shared/types/note';
   import { shouldPreventScrollChaining } from '$shared/dom/shouldPreventScrollChaining';
+  import { searchNotePreviews } from './noteSearch';
   import SearchResults from './SearchResults.svelte';
   import './searchPopup.css';
 
   interface Props {
+    notes: NotePreview[];
     onclose: () => void;
     onselect: (id: string, event?: MouseEvent) => void;
   }
 
-  let { onclose, onselect }: Props = $props();
+  let { notes, onclose, onselect }: Props = $props();
 
   let query = $state('');
   let overlayEl: HTMLDivElement | undefined = $state(undefined);
@@ -27,7 +29,7 @@
     const requestId = ++keywordRequestId;
 
     if (!q.trim()) {
-      search('')
+      searchNotePreviews('', notes)
         .then((r) => {
           if (requestId === keywordRequestId) results = r.slice(0, 8);
         })
@@ -38,7 +40,7 @@
     }
 
     const timer = setTimeout(() => {
-      search(q)
+      searchNotePreviews(q, notes)
         .then((r) => {
           if (requestId === keywordRequestId && q === query) results = r;
         })

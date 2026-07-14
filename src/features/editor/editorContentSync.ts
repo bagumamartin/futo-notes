@@ -6,6 +6,9 @@ export interface SetEditorContentOptions {
   annotations?: Annotation<unknown>[];
 }
 
+// `undefined` means there is no live editor and the save must be skipped;
+// `''` is real user content. Collapsing the two once allowed a torn-down
+// editor to overwrite a note with an empty body and sync that truncation.
 export function readDocContent(view: { state: EditorState } | null): string | undefined {
   return view ? view.state.doc.toString() : undefined;
 }

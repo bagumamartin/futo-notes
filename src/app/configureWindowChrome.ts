@@ -8,6 +8,9 @@ export function configureWindowChrome(): boolean {
     root.style.setProperty('--titlebar-height', '36px');
   }
 
+  // These values align the tab strip and sidebar with Tauri's overlaid macOS
+  // traffic lights (`trafficLightPosition: { x: 19, y: 20 }`). The width also
+  // keeps collapsed-sidebar controls clear of the native buttons.
   if (isDesktop && isMac) {
     root.style.setProperty('--macos-titlebar-inset', '32px');
     root.style.setProperty('--macos-traffic-lights-width', '96px');

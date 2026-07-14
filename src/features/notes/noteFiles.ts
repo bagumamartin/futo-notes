@@ -1,6 +1,6 @@
 import { getFS } from '$lib/platform';
 import type { NoteFile } from '$lib/platform';
-import { writeSuppressor } from '$features/sync/writeSuppression';
+import { writeSuppressor } from '$lib/platform/writeSuppression';
 import { engineNotify } from '$features/search/searchEngine';
 
 export type { NoteFile };

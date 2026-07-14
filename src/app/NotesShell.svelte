@@ -177,7 +177,6 @@
       editor?.blur();
     }
     setDrawerProgress(open ? 1 : 0);
-    void updateNativeDrawerState(open);
   }
 
   function setDrawerProgress(progress: number): void {
@@ -185,10 +184,6 @@
     if (drawerProgress > 0 && !editorIsComposing()) {
       editor?.blur();
     }
-  }
-
-  async function updateNativeDrawerState(open: boolean): Promise<void> {
-    void open;
   }
 
   function handleNoteSelect(id: string, event?: MouseEvent): void {
@@ -472,6 +467,7 @@
 
 {#if searchOpen && SearchPopup}
   <SearchPopup
+    {notes}
     onclose={() => {
       searchOpen = false;
     }}

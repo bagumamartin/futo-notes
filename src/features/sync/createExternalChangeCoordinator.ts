@@ -7,7 +7,7 @@ import type { NoteSession } from '$features/notes/noteSession.svelte';
 import { hasFileSystem } from '$lib/platform';
 import type { FileChangeEvent } from '$lib/platform/types';
 import { createWatcherBatch } from './watcherBatch';
-import type { WriteSuppressor } from './writeSuppression';
+import type { WriteSuppressor } from '$lib/platform/writeSuppression';
 
 interface ExternalChangeDependencies {
   session: NoteSession;

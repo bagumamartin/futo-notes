@@ -2,7 +2,7 @@ import { autocompletion, startCompletion } from '@codemirror/autocomplete';
 import type { CompletionContext, CompletionResult, Completion } from '@codemirror/autocomplete';
 import { EditorView } from '@codemirror/view';
 import { getAllNotes } from '$features/notes/notes.svelte';
-import { shortestUniqueSuffix } from './wikilinks';
+import { shortestUniqueSuffix } from '$shared/note/wikilinks';
 
 export function makeApply(fullPath: string) {
   return (view: EditorView, _completion: Completion, from: number, to: number) => {

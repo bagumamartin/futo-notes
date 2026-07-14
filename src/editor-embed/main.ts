@@ -16,7 +16,7 @@ import MarkdownEditor from '$features/editor/MarkdownEditor.svelte';
 import EmbedToolbar from './EmbedToolbar.svelte';
 import { BRIDGE_VERSION, postToHost, type FutoEditorApi } from '@futo-notes/editor';
 import { getAllNotes } from '../features/notes/notes.svelte';
-import { resolveWikilink } from '../features/editor/wikilinks';
+import { resolveWikilink } from '$shared/note/wikilinks';
 import { hasNativeHost, pickImageInBrowser } from './hostBridge';
 import { installNativeImagePaste } from './installNativeImagePaste';
 import { warmEditorFonts } from './warmEditorFonts';

@@ -5,7 +5,7 @@ import { makePreview, noteTags } from './notesIndex';
 import { getFS } from '$lib/platform';
 import { idLeaf } from '$lib/platform/pathSafety';
 import { runPool } from '$shared/async/runPool';
-import { rewriteWikilinks } from '$features/editor/wikilinks';
+import { rewriteWikilinks } from '$shared/note/wikilinks';
 
 interface RewriteWikilinkOptions {
   oldId: string;

@@ -235,6 +235,10 @@ const tabKeymap = Prec.highest(
   ]),
 );
 
+// iOS WKWebView can apply Enter/Backspace beside non-editable marker widgets
+// without delivering the `beforeinput` event CM6's keymap relies on. Capture
+// keydown at the document boundary so handled list edits can prevent the
+// native edit before it diverges from CodeMirror state.
 const listEditCaptureHandler = ViewPlugin.fromClass(
   class {
     listener: (e: KeyboardEvent) => void;

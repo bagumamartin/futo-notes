@@ -1,5 +1,5 @@
 import type { FileChangeEvent } from '$lib/platform/types';
-import type { WriteSuppressor } from './writeSuppression';
+import type { WriteSuppressor } from '$lib/platform/writeSuppression';
 
 export interface WatcherBatchOptions {
   onEvent: (event: FileChangeEvent) => Promise<void>;

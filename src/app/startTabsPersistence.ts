@@ -16,6 +16,7 @@ export function startTabsPersistence({
   setGraphSidebarWidth,
 }: TabsPersistenceOptions): () => void {
   let persistTimer: number | null = null;
+  let disposed = false;
 
   if (!isDesktop) {
     tabsStore.hydrate(null, () => true, initialNoteId);
@@ -34,6 +35,7 @@ export function startTabsPersistence({
     whenNotesReady(),
   ])
     .then(([{ config, saveConfig }]) => {
+      if (disposed) return;
       if (config.sidebarWidth) setSidebarWidth(config.sidebarWidth);
       if (config.graphSidebarWidth) setGraphSidebarWidth(config.graphSidebarWidth);
 
@@ -50,6 +52,7 @@ export function startTabsPersistence({
       });
     })
     .catch((error) => {
+      if (disposed) return;
       console.warn('[tabs] hydrate path failed, falling back without persister:', error);
       const sidebarWidth = Number(localStorage.getItem('futo-notes:sidebarWidth')) || 280;
       const graphSidebarWidth = Number(localStorage.getItem('futo-notes:graphSidebarWidth')) || 320;
@@ -59,6 +62,8 @@ export function startTabsPersistence({
     });
 
   return () => {
+    if (disposed) return;
+    disposed = true;
     if (persistTimer !== null) clearTimeout(persistTimer);
     tabsStore.setPersister(null);
   };

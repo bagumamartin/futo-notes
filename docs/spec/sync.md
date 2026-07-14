@@ -419,7 +419,7 @@ boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   deliberate:
   storing the password on-device means device compromise → password → vault key.
   The stored password is cleared on explicit disconnect (after which a relaunch
-  stays local) and by Full reset (desktop `deleteAllNotes` → `disconnectE2ee`
+  stays local) and by Full reset (desktop `resetAllNotes` → `disconnectE2ee`
   deletes the keyring entry, M4). Verified on the emulator 2026-06-09: connect →
   `am force-stop` → relaunch reconnects silently (SYNCED); disconnect → relaunch
   stays LOCAL.

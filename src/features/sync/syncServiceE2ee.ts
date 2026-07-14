@@ -403,7 +403,7 @@ export async function disconnectE2ee(): Promise<void> {
     // Disconnecting a non-connected client is fine.
   }
   await withCredentialLock(async () => {
-    // Disconnect / "reset connection" / Full reset (deleteAllNotes →
+    // Disconnect / "reset connection" / Full reset (resetAllNotes →
     // disconnectE2ee) must clear every trace of the vault credential, including
     // the keyring entry (M4). Bumping the generation invalidates a racing boot
     // migration so it can't resurrect the credential we're clearing (K2).

@@ -11,7 +11,7 @@ import { updateAppState } from '$shared/state/appState';
 import type { SyncTrigger } from './autoSyncV2';
 import type { createExternalChangeCoordinator } from './createExternalChangeCoordinator';
 import type { SyncSummary } from './syncServiceE2ee';
-import type { WriteSuppressor } from './writeSuppression';
+import type { WriteSuppressor } from '$lib/platform/writeSuppression';
 
 type ExternalChangeCoordinator = Pick<
   ReturnType<typeof createExternalChangeCoordinator>,
