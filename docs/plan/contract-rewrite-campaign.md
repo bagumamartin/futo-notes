@@ -229,3 +229,11 @@ until discovery's top candidate no longer clears the payoff bar.
   editor tests); `cargo test --workspace`; Android JVM/native-binding gate;
   Playwright 420/420; real two-client sync 30/30; diff integrity clean. !87 is
   the only open MR and will receive the only MR pipeline after one push.
+- 2026-07-14: **!87 validation-first repair (`da53a843`).** Pipeline 30775
+  correctly stopped before heavy work, but exposed a composition bug in the
+  newly-landed main rules: the lightweight Node `test` job invoked the
+  Tauri-backed sync-contract generator check without DBus/GTK dev packages.
+  The first job now runs `check:arch-gate:portable`; the full generated-contract
+  check remains mandatory in `test:rust:workspace`, which owns those system
+  dependencies. Portable gate re-verified locally; one superseding !87
+  pipeline is running, still with no concurrent MR pipeline.
