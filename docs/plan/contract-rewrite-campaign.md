@@ -136,5 +136,12 @@ until discovery's top candidate no longer clears the payoff bar.
   crash-window has no direct test (design safe — push() never advances
   pull_cursor — but unasserted). Three invariants (push-first,
   edit-vs-peer-delete, F33) red-capable only via full-stack suites.
-  Test-restoration MR dispatched (branch test/sync-invariant-carryforward);
-  audit matrix to be appended to docs/learnings/sync-rewrite.md in that MR.
+  Test-restoration MR dispatched (branch test/sync-invariant-carryforward).
+- 2026-07-14: **!84 MERGED (5d5cacbb)** — both CI holes closed with offline
+  red-proven tests (46 lib tests, was 43); Codex review P2 (42/42 seed blinded
+  the F32 test to the cursor=max_version regression form) fixed + re-proven;
+  audit matrix appended to docs/learnings/sync-rewrite.md. The three
+  full-stack-only invariants stay harness-gated BY DESIGN (offline versions
+  would reintroduce the mock HTTP client the rewrite deleted).
+  Workstream B remaining: /sync-adversarial run vs the new crate — QUEUED
+  behind the mr82 rebase (both are heavy on this host; local-starvation rule).
