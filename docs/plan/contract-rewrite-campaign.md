@@ -126,5 +126,15 @@ until discovery's top candidate no longer clears the payoff bar.
 
 ## 7. Status log
 
-- 2026-07-14: Campaign adopted. Plan written; inventory done. Next actions:
-  Codex reviews on !55/!57/!83; !82 rebase dispatch; Workstream B dispatch.
+- 2026-07-14: Campaign adopted. Plan written; inventory done.
+- 2026-07-14: !55/!57/!83 Codex-reviewed (all clean) + MERGED; post-merge main
+  pipeline 30672 green. mr82-rebase + sync-audit agents dispatched.
+- 2026-07-14: **Workstream B audit COMPLETE** — verdict: NO invariant absent;
+  all 12 implemented with ≥1 red-capable test; 5 mutation-verified red.
+  Two CI holes found: (1) 413 oversize path untested in ANY pipeline (its only
+  test gates on FUTO_TEST_SMALL_BLOB_SERVER, which CI never sets); (2) F32
+  crash-window has no direct test (design safe — push() never advances
+  pull_cursor — but unasserted). Three invariants (push-first,
+  edit-vs-peer-delete, F33) red-capable only via full-stack suites.
+  Test-restoration MR dispatched (branch test/sync-invariant-carryforward);
+  audit matrix to be appended to docs/learnings/sync-rewrite.md in that MR.
