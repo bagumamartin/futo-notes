@@ -41,7 +41,7 @@ const REGISTRY_PATH = path.join(ROOT, 'scripts/drift-registry.json');
 // debt this ratchet tracks, even when it's already allowlisted by the
 // (separate, stricter) platform-discipline gate as legitimate OS glue.
 const DEDICATED_SHIMS = new Set([
-  'src/lib/syncServiceE2ee.ts',
+  'src/features/sync/syncServiceE2ee.ts',
   'src/features/search/searchEngine.ts',
 ]);
 

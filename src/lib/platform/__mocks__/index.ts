@@ -4,7 +4,6 @@ import { createNodeFS } from '../__test__/nodeFS';
 import type { PlatformFS, PlatformName } from '../types';
 import type { TestPlatformFS } from '../__test__/nodeFS';
 
-// Store on globalThis so the same instance persists across vi.resetModules()
 const g = globalThis as unknown as {
   __futoTestFS?: TestPlatformFS;
   __futoActiveFS?: TestPlatformFS;
@@ -17,12 +16,10 @@ if (!g.__futoActiveFS) {
 }
 export const testFS = g.__futoTestFS;
 
-/** Switch the active FS used by getFS()/getPlatformFS(). Survives vi.resetModules(). */
 export function setActiveFS(fs: TestPlatformFS): void {
   g.__futoActiveFS = fs;
 }
 
-/** Reset the active FS back to the default testFS. */
 export function resetActiveFS(): void {
   g.__futoActiveFS = g.__futoTestFS;
 }

@@ -91,7 +91,7 @@ The complete list lives in one place, `application.rs`. Moving a handler to a
 different module must not rename its command or its frontend argument names.
 Serialized sync field names are owned only by `sync/frontend_contract.rs` and
 remain camelCase on the wire. → `application.rs`, `sync/frontend_contract.rs`,
-`src/lib/platform/tauri.ts`, `src/lib/syncServiceE2ee.ts`
+`src/lib/platform/tauri.ts`, `src/features/sync/syncServiceE2ee.ts`
 
 ## Stable desktop events
 

@@ -7,8 +7,6 @@ const engineMocks = vi.hoisted(() => ({
   status: vi.fn(async () => null as { keyword: { ready: boolean } } | null),
 }));
 
-// Spy on the Rust-engine shim so we can assert mutations keep it fresh and
-// search never falls through from an authoritative empty Rust result.
 vi.mock('./searchEngine', () => ({
   engineNotify: vi.fn(async () => {}),
   engineQuery: engineMocks.query,
@@ -22,10 +20,9 @@ import { engineNotify } from './searchEngine';
 
 const notify = engineNotify as unknown as ReturnType<typeof vi.fn>;
 
-// notes.svelte.ts holds module-level state; reset modules for a clean cache.
 async function freshNotes() {
   vi.resetModules();
-  return import('$lib/notes.svelte');
+  return import('$features/notes/notes.svelte');
 }
 
 beforeEach(() => {
@@ -121,7 +118,6 @@ describe('search engine staleness: local mutations notify the Rust engine', () =
 
     await moveNote('Specs/folder-support', 'Specs/folders');
 
-    // The other note's wikilink body changed → engine must be told.
     expect(notify.mock.calls).toContainEqual(['change', 'Other/note.md']);
   });
 });
