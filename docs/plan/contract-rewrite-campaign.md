@@ -169,3 +169,13 @@ until discovery's top candidate no longer clears the payoff bar.
   description; stack at a3be575e + D round in flight. Lesson accruing:
   filesystem-atomicity/recovery code needs the full review ladder — 14 real
   defects across 4 rounds, none caught by the 481-test ledger or device QA.
+- 2026-07-14: **!82 closing pipeline repair in progress.** The scoped review
+  ladder converged clean after 8 rounds at `8bc78da3` (17 reproduced defects,
+  all fault-injection locked), but pipeline 30724 exposed three integration/CI
+  gaps: the rebase retained the pre-!80 sync manager while the shell used !80's
+  session contract (`getOriginalId`/`getEditVersion` runtime failures), Cirrus
+  omitted the new `x86_64-apple-ios` Rust target, and the workspace Rust job
+  exhausted its first cold-cache hour. The sync manager + tests are restored to
+  !80's smaller owner and adapted only for the Rust-owned store rescan; the 5
+  formerly-red Playwright cases are now 7/7 green locally and its 26 unit tests
+  pass. CI target/cold-seed fixes are staged; full verification and push next.
