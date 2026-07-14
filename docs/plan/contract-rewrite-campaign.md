@@ -46,7 +46,7 @@ adversarial passes) and Workstream C (contract-strength maintenance).
 | MR | What | State | Blockers |
 |---|---|---|---|
 | !79 | src/ reorganize by feature ownership | **MERGED** (`eba7b805`, squash=false) | complete |
-| !85 | sync organization rewrite | waiting | review only after !79 merges and main/source SHAs refresh |
+| !85 | sync organization rewrite | integrated + locally green | one pipeline then merge; !87 held idle |
 | !87 | remove shared package | draft, waiting | review only after !85 merges and main/source SHAs refresh |
 
 - Retired (subsumed by rewrites, formally closed): L1-1 specta (mirrors get
@@ -201,3 +201,12 @@ until discovery's top candidate no longer clears the payoff bar.
   workspace + macOS Rust, macOS desktop smoke, dependency guard, and
   cross-platform sync passed. No other MR pipeline ran concurrently. Refresh
   main and the open-MR/source-SHA inventory before reviewing !85.
+- 2026-07-14: **!85 reviewed clean and integrated with post-!79 main.** Owner:
+  the `futo-notes-sync` session/sync workflow boundary; protocol, persistence
+  format, public facade, and shells stay unchanged. The normal merge was
+  conflict-free, retained main's validation-first CI byte-for-byte, and leaves
+  the final diff scoped to 23 sync/docs/registry files. Verification on merge
+  commit `3e42e9b5`: 46/46 fast sync tests; strict Clippy; FFI tests + Tauri
+  consumer check; `just check` (Vitest 792/10 skipped, editor 337/337, build);
+  real two-client sync 30/30; diff check clean. Review found no blocking defect.
+  Push !85 once, run its pipeline alone, merge on green; !87 remains idle.
