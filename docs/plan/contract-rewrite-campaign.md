@@ -179,3 +179,11 @@ until discovery's top candidate no longer clears the payoff bar.
   !80's smaller owner and adapted only for the Rust-owned store rescan; the 5
   formerly-red Playwright cases are now 7/7 green locally and its 26 unit tests
   pass. CI target/cold-seed fixes are staged; full verification and push next.
+- 2026-07-14: **!82 MERGED (`64c097dc`, squash=false).** Closing pipeline 30750
+  was fully green: full browser corpus, workspace + macOS Rust, Android + iOS
+  native builds, desktop smoke, and cross-platform sync (28/28 CI scenarios;
+  two registry-declared watcher skips). The sync-contract repair deleted 1,111
+  net lines from the stale pre-!80 manager/tests while preserving the one
+  Rust-store rescan edge. Three stale pipelines for !79/!85/!87 were canceled
+  so only one heavyweight MR used CI at a time; future MRs rebase onto the new
+  main and follow its newly-landed pipeline rules sequentially.
