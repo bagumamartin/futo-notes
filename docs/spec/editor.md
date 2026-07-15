@@ -51,6 +51,20 @@ futo-notes-ffi `EditorEngine`
   adapters are conformance-checked against the same Markdown fixture corpus as
   CM6. → futo-notes-ffi `EditorEngine`, TextKitAdapterConformanceTests.swift,
   NativeEditorConformanceTest.kt
+- Every CM6-supported editor fixture, toolbar command, and native interaction
+  appears as a generated row in the native-vs-CM6 parity matrix. Each row names
+  its fixture, real input sequence, required observations, platform result, and
+  evidence; adding a supported CM6 feature without a matrix row is a spec
+  failure. → `factories/native-cm6-factory/matrix.ts`
+- A native-vs-CM6 matrix row passes only when the same platform-delivered input
+  sequence produces the declared document, selection, focus, keyboard,
+  persistence, rendered-semantics, and geometry outcomes on both legs. Directly
+  calling an adapter seam is supporting evidence, never the sole proof of a
+  tap, swipe, key, or IME behavior. → `factories/native-cm6-factory/AGENTS.md`
+- Native-editor parity is complete only when every matrix row is PASS on both
+  iOS and Android or is linked to an explicit inline spec gap. Screenshots and
+  manual review are supplementary evidence and cannot replace structural or
+  interaction assertions. → `factories/native-cm6-factory/matrix.ts`
 
 ## Cursor
 
@@ -84,6 +98,14 @@ futo-notes-ffi `EditorEngine`
 - Lists: ordered, unordered, nested, and task checkboxes (checked / unchecked /
   uppercase `X`) — rendered as a real control: an outlined rounded box when
   open, an accent-filled rounded box with a checkmark when done.
+- Each unordered-list nesting level adds a 24 pt/dp base inset, matching CM6's
+  24 px inset; including the marker run, the rendered marker-to-marker screen
+  position advances about 31.2 logical px. Rendered bullets cycle `•`, `◦`,
+  `▪` at depths 0, 1, and 2, then repeat. The raw Markdown marker is shown
+  instead while that marker is revealed for editing.
+  → `nested-list-geometry` native-vs-CM6 factory scenario
+  > **Gap (native parity):** The full-native iOS and Android adapters currently
+  > use a 20 pt/dp nesting step while CM6 uses 24 px.
 - A list item that wraps does **not** hanging-indent its continuation lines:
   wrapped lines start at the left margin — only the first visual line carries
   the nesting indent + marker. Applies to bullets, ordered items, and task
@@ -192,8 +214,15 @@ native shells edit tags as text in the body, which is not a gap.
 
 ## Interactive elements
 
-- Tapping a task checkbox toggles `[ ]`/`[x]` in the source and autosaves —
-  no cursor placement needed.
+- Tapping a task checkbox consumes the tap, toggles `[ ]`/`[x]` in the source,
+  and autosaves while preserving the editor's selection/caret; the tap never
+  falls through to ordinary text placement. CM6 may focus its editor wrapper
+  and let the platform show a keyboard while keeping the selection fixed, so
+  focus/keyboard bookkeeping alone is not a checkbox parity failure.
+  → `checkbox-toggle` native-vs-CM6 factory scenario
+  > **Gap (iOS):** The full-native editor's checkbox recognizer currently runs
+  > simultaneously with UITextView's caret recognizer, so the task toggles but
+  > the caret can also move to the tapped line.
 - Table cells are individually editable in place; Tab/Shift+Tab move between
   cells; Enter on the last row appends a row; structure is revalidated on each
   edit. A cell context menu (desktop right-click) inserts/deletes rows/columns.

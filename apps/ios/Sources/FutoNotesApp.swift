@@ -27,7 +27,9 @@ struct FutoNotesApp: App {
     var body: some Scene {
         WindowGroup {
             #if DEBUG
-                if ProbeHub.harnessEnabled {
+                if ProbeHub.parityHarnessEnabled {
+                    ParityHarnessView().ignoresSafeArea()
+                } else if ProbeHub.harnessEnabled {
                     ProbeHarnessView().ignoresSafeArea()
                 } else {
                     appRoot

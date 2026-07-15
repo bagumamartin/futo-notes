@@ -943,9 +943,9 @@
         fns[name]?.(v);
       };
       w.__cmGetView = () => view;
-      // Factory driver: window.__driver, used by factory/judge to compare
+      // Factory driver: window.__driver, used by the Obsidian factory to compare
       // FUTO Notes's editor state against Obsidian's.
-      import('../../factory/driver/futoNotes').then(({ installDriver }) => {
+      import('../../factories/obsidian-factory/driver/futoNotes').then(({ installDriver }) => {
         if (view) installDriver(view);
       });
     }

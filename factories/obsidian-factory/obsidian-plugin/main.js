@@ -4,7 +4,7 @@
 // localhost HTTP since the judge process is external to Obsidian. Runs
 // only on desktop (Node http module is available in Electron).
 //
-// The shape returned by /state mirrors factory/driver/protocol.ts.
+// The shape returned by /state mirrors obsidian-factory/driver/protocol.ts.
 // classToKind logic is duplicated here in JS; if the canonical mapping
 // in protocol.ts changes, update this too.
 
@@ -246,7 +246,7 @@ function isWidgetEl(el) {
   );
 }
 
-// Mirror of factory/driver/semanticKind.ts. Kept inline because Obsidian
+// Mirror of obsidian-factory/driver/semanticKind.ts. Kept inline because Obsidian
 // loads main.js as a single bundle with no module resolution back to
 // the host repo.
 function classToKind(classes) {

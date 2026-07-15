@@ -20,7 +20,7 @@ import org.json.JSONObject
 
 /**
  * Read-only debug hook for the Android interaction judge
- * (`tests/interaction-judge/`). Exposes the currently-mounted editor's
+ * (`factories/native-cm6-factory/`). Exposes the currently-mounted editor's
  * interaction state to the host harness over `adb shell content query`.
  *
  * Registered ONLY in the debug manifest (`src/debug/AndroidManifest.xml`), so

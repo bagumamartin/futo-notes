@@ -12,12 +12,12 @@ Milkdown's Prosemirror round-trip didn't work for our content model, and we've b
 markdown-spec/cases/**.yaml            ← scenario corpus (existing, reused)
        │
        ▼
-factory/judge/run.ts                   ← orchestrator: launches everything, runs the loop
+factories/obsidian-factory/judge/run.ts                   ← orchestrator: launches everything, runs the loop
        │     ┌─────────────────────────────┐
        │     │ Playwright (chromium)       │
        │     │   ↓ goto localhost:5173     │
        │     │   ↓ window.__driver         │  ← futo-notes driver
-       │     │     (factory/driver/        │
+       │     │     (factories/obsidian-factory/driver/        │
        │     │      futoNotes.ts wired     │
        │     │      from MarkdownEditor)   │
        │     └─────────────────────────────┘
@@ -32,10 +32,10 @@ factory/judge/run.ts                   ← orchestrator: launches everything, ru
              └─────────────────────────────┘
        │
        ▼
-factory/judge/diff.ts                  ← structural diff (cursor, selection, decorations, visibleText)
+factories/obsidian-factory/judge/diff.ts                  ← structural diff (cursor, selection, decorations, visibleText)
        │
        ▼
-factory/captures/last-run.json         ← {summary, reports[]} for inspection
+factories/obsidian-factory/captures/last-run.json         ← {summary, reports[]} for inspection
 ```
 
 Both editors expose the same `__driver` API on their `window`, so the runner is editor-agnostic — `runOnEditor(page, ...)` works for either.
@@ -44,26 +44,26 @@ Both editors expose the same `__driver` API on their `window`, so the runner is 
 
 | Path | Purpose |
 |---|---|
-| `factory/driver/protocol.ts` | TS types for `Driver`, `DriverState`, `DriverEvent`, `DecoratedRange`, `ElementKind` |
-| `factory/driver/semanticKind.ts` | Maps raw CSS classes → canonical `ElementKind`. Order matters: marker classes (cm-formatting-*, cm-md-inline-marker) win over text classes (cm-em, cm-strong) |
-| `factory/driver/futoNotes.ts` | Installs `window.__driver` against the live CM6 view in dev builds. Wired from `src/components/MarkdownEditor.svelte` inside the existing `if (import.meta.env.DEV)` block |
-| `factory/judge/run.ts` | The whole show. Mutates Obsidian's vault registry, launches flatpak Obsidian with CDP, connects via Playwright, installs the Obsidian-side `__driver` in-page, runs the scenario loop, restores the registry on exit |
-| `factory/judge/diff.ts` | `diffStates(sf, ob) → Divergence[]` plus `summarize(reports)` |
-| `factory/judge/layoutInvariants.ts` | SF-only geometric / computed-style assertions — runs in one `page.evaluate` per scenario, surfaces `layout-violation` divergences |
-| `factory/judge/visualDiff.ts` | Phase-1 visual oracle: clip-bounded screenshot per editor + pixel diff via `pixelmatch` |
-| `factory/judge/visualReport.ts` | Generates `factory/captures/visual-report.html` — side-by-side SF/OB/diff PNGs sorted by drift |
-| `factory/themes/neutral.css` | Stripped theme injected into both pages so any pixel difference is structural, not chrome |
-| `factory/obsidian-plugin/` | Earlier attempt: an HTTP plugin. Not used (CDP path replaced it). Kept as fallback |
-| `factory/captures/last-run.json` | Most recent report. `{summary: {total, passed, errored, satisfaction, buckets}, reports: [{name, complexity, satisfaction, divergences[], futoNotes, obsidian}]}` |
-| `factory/captures/screenshots/` | `<name>.{sf,ob,diff}.png` for each scenario in the curated visual set (regenerated each `factory-visual` run, gitignored) |
-| `factory/captures/visual-report.html` | Side-by-side viewer + LLM-judge entry point (gitignored) |
-| `factory/captures/obsidian-vault/` | Throwaway vault Obsidian opens. Recreated each run |
+| `factories/obsidian-factory/driver/protocol.ts` | TS types for `Driver`, `DriverState`, `DriverEvent`, `DecoratedRange`, `ElementKind` |
+| `factories/obsidian-factory/driver/semanticKind.ts` | Maps raw CSS classes → canonical `ElementKind`. Order matters: marker classes (cm-formatting-*, cm-md-inline-marker) win over text classes (cm-em, cm-strong) |
+| `factories/obsidian-factory/driver/futoNotes.ts` | Installs `window.__driver` against the live CM6 view in dev builds. Wired from `src/components/MarkdownEditor.svelte` inside the existing `if (import.meta.env.DEV)` block |
+| `factories/obsidian-factory/judge/run.ts` | The whole show. Mutates Obsidian's vault registry, launches flatpak Obsidian with CDP, connects via Playwright, installs the Obsidian-side `__driver` in-page, runs the scenario loop, restores the registry on exit |
+| `factories/obsidian-factory/judge/diff.ts` | `diffStates(sf, ob) → Divergence[]` plus `summarize(reports)` |
+| `factories/obsidian-factory/judge/layoutInvariants.ts` | SF-only geometric / computed-style assertions — runs in one `page.evaluate` per scenario, surfaces `layout-violation` divergences |
+| `factories/obsidian-factory/judge/visualDiff.ts` | Phase-1 visual oracle: clip-bounded screenshot per editor + pixel diff via `pixelmatch` |
+| `factories/obsidian-factory/judge/visualReport.ts` | Generates `factories/obsidian-factory/captures/visual-report.html` — side-by-side SF/OB/diff PNGs sorted by drift |
+| `factories/obsidian-factory/themes/neutral.css` | Stripped theme injected into both pages so any pixel difference is structural, not chrome |
+| `factories/obsidian-factory/obsidian-plugin/` | Earlier attempt: an HTTP plugin. Not used (CDP path replaced it). Kept as fallback |
+| `factories/obsidian-factory/captures/last-run.json` | Most recent report. `{summary: {total, passed, errored, satisfaction, buckets}, reports: [{name, complexity, satisfaction, divergences[], futoNotes, obsidian}]}` |
+| `factories/obsidian-factory/captures/screenshots/` | `<name>.{sf,ob,diff}.png` for each scenario in the curated visual set (regenerated each `factory-visual` run, gitignored) |
+| `factories/obsidian-factory/captures/visual-report.html` | Side-by-side viewer + LLM-judge entry point (gitignored) |
+| `factories/obsidian-factory/captures/obsidian-vault/` | Throwaway vault Obsidian opens. Recreated each run |
 
 ## How a run works
 
 1. Load YAML scenarios via `markdown-spec/loader.ts`. Filters: `--max N`, `--filter <name-substring>`, `--no-moves`.
 2. Start (or reuse) Vite dev on `localhost:5173`.
-3. `setupVault()` writes plugin/config files into `factory/captures/obsidian-vault/.obsidian/` (the factory plugin is copied in too, but the CDP path doesn't need it).
+3. `setupVault()` writes plugin/config files into `factories/obsidian-factory/captures/obsidian-vault/.obsidian/` (the factory plugin is copied in too, but the CDP path doesn't need it).
 4. `prepareObsidianRegistry()` backs up `~/.var/app/md.obsidian.Obsidian/config/obsidian/obsidian.json`, sets every existing vault to `open: false`, registers our factory vault under a stable hex id (`fac701ffac701ff0`) with `open: true`. Cleanup restores the original.
 5. `flatpak kill md.obsidian.Obsidian` (in case one is up), then `flatpak run md.obsidian.Obsidian --remote-debugging-port=9876 <vault>`.
 6. Wait for CDP, `chromium.connectOverCDP`, find the renderer page whose title matches `Obsidian`, evaluate that `window.app.workspace` exists.
@@ -76,7 +76,7 @@ Both editors expose the same `__driver` API on their `window`, so the runner is 
     - `__driver.dispatch(events)` then `__driver.state()`.
     - Same call against the Obsidian page.
     - `diffStates(sf, ob) → Divergence[]`.
-11. Write `factory/captures/last-run.json` and `flatpak kill` + restore registry on exit.
+11. Write `factories/obsidian-factory/captures/last-run.json` and `flatpak kill` + restore registry on exit.
 
 In daemon mode, steps 2–9 run once at `factory-up`. Each `factory-run` then re-enters step 10 (the scenario loop) against the already-booted pages and writes a fresh `last-run.json`; teardown only happens at `factory-down`.
 
@@ -112,7 +112,7 @@ Things that cost real time on the 2026-06-25 list/task reveal pass. Read these b
 
 - **The decoration diff is BLIND to CSS-pseudo glyphs — screenshot to settle list-marker reveal.** Obsidian draws the `•`/`◦` bullet via CSS on `.cm-formatting-list-ul` (a `::before`/list-style), *not* a DOM widget. So the decoration walk reports the **identical** `cm-formatting-list-ul text="- "` whether Obsidian is showing a dimmed raw `-` (caret on the marker) or a rendered `•` (caret elsewhere). `visibleText` is no help either — it's `innerText`, which includes the hidden source `-`. The only way to know which state Obsidian is in is a **screenshot** (`page.screenshot` with a clip around the line). Tasks differ: Obsidian's checkbox *is* a widget, so the decoration set genuinely changes (markers present ⇄ absent) and the bucket diff catches it. Bullets don't — trust pixels, not buckets, for unordered-list reveal.
 - **A 1-line probe doc can't distinguish "reveal on line" from "reveal in marker".** In a single-line doc the caret is *always* on the list line, so you can't tell whether a marker reveals because the caret is on the line or specifically inside the `[markerStart, contentStart)` range. Park the caret on a **second, non-list line** to capture the fully-rendered ("off-line") state, and probe several columns (0, mid-marker, contentStart, mid-word) to find the exact reveal boundary. Ground truth from that pass: both bullets and tasks reveal iff the caret is in the half-open marker range `[markerStart, contentStart)` — a caret *at* the first content char re-renders the widget.
-- **Run WITH moves for cursor-reveal work.** The justfile recipes (`factory-judge`, `factory-run`, `factory-watch`) all pass `--no-moves`, which filters out exactly the arrow-key scenarios that exercise reveal. Drive the client directly without it: `pnpm exec tsx factory/judge/run.ts run --filter <name>` (optionally `--reload` to force-refresh the futo-notes page after an edit).
+- **Run WITH moves for cursor-reveal work.** The justfile recipes (`factory-judge`, `factory-run`, `factory-watch`) all pass `--no-moves`, which filters out exactly the arrow-key scenarios that exercise reveal. Drive the client directly without it: `pnpm exec tsx factories/obsidian-factory/judge/run.ts run --filter <name>` (optionally `--reload` to force-refresh the futo-notes page after an edit).
 - **Tear the daemon down before running the Playwright web suite.** The daemon owns vite on `:5173` *and* a chromium attached to it. While it's up, `pnpm exec playwright test` can't run: own-server mode dies with "5173 is already used", and `PLAYWRIGHT_REUSE_DEV_SERVER=1` reuse makes every test hit its 30s timeout (two chromiums fighting over one HMR server). `run down` first, then run Playwright, then reboot. (Also: pipe a Playwright run through `| tail` and you lose its real exit code — `tail` exits 0 even when every test failed.)
 - **Ad-hoc headless screenshots of the app render unstyled/blank.** A bare `chromium.launch()` + `goto('localhost:5173')` screenshot comes back white even though the DOM is fully present — theme tokens/fonts don't apply like they do on the daemon's themed page. Verify via `innerText` or the aria snapshot, not the pixels; or reuse the factory's own `captureEditorScreenshot` (it injects the neutral theme). Don't waste time chasing a "blank" screenshot — check the DOM.
 - **Registry restore is now crash-safe — but a boot-time kill still needs one more run to heal.** `prepareObsidianRegistry` sanitizes the factory vault out of the backup and refuses to overwrite an existing `obsidian.json.factory-bak`, so a run killed mid-flight no longer poisons the next run's backup (this previously stranded the user's Obsidian on the factory vault, with all real vaults closed). Cleanup still only runs on graceful exit / SIGINT / SIGTERM *after* boot — if you `kill -9` during the ~10s boot, `obsidian.json` stays pointed at the factory vault until the **next** factory command self-heals it (or restore by hand: drop the `fac701ffac701ff0` entry, reopen the real vault, delete `obsidian.json.factory-bak` + `fac701ffac701ff0.json`).
@@ -142,11 +142,11 @@ just factory-watch                  # re-run on save of editor source files
 just factory-down                   # tell daemon to shut down
 
 # Underneath all of the above:
-pnpm exec tsx factory/judge/run.ts                       # one-shot
-pnpm exec tsx factory/judge/run.ts daemon                # boot daemon
-pnpm exec tsx factory/judge/run.ts run [opts]            # client run
-pnpm exec tsx factory/judge/run.ts watch [opts]          # client watch
-pnpm exec tsx factory/judge/run.ts down                  # client shutdown
+pnpm exec tsx factories/obsidian-factory/judge/run.ts                       # one-shot
+pnpm exec tsx factories/obsidian-factory/judge/run.ts daemon                # boot daemon
+pnpm exec tsx factories/obsidian-factory/judge/run.ts run [opts]            # client run
+pnpm exec tsx factories/obsidian-factory/judge/run.ts watch [opts]          # client watch
+pnpm exec tsx factories/obsidian-factory/judge/run.ts down                  # client shutdown
 
 # Common flags (all modes / both client and one-shot):
 --filter <name-substring>   # subset by scenario name
@@ -165,7 +165,7 @@ otherwise, `2` on infra error.
 
 `factory-up` runs the same boot sequence as one-shot (dev server,
 Obsidian launch, chromium connect, both `__driver`s installed) but then
-binds a Unix socket at `factory/captures/daemon.sock` and waits.
+binds a Unix socket at `factories/obsidian-factory/captures/daemon.sock` and waits.
 
 Clients connect, send a single newline-delimited JSON command, and read
 NDJSON progress events back:
@@ -198,7 +198,7 @@ as you've learned what you needed.
 
 ```bash
 node -e "
-const r = require('./factory/captures/last-run.json');
+const r = require('./factories/obsidian-factory/captures/last-run.json');
 console.log(r.summary);
 for (const rep of r.reports.filter(rr => rr.divergences.length).slice(0,5)) {
   console.log('\n===', rep.name);
@@ -223,22 +223,22 @@ hold; a divergence is whichever oracle flags first.
 
 The visual oracle is two phases:
 
-- **Phase 1 (automated):** `just factory-visual` injects `factory/themes/neutral.css` into both pages, screenshots a clip box around just the rendered lines for every scenario in `VISUAL_SCENARIO_NAMES` (in `visualDiff.ts`), and runs `pixelmatch` with a 0.1 threshold and 1% tolerance. Drift over tolerance becomes a `visual-divergence`. Output: `factory/captures/screenshots/` and `factory/captures/visual-report.html`.
+- **Phase 1 (automated):** `just factory-visual` injects `factories/obsidian-factory/themes/neutral.css` into both pages, screenshots a clip box around just the rendered lines for every scenario in `VISUAL_SCENARIO_NAMES` (in `visualDiff.ts`), and runs `pixelmatch` with a 0.1 threshold and 1% tolerance. Drift over tolerance becomes a `visual-divergence`. Output: `factories/obsidian-factory/captures/screenshots/` and `factories/obsidian-factory/captures/visual-report.html`.
 
 - **Phase 2 (Claude Code as LLM judge):** open the report or hand Claude the screenshot pair paths. Claude reads them via the Read tool (vision-capable) and describes *what* changed — not just that drift exists. Pixel diff says "8% drift"; Claude says "headings render at the inner-text size, not the line size" or "bold inside heading isn't visually heavier." This is where the actual bug-hunting happens. Don't gate CI on it — non-deterministic across runs.
 
-Workflow: run `just factory-visual`, look at the report, then say "review the visual report" and Claude will read each pair under `factory/captures/screenshots/` and surface the structural differences.
+Workflow: run `just factory-visual`, look at the report, then say "review the visual report" and Claude will read each pair under `factories/obsidian-factory/captures/screenshots/` and surface the structural differences.
 
 ### Adding a visual scenario
 
 1. Add (or use an existing) YAML scenario in `markdown-spec/cases/**`.
-2. Add the scenario name to `VISUAL_SCENARIO_NAMES` in `factory/judge/visualDiff.ts`. Keep the set tight — pixel diff is fragile, and we'd rather look at 20 carefully than 218 carelessly.
-3. Re-run `just factory-visual`. The diff PNG is in `factory/captures/screenshots/<name>.diff.png`.
-4. If the drift is real, fix and iterate. If the drift is theme-noise, tighten `factory/themes/neutral.css` until both editors render identical pixels for that case.
+2. Add the scenario name to `VISUAL_SCENARIO_NAMES` in `factories/obsidian-factory/judge/visualDiff.ts`. Keep the set tight — pixel diff is fragile, and we'd rather look at 20 carefully than 218 carelessly.
+3. Re-run `just factory-visual`. The diff PNG is in `factories/obsidian-factory/captures/screenshots/<name>.diff.png`.
+4. If the drift is real, fix and iterate. If the drift is theme-noise, tighten `factories/obsidian-factory/themes/neutral.css` until both editors render identical pixels for that case.
 
 ### Adding a layout invariant
 
-Each invariant is one `{ name, description, fn }` entry in the `INVARIANTS_SOURCE` string in `factory/judge/layoutInvariants.ts`. The `fn` runs in-page and returns:
+Each invariant is one `{ name, description, fn }` entry in the `INVARIANTS_SOURCE` string in `factories/obsidian-factory/judge/layoutInvariants.ts`. The `fn` runs in-page and returns:
 
 - `null` → not applicable (e.g., no list line present in this scenario)
 - `undefined` → applicable and passing
@@ -273,6 +273,6 @@ const visible =
 
 1. **Inline-link decorations on cursor reveal.** When the cursor is on a markdown link, SF strips all link decorations (showing raw text), Obsidian keeps `link-marker`/`link-text`/`link-url` mark decorations (so brackets are dimmed, URL is colored). Change `processLink` in `liveMarkdownTransform.ts` to emit mark decorations when the link is revealed, mirroring the pattern already used by emphasis/strikethrough.
 2. **External-link affordance.** Obsidian appends a 0-width `external-link` widget after every external markdown link. SF doesn't. Worth adopting regardless — gives users the "this leaves the app" cue.
-3. **Pick the highest-leverage divergence and converge.** After each run, look at `factory/captures/last-run.json`'s `summary.buckets` for the top-line counts, and group `decoration-only-in-*` divergences by their leading kind token to find the biggest sub-buckets — `factory-summary` does the worst-scenarios cut, but a one-liner over `reports[].divergences[].detail` gives you per-kind counts. Pick the biggest, find a representative scenario in the report (full `futoNotes` and `obsidian` `DriverState` are included), and trace it to a code path in `liveMarkdownTransform.ts`.
-4. **Add a holdout corpus.** Today every scenario is open and the agent can read the YAML. Once the worker agent is autonomous, hold back a parallel set in `factory/holdout/` (gitignored) so merges are gated on satisfaction the agent can't peek at.
+3. **Pick the highest-leverage divergence and converge.** After each run, look at `factories/obsidian-factory/captures/last-run.json`'s `summary.buckets` for the top-line counts, and group `decoration-only-in-*` divergences by their leading kind token to find the biggest sub-buckets — `factory-summary` does the worst-scenarios cut, but a one-liner over `reports[].divergences[].detail` gives you per-kind counts. Pick the biggest, find a representative scenario in the report (full `futoNotes` and `obsidian` `DriverState` are included), and trace it to a code path in `liveMarkdownTransform.ts`.
+4. **Add a holdout corpus.** Today every scenario is open and the agent can read the YAML. Once the worker agent is autonomous, hold back a parallel set in `factories/obsidian-factory/holdout/` (gitignored) so merges are gated on satisfaction the agent can't peek at.
 5. **Visual diff layer.** Once structural is green, normalize themes and screenshot-diff. Last priority — structural catches ~95%.

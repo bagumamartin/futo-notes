@@ -10,13 +10,13 @@
 //
 // `just spec-gaps` / `just spec-gaps-check` wrap these.
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const SPEC_DIR = path.join(ROOT, 'docs/spec');
-const OUT = path.join(SPEC_DIR, 'GAPS.md');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SPEC_DIR = path.join(ROOT, "docs/spec");
+const OUT = path.join(SPEC_DIR, "GAPS.md");
 const MAX_AGE_DAYS = 90;
 
 // Match a gap blockquote, allowing an optional parenthetical qualifier between
@@ -34,23 +34,25 @@ function collectGaps() {
   const gaps = [];
   const files = fs
     .readdirSync(SPEC_DIR)
-    .filter((f) => f.endsWith('.md') && f !== 'GAPS.md' && f !== 'README.md')
+    .filter((f) => f.endsWith(".md") && f !== "GAPS.md" && f !== "README.md")
     .sort();
   for (const file of files) {
-    const lines = fs.readFileSync(path.join(SPEC_DIR, file), 'utf8').split('\n');
+    const lines = fs
+      .readFileSync(path.join(SPEC_DIR, file), "utf8")
+      .split("\n");
     for (let i = 0; i < lines.length; i++) {
       if (!GAP_LINE_RE.test(lines[i])) continue;
       const start = i;
       const block = [];
       while (i < lines.length && /^\s*>/.test(lines[i])) {
-        block.push(lines[i].replace(/^\s*>\s?/, ''));
+        block.push(lines[i].replace(/^\s*>\s?/, ""));
         i++;
       }
       i--;
       const text = block
-        .join(' ')
-        .replace(GAP_STRIP_RE, (_m, q) => (q ? q.trim() + ' ' : ''))
-        .replace(/\s+/g, ' ')
+        .join(" ")
+        .replace(GAP_STRIP_RE, (_m, q) => (q ? q.trim() + " " : ""))
+        .replace(/\s+/g, " ")
         .trim();
       gaps.push({ file, line: start + 1, text });
     }
@@ -68,20 +70,21 @@ function collectGaps() {
 
 function read(rel) {
   try {
-    return fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    return fs.readFileSync(path.join(ROOT, rel), "utf8");
   } catch {
-    return '';
+    return "";
   }
 }
 
 function ktScreenFiles() {
-  const dir = path.join(ROOT, 'apps/android/app/src/main/java');
+  const dir = path.join(ROOT, "apps/android/app/src/main/java");
   const out = [];
   const walk = (d) => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
       const p = path.join(d, e.name);
       if (e.isDirectory()) walk(p);
-      else if (e.name.endsWith('.kt') && e.name !== 'NotesStore.kt') out.push(p);
+      else if (e.name.endsWith(".kt") && e.name !== "NotesStore.kt")
+        out.push(p);
     }
   };
   if (fs.existsSync(dir)) walk(dir);
@@ -91,35 +94,74 @@ function ktScreenFiles() {
 const PROBES = [
   {
     match: /Android native has no move UI/,
-    closed: () => ktScreenFiles().some((f) => /\.moveNote\(/.test(fs.readFileSync(f, 'utf8'))),
-    hint: 'an Android screen now calls store.moveNote() — move UI may exist.',
+    closed: () =>
+      ktScreenFiles().some((f) =>
+        /\.moveNote\(/.test(fs.readFileSync(f, "utf8")),
+      ),
+    hint: "an Android screen now calls store.moveNote() — move UI may exist.",
   },
   {
     match: /Android native has no New Folder affordance/,
     closed: () =>
-      ktScreenFiles().some((f) => /New Folder|\.createFolder\(/.test(fs.readFileSync(f, 'utf8'))),
-    hint: 'an Android screen now references folder creation.',
+      ktScreenFiles().some((f) =>
+        /New Folder|\.createFolder\(/.test(fs.readFileSync(f, "utf8")),
+      ),
+    hint: "an Android screen now references folder creation.",
   },
   {
     match: /Android native has no folder-delete UI/,
     closed: () =>
-      ktScreenFiles().some((f) => /\.deleteFolder\(|Delete folder/i.test(fs.readFileSync(f, 'utf8'))),
-    hint: 'an Android screen now references folder deletion.',
+      ktScreenFiles().some((f) =>
+        /\.deleteFolder\(|Delete folder/i.test(fs.readFileSync(f, "utf8")),
+      ),
+    hint: "an Android screen now references folder deletion.",
   },
   {
     match: /iOS.* app has no Settings surface/,
     closed: () =>
-      fs.existsSync(path.join(ROOT, 'apps/ios/Sources')) &&
-      fs.readdirSync(path.join(ROOT, 'apps/ios/Sources')).some((f) => /settings/i.test(f)),
-    hint: 'apps/ios/Sources now has a Settings file.',
+      fs.existsSync(path.join(ROOT, "apps/ios/Sources")) &&
+      fs
+        .readdirSync(path.join(ROOT, "apps/ios/Sources"))
+        .some((f) => /settings/i.test(f)),
+    hint: "apps/ios/Sources now has a Settings file.",
   },
   {
     match: /title places the cursor at the start of the prefilled "Untitled"/,
     closed: () =>
       /TextFieldValue|TextRange|selectAll/.test(
-        read('apps/android/app/src/main/java/com/futo/notes/ui/NoteEditorScreen.kt'),
+        read(
+          "apps/android/app/src/main/java/com/futo/notes/ui/NoteEditorScreen.kt",
+        ),
       ),
-    hint: 'NoteEditorScreen.kt now manages the title selection — the prefill may be select-all’d.',
+    hint: "NoteEditorScreen.kt now manages the title selection — the prefill may be select-all’d.",
+  },
+  {
+    match: /20 pt\/dp nesting step while CM6 uses 24 px/,
+    closed: () => {
+      const ios = read("apps/ios/Sources/EditorTextKitView.swift");
+      const android = read(
+        "apps/android/app/src/main/java/com/futo/notes/editor/NativeEditorView.kt",
+      );
+      return (
+        /CGFloat\(indentLevel\) \* 24/.test(ios) &&
+        /indentLevel\.toInt\(\) \* 24 \* resources\.displayMetrics\.density/.test(
+          android,
+        )
+      );
+    },
+    hint: "both native list adapters now use the CM6 24-unit nesting step.",
+  },
+  {
+    match:
+      /checkbox recognizer currently runs simultaneously with UITextView's caret recognizer/,
+    closed: () => {
+      const swift = read("apps/ios/Sources/EditorTextKitView.swift");
+      const method = swift.match(
+        /shouldRecognizeSimultaneouslyWith otherGestureRecognizer:[\s\S]{0,240}?\n\s*}\n/,
+      )?.[0];
+      return !!method && !/\n\s*true\s*\n/.test(method);
+    },
+    hint: "the iOS tap recognizer is no longer unconditionally simultaneous — verify checkbox taps are consumed.",
   },
 ];
 
@@ -144,7 +186,7 @@ flag gaps the codebase suggests have been implemented.
     for (const g of list) {
       md += `- [${file}:${g.line}](${file}#L${g.line}) — ${g.text}\n`;
     }
-    md += '\n';
+    md += "\n";
   }
   md += `_${gaps.length} gaps._\n`;
   return md;
@@ -155,16 +197,18 @@ flag gaps the codebase suggests have been implemented.
 const mode = process.argv[2];
 const gaps = collectGaps();
 
-if (mode === '--write') {
+if (mode === "--write") {
   fs.writeFileSync(OUT, render(gaps));
   console.log(`Wrote ${path.relative(ROOT, OUT)} (${gaps.length} gaps).`);
-} else if (mode === '--check') {
+} else if (mode === "--check") {
   let failed = false;
 
   const expected = render(gaps);
-  const actual = fs.existsSync(OUT) ? fs.readFileSync(OUT, 'utf8') : '';
+  const actual = fs.existsSync(OUT) ? fs.readFileSync(OUT, "utf8") : "";
   if (expected !== actual) {
-    console.error('GAPS.md is stale — run `just spec-gaps` and commit the result.');
+    console.error(
+      "GAPS.md is stale — run `just spec-gaps` and commit the result.",
+    );
     failed = true;
   }
 
@@ -175,7 +219,7 @@ if (mode === '--write') {
           `Closure probe fired for ${gap.file}:${gap.line}\n` +
             `  gap:  ${gap.text.slice(0, 100)}…\n` +
             `  hint: ${probe.hint}\n` +
-            `  → verify the behavior, then update/remove the Gap note (and run \`just spec-gaps\`).`
+            `  → verify the behavior, then update/remove the Gap note (and run \`just spec-gaps\`).`,
         );
         failed = true;
       }
@@ -189,15 +233,16 @@ if (mode === '--write') {
     const age = (today - new Date(`${m[0]}T00:00:00Z`)) / 86_400_000;
     if (age > MAX_AGE_DAYS) {
       console.warn(
-        `note: ${gap.file}:${gap.line} was observed ${m[0]} (${Math.round(age)}d ago) — consider re-verifying.`
+        `note: ${gap.file}:${gap.line} was observed ${m[0]} (${Math.round(age)}d ago) — consider re-verifying.`,
       );
     }
   }
 
   if (failed) process.exit(1);
-  console.log(`Gap inventory OK (${gaps.length} gaps, ${PROBES.length} probes).`);
-}
-else {
-  console.error('usage: node scripts/spec-gaps.mjs --write | --check');
+  console.log(
+    `Gap inventory OK (${gaps.length} gaps, ${PROBES.length} probes).`,
+  );
+} else {
+  console.error("usage: node scripts/spec-gaps.mjs --write | --check");
   process.exit(2);
 }

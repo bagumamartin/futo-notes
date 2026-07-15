@@ -2027,6 +2027,34 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
             .put("visible", bottom > loc[1] && top < loc[1] + height)
     }
 
+    /** Rendered list-marker geometry for the parity factory. Coordinates are
+     * absolute screen pixels; logical-unit comparison happens host-side. */
+    private fun lineGeometryJson(line: Int, loc: IntArray, lay: android.text.Layout): JSONObject {
+        val editable = text ?: return JSONObject().put("valid", false)
+        val starts = lineStarts(editable)
+        if (line !in starts.indices) return JSONObject().put("valid", false)
+        val lineStart = starts[line]
+        val lineEnd = if (line + 1 < starts.size) starts[line + 1] - 1 else editable.length
+        val widget = engine?.lineDecor(line.toUInt())?.widgets
+            ?.firstOrNull { it.kind is WidgetKind.Bullet }
+            ?: return JSONObject().put("valid", false)
+        val markerStart = (lineStart + widget.start.toInt()).coerceIn(lineStart, lineEnd)
+        val contentStart = (lineStart + widget.end.toInt()).coerceIn(markerStart, lineEnd)
+        val glyph = editable.getSpans(markerStart, contentStart, FutoGlyphSpan::class.java)
+            .firstOrNull()?.glyph?.trim().orEmpty()
+        val indent = editable.getSpans(lineStart, lineEnd, FutoListIndentSpan::class.java)
+            .firstOrNull()?.firstLineMargin ?: 0
+        fun screenX(offset: Int): Float =
+            loc[0] + paddingLeft + lay.getPrimaryHorizontal(offset) - scrollX
+        return JSONObject()
+            .put("valid", true)
+            .put("docLine", line)
+            .put("glyph", glyph)
+            .put("indentPx", indent)
+            .put("markerLeft", screenX(markerStart))
+            .put("contentLeft", screenX(contentStart))
+    }
+
     /**
      * Full native-editor state for the interaction judge. `line >= 0` also
      * resolves that document line's on-screen rect (semantic tap target). All
@@ -2049,6 +2077,7 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         o.put("scrollY", scrollY)
         o.put("selStart", selectionStart)
         o.put("selEnd", selectionEnd)
+        o.put("focused", hasFocus())
         val eng = engine
         if (eng == null) return o.put("hasEngine", false).toString()
         o.put("hasEngine", true)
@@ -2072,7 +2101,10 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
                     .put("top", loc[1] + paddingTop + lay.getLineTop(caretVisual) - scrollY)
                     .put("bottom", loc[1] + paddingTop + lay.getLineBottom(caretVisual) - scrollY),
             )
-            if (line >= 0) o.put("lineRect", lineRectJson(line, loc, lay))
+            if (line >= 0) {
+                o.put("lineRect", lineRectJson(line, loc, lay))
+                o.put("lineGeometry", lineGeometryJson(line, loc, lay))
+            }
         }
         return o.toString()
     }

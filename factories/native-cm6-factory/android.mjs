@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-// Android interaction judge — phase 1.
+// Android native-vs-CM6 parity runner.
 //
 // Drives the SAME app twice (native-editor pref ON vs OFF → CM6 webview) with
 // IDENTICAL real input events and diffs the interaction outcome. The CM6 leg is
-// the oracle. See tests/interaction-judge/README.md for the run loop.
+// the oracle. See factories/native-cm6-factory/README.md for the run loop.
 //
-//   node tests/interaction-judge/run.mjs [--serial S] [--only name] [--keep]
+//   node factories/native-cm6-factory/android.mjs [--serial S] [--only name] [--keep]
 //
 // Native state comes from the debug ContentProvider (content://<pkg>.debug/
 // editor); CM6 state comes over CDP against the live EditorView (reached via
@@ -20,6 +20,14 @@ import path from "node:path";
 import yaml from "js-yaml";
 import WebSocket from "ws";
 
+import {
+  androidLaunchArgs,
+  caretScenarioPass,
+  editorOpenPlan,
+  resolveEditorSwipe,
+  shouldDismissIme,
+} from "./android-launch.mjs";
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SCEN_DIR = path.join(HERE, "scenarios");
 const CAP_DIR = path.join(HERE, "captures");
@@ -32,7 +40,17 @@ const flag = (name, def) => {
 };
 const has = (name) => args.includes(name);
 
-const SERIAL = flag("--serial", process.env.ANDROID_SERIAL || "35251JEHN07183");
+function discoverSerial() {
+  const devices = execFileSync("adb", ["devices"], { encoding: "utf8" })
+    .split("\n")
+    .slice(1)
+    .map((line) => line.trim().split(/\s+/))
+    .find(([, state]) => state === "device");
+  if (!devices) throw new Error("no authorized Android device or emulator found");
+  return devices[0];
+}
+
+const SERIAL = flag("--serial", process.env.ANDROID_SERIAL || null) || discoverSerial();
 const ONLY = flag("--only", null);
 const KEEP = has("--keep");
 const PKG = "com.futo.notes.dev";
@@ -57,6 +75,22 @@ function sh(cmd, opts = {}) {
 }
 function tap(x, y) {
   sh(`input tap ${Math.round(x)} ${Math.round(y)}`);
+}
+function captureScreenshot(scenario, leg) {
+  const dir = path.join(CAP_DIR, "screenshots");
+  mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${scenario}.android.${leg}.png`);
+  const png = execFileSync("adb", ["-s", SERIAL, "exec-out", "screencap", "-p"]);
+  writeFileSync(file, png);
+  return path.relative(HERE, file);
+}
+function imeVisible() {
+  try {
+    const dump = sh("dumpsys window insets");
+    const matches = [...dump.matchAll(/type=ime[^\n]*visible=(true|false)/gi)];
+    if (matches.length) return matches[matches.length - 1][1].toLowerCase() === "true";
+  } catch {}
+  return null;
 }
 function clearLogcat() {
   try {
@@ -94,7 +128,10 @@ function logcatDiag() {
   };
 }
 function swipe(s) {
-  sh(`input swipe ${s.x} ${s.y1} ${s.x} ${s.y2} ${s.durationMs}`);
+  const resolved = resolveEditorSwipe(s, provider("editor").container);
+  sh(
+    `input swipe ${Math.round(resolved.x)} ${Math.round(resolved.y1)} ${Math.round(resolved.x)} ${Math.round(resolved.y2)} ${resolved.durationMs}`,
+  );
 }
 
 function decodeB64Cursor(out) {
@@ -142,6 +179,11 @@ function readPrefs() {
     return "";
   }
 }
+function nativePref() {
+  const xml = readPrefs();
+  const match = xml.match(/<boolean name="native_editor_enabled" value="(true|false)"/);
+  return match ? match[1] === "true" : false;
+}
 // Flip native_editor_enabled in the app's SharedPreferences. Force-stops first
 // (the pref is read at screen composition, and a running app would clobber the
 // file on exit). Edits IN PLACE via base64 through run-as so nothing else in
@@ -184,7 +226,7 @@ function removeNote(name) {
 }
 
 function launchApp() {
-  sh(`monkey -p ${PKG} -c android.intent.category.LAUNCHER 1`, {
+  adb(androidLaunchArgs(PKG), {
     stdio: "ignore",
   });
 }
@@ -214,18 +256,24 @@ async function openNoteAndWait(title, leg) {
   }
   if (!center)
     throw new Error(`note row "${title}" never appeared in the list`);
-  tap(center.x, center.y);
-  // Wait for the right editor to register with the state hook.
-  for (let i = 0; i < 40; i++) {
-    await delay(300);
-    let s;
-    try {
-      s = provider("editor");
-    } catch {
-      continue;
+  // An unfocused emulator can expose the Compose row before its rendered frame
+  // accepts input. Retry the real row tap while retaining a generous mount
+  // window; once navigation succeeds the row disappears and we only poll.
+  await delay(350);
+  for (const polls of editorOpenPlan()) {
+    const currentCenter = findRowCenter(dumpUi(), title);
+    if (currentCenter) tap(currentCenter.x, currentCenter.y);
+    for (let i = 0; i < polls; i++) {
+      await delay(300);
+      let s;
+      try {
+        s = provider("editor");
+      } catch {
+        continue;
+      }
+      if (leg === "native" && s.hasEngine) return s;
+      if (leg === "cm6" && s.container?.kind === "webview") return s;
     }
-    if (leg === "native" && s.hasEngine) return s;
-    if (leg === "cm6" && s.container?.kind === "webview") return s;
   }
   throw new Error(`editor (${leg}) never mounted for "${title}"`);
 }
@@ -402,6 +450,7 @@ async function runFling(scn, note) {
         travelCss: t.travel,
         samples: curve.length,
         curve,
+        screenshot: captureScreenshot(scn.name, key),
       };
     } else {
       const before = provider("editor").scrollY;
@@ -421,6 +470,7 @@ async function runFling(scn, note) {
         samples: curve.length,
         curve,
         logcat: logcatDiag(),
+        screenshot: captureScreenshot(scn.name, key),
       };
     }
   }
@@ -489,6 +539,10 @@ async function runCheckbox(scn, note) {
     const cdp = await connectCdp();
     const dpr = await cdp.eval("window.devicePixelRatio");
     const before = await cdp.eval("window.FutoEditor.getContent()");
+    const stateBefore = await cdp.eval(
+      cm6("return {anchor:V.state.selection.main.anchor,head:V.state.selection.main.head,focused:V.hasFocus}"),
+    );
+    const keyboardBefore = imeVisible();
     const rect = await cdp.eval(
       `(()=>{const el=document.querySelector('.cm-md-task-checkbox-wrapper');if(!el)return null;const r=el.getBoundingClientRect();return{left:r.left,top:r.top,right:r.right,bottom:r.bottom}})()`,
     );
@@ -503,6 +557,11 @@ async function runCheckbox(scn, note) {
       await delay(700);
     }
     const after = await cdp.eval("window.FutoEditor.getContent()");
+    const stateAfter = await cdp.eval(
+      cm6("return {anchor:V.state.selection.main.anchor,head:V.state.selection.main.head,focused:V.hasFocus}"),
+    );
+    const keyboardAfter = imeVisible();
+    const screenshot = captureScreenshot(scn.name, "cm6");
     cdp.close();
     teardownCdp();
     out.legs.cm6 = {
@@ -510,6 +569,15 @@ async function runCheckbox(scn, note) {
       tapped,
       docChanged: before !== after,
       checkedPresent: after.includes(scn.assert.checkedMarker),
+      selectionBefore: stateBefore,
+      selectionAfter: stateAfter,
+      selectionStable:
+        stateBefore?.anchor === stateAfter?.anchor && stateBefore?.head === stateAfter?.head,
+      focusStable: stateBefore?.focused === stateAfter?.focused,
+      keyboardBefore,
+      keyboardAfter,
+      keyboardStable: keyboardBefore == null || keyboardAfter == null || keyboardBefore === keyboardAfter,
+      screenshot,
     };
   }
 
@@ -527,6 +595,7 @@ async function runCheckbox(scn, note) {
     const before = provider(`editor?line=${scn.target.taskLine}`);
     const lr = before.lineRect;
     const hashBefore = before.textHash;
+    const keyboardBefore = imeVisible();
     let tapped = null;
     clearLogcat();
     if (lr?.valid) {
@@ -537,6 +606,7 @@ async function runCheckbox(scn, note) {
     }
     const diag = logcatDiag();
     const after = provider("editor");
+    const keyboardAfter = imeVisible();
     // Read the file to report the actual marker state on disk.
     let fileHasChecked = false;
     try {
@@ -550,19 +620,119 @@ async function runCheckbox(scn, note) {
       docChanged: hashBefore !== after.textHash,
       caretMovedTo: after.selStart,
       checkedPresent: fileHasChecked,
+      persisted: fileHasChecked,
+      selectionBefore: { anchor: before.selStart, head: before.selEnd },
+      selectionAfter: { anchor: after.selStart, head: after.selEnd },
+      selectionStable: before.selStart === after.selStart && before.selEnd === after.selEnd,
+      focusStable: before.focused === after.focused,
+      keyboardBefore,
+      keyboardAfter,
+      keyboardStable: keyboardBefore == null || keyboardAfter == null || keyboardBefore === keyboardAfter,
+      screenshot: captureScreenshot(scn.name, "native"),
       logcat: diag, // where the tap went: an "edit @" would mean a doc mutation
     };
   }
 
-  const cm6Pass = out.legs.cm6.docChanged && out.legs.cm6.checkedPresent;
+  const cm6Pass =
+    out.legs.cm6.docChanged &&
+    out.legs.cm6.checkedPresent &&
+    (!scn.assert.selectionUnchanged || out.legs.cm6.selectionStable) &&
+    (!scn.assert.focusUnchanged || out.legs.cm6.focusStable) &&
+    (!scn.assert.keyboardUnchanged || out.legs.cm6.keyboardStable);
   const nativePass =
-    out.legs.native.docChanged && out.legs.native.checkedPresent;
+    out.legs.native.docChanged &&
+    out.legs.native.checkedPresent &&
+    (!scn.assert.selectionUnchanged || out.legs.native.selectionStable) &&
+    (!scn.assert.focusUnchanged || out.legs.native.focusStable) &&
+    (!scn.assert.keyboardUnchanged || out.legs.native.keyboardStable) &&
+    (!scn.assert.persisted || out.legs.native.persisted);
   out.cm6Pass = cm6Pass;
   out.nativePass = nativePass;
-  out.pass = nativePass; // the bug being repro'd: native should FAIL here
+  out.pass = cm6Pass && nativePass;
   if (!nativePass) {
     out.divergences.push(
-      `native tap did NOT toggle the checkbox (docChanged=${out.legs.native.docChanged}, caret moved to offset ${out.legs.native.caretMovedTo}); CM6 toggled=${cm6Pass}`,
+      `native checkbox tap diverged: changed=${out.legs.native.docChanged}, checked=${out.legs.native.checkedPresent}, selectionStable=${out.legs.native.selectionStable}, focusStable=${out.legs.native.focusStable}, keyboardStable=${out.legs.native.keyboardStable}, persisted=${out.legs.native.persisted}`,
+    );
+  }
+  if (!cm6Pass) out.divergences.push("CM6 checkbox oracle did not baseline clean; inspect instrumentation");
+  return out;
+}
+
+function listGeometryVerdict(leg, expectedGlyphs, expectedStep, tolerance) {
+  const glyphsPass = JSON.stringify(leg.glyphs) === JSON.stringify(expectedGlyphs);
+  const stepsPass = leg.indentSteps.length === expectedGlyphs.length - 1 &&
+    leg.indentSteps.every((step) => Math.abs(step - expectedStep) <= tolerance);
+  return { glyphsPass, stepsPass, pass: glyphsPass && stepsPass };
+}
+
+async function runListGeometry(scn, note) {
+  const out = { legs: {}, divergences: [] };
+
+  setNativePref(false);
+  launchApp();
+  await openNoteAndWait(note.title, "cm6");
+  await delay(800);
+  let dpr = 1;
+  {
+    const cdp = await connectCdp();
+    dpr = await cdp.eval("window.devicePixelRatio");
+    const markers = await cdp.eval(`(()=>[...document.querySelectorAll('.cm-md-bullet')]
+      .filter(el => ['•','◦','▪'].includes((el.textContent||'').trim()))
+      .map(el => { const r=el.getBoundingClientRect(); return {glyph:(el.textContent||'').trim(),left:r.left,right:r.right}; }))()`);
+    const lefts = markers.map((marker) => marker.left);
+    out.legs.cm6 = {
+      glyphs: markers.map((marker) => marker.glyph),
+      markerLefts: lefts,
+      indentSteps: lefts.slice(1).map((left, index) => left - lefts[index]),
+      selection: await cdp.eval(cm6("return {anchor:V.state.selection.main.anchor,head:V.state.selection.main.head}")),
+      screenshot: captureScreenshot(scn.name, "cm6"),
+    };
+    cdp.close();
+    teardownCdp();
+  }
+
+  setNativePref(true);
+  launchApp();
+  await openNoteAndWait(note.title, "native");
+  await delay(600);
+  {
+    const geometries = [0, 1, 2].map((line) => provider(`editor?line=${line}`).lineGeometry);
+    const lefts = geometries.map((geometry) => geometry?.markerLeft / dpr);
+    out.legs.native = {
+      glyphs: geometries.map((geometry) => geometry?.glyph ?? ""),
+      markerLefts: lefts,
+      contentLefts: geometries.map((geometry) => geometry?.contentLeft / dpr),
+      reportedIndents: geometries.map((geometry) => geometry?.indentPx / dpr),
+      indentSteps: lefts.slice(1).map((left, index) => left - lefts[index]),
+      selection: (() => {
+        const state = provider("editor");
+        return { anchor: state.selStart, head: state.selEnd };
+      })(),
+      screenshot: captureScreenshot(scn.name, "native"),
+    };
+  }
+
+  const expectedGlyphs = scn.assert.glyphs;
+  const expectedStep = scn.assert.indentStep;
+  const tolerance = scn.assert.tolerance;
+  const cm6Verdict = listGeometryVerdict(out.legs.cm6, expectedGlyphs, expectedStep, tolerance);
+  const nativeVerdict = listGeometryVerdict(out.legs.native, expectedGlyphs, expectedStep, tolerance);
+  out.cm6Pass = cm6Verdict.pass;
+  out.nativePass = nativeVerdict.pass;
+  out.pass = cm6Verdict.pass && nativeVerdict.pass;
+  if (!cm6Verdict.pass) {
+    out.divergences.push(
+      `CM6 list oracle did not baseline clean: glyphs=${out.legs.cm6.glyphs.join(" ")} steps=${out.legs.cm6.indentSteps.map((n) => n.toFixed(1)).join(",")}`,
+    );
+  }
+  if (!nativeVerdict.glyphsPass) {
+    out.divergences.push(
+      `native list glyphs ${out.legs.native.glyphs.join(" ")} != CM6 contract ${expectedGlyphs.join(" ")}`,
+    );
+  }
+  if (!nativeVerdict.stepsPass) {
+    out.divergences.push(
+      `native nesting steps ${out.legs.native.indentSteps.map((n) => n.toFixed(1)).join(",")} logical px != ${expectedStep}±${tolerance}`,
     );
   }
   return out;
@@ -610,7 +780,11 @@ async function runCaretScroll(scn, note) {
     const headAfterDown = await cdp.eval(HEAD);
     const rectAfterDown = await cdp.eval(CARET_RECT);
     for (let i = 0; i < g.upSwipes; i++) {
-      swipe({ ...g.swipe, y1: g.swipe.y2, y2: g.swipe.y1 });
+      swipe({
+        ...g.swipe,
+        y1Fraction: g.swipe.y2Fraction,
+        y2Fraction: g.swipe.y1Fraction,
+      });
       await delay(g.gapMs);
     }
     await delay(g.settleMs);
@@ -634,6 +808,7 @@ async function runCaretScroll(scn, note) {
         afterDown: rectAfterDown,
         afterUp: rectAfterUp,
       },
+      screenshot: captureScreenshot(scn.name, "cm6"),
     };
   }
 
@@ -649,8 +824,11 @@ async function runCaretScroll(scn, note) {
       tap((lr.left + lr.right) / 2, (lr.top + lr.bottom) / 2);
       await delay(500);
     }
-    sh("input keyevent KEYCODE_BACK"); // drop the IME
-    await delay(400);
+    const focusedState = provider("editor");
+    if (shouldDismissIme(focusedState, imeVisible())) {
+      sh("input keyevent KEYCODE_BACK"); // drop the IME, never navigate back
+      await delay(400);
+    }
     const before = provider("editor");
     clearLogcat();
     for (let i = 0; i < g.downSwipes; i++) {
@@ -661,7 +839,11 @@ async function runCaretScroll(scn, note) {
     const scrollDiag = logcatDiag(); // did onSelectionChanged/edit fire during scroll?
     const afterDown = provider("editor");
     for (let i = 0; i < g.upSwipes; i++) {
-      swipe({ ...g.swipe, y1: g.swipe.y2, y2: g.swipe.y1 });
+      swipe({
+        ...g.swipe,
+        y1Fraction: g.swipe.y2Fraction,
+        y2Fraction: g.swipe.y1Fraction,
+      });
       await delay(g.gapMs);
     }
     await delay(g.settleMs);
@@ -704,6 +886,7 @@ async function runCaretScroll(scn, note) {
         afterDown.lastVisibleDocLine,
       ],
       logcat: scrollDiag,
+      screenshot: captureScreenshot(scn.name, "native"),
     };
   }
 
@@ -737,10 +920,7 @@ async function runCaretScroll(scn, note) {
     );
   }
   out.cm6Clean = cm6Clean;
-  out.pass =
-    n.offsetStable &&
-    (!n.caretLineScrolledOff || n.caretOffscreenWhenScrolled) &&
-    n.caretReanchoredOnReturn;
+  out.pass = caretScenarioPass(n, cm6Clean);
   return out;
 }
 
@@ -749,18 +929,20 @@ async function runCaretScroll(scn, note) {
 const RUNNERS = {
   fling: runFling,
   checkbox: runCheckbox,
+  "list-geometry": runListGeometry,
   "caret-scroll": runCaretScroll,
 };
 
 async function main() {
   mkdirSync(CAP_DIR, { recursive: true });
+  const originalNativePref = nativePref();
   const files = readdirSync(SCEN_DIR).filter((f) => /\.ya?ml$/.test(f));
   const scenarios = files
     .map((f) => yaml.load(readFileSync(path.join(SCEN_DIR, f), "utf8")))
     .filter((s) => !ONLY || s.name === ONLY);
 
   console.log(
-    `interaction-judge — device ${SERIAL}, ${scenarios.length} scenario(s)\n`,
+    `native-cm6 factory (Android) — device ${SERIAL}, ${scenarios.length} scenario(s)\n`,
   );
   const reports = [];
   const seeded = [];
@@ -787,29 +969,26 @@ async function main() {
     }
   } finally {
     if (!KEEP) for (const t of seeded) removeNote(t);
-    setNativePref(true); // restore the user's native-editor-ON state
+    setNativePref(originalNativePref);
     sh(`am force-stop ${PKG}`);
     teardownCdp();
   }
 
   writeFileSync(
-    path.join(CAP_DIR, "last-run.json"),
+    path.join(CAP_DIR, "android-last-run.json"),
     JSON.stringify(
       { device: SERIAL, when: new Date().toISOString(), reports },
       null,
       2,
     ),
   );
-  console.log(`\nwrote ${path.join(CAP_DIR, "last-run.json")}`);
+  console.log(`\nwrote ${path.join(CAP_DIR, "android-last-run.json")}`);
   const failed = reports.filter((r) => r.error || r.pass === false);
-  // Phase-1 expectation: all three repro (native fails / diverges) — the
-  // harness itself is "green" when it produced a native-vs-CM6 split, so we
-  // exit 0 as long as every scenario ran without an infra error.
   const errored = reports.filter((r) => r.error);
   console.log(
-    `\n${reports.length - errored.length}/${reports.length} scenarios ran; ${failed.length} show a native divergence (expected in phase 1).`,
+    `\n${reports.length - errored.length}/${reports.length} scenarios ran; ${failed.length} failed parity.`,
   );
-  process.exit(errored.length ? 2 : 0);
+  process.exit(errored.length ? 2 : failed.length ? 1 : 0);
 }
 
 function printReport(r) {
@@ -838,11 +1017,13 @@ function printReport(r) {
     console.log(
       `  native scroll fired ${r.legs.native.logcat.editEvents} edit event(s), ${r.legs.native.logcat.lineCount} editor log line(s)`,
     );
+  } else if (r.kind === "list-geometry") {
+    console.log(
+      `  CM6 glyphs=${r.legs.cm6.glyphs.join(" ")} steps=${r.legs.cm6.indentSteps.map((n) => n.toFixed(1)).join(",")}; native glyphs=${r.legs.native.glyphs.join(" ")} steps=${r.legs.native.indentSteps.map((n) => n.toFixed(1)).join(",")}`,
+    );
   }
   if ((r.divergences ?? []).length === 0)
-    console.log(
-      "  (no divergence — investigate instrumentation before assuming device-specific)",
-    );
+    console.log("  ✓ parity");
 }
 
 main().catch((e) => {

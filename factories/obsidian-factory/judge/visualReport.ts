@@ -1,6 +1,6 @@
 // Generate an HTML report for visual-similarity comparison results.
 // Side-by-side SF / OB screenshots + the diff PNG, sorted by drift,
-// emitted to factory/captures/visual-report.html.
+// emitted to factories/obsidian-factory/captures/visual-report.html.
 //
 // This is the artifact the LLM-judge phase consumes: when the user
 // asks Claude Code to "review the visual report", Claude reads the
@@ -12,8 +12,8 @@ import { fileURLToPath } from 'url';
 import type { VisualDiffResult } from './visualDiff.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const REPO = path.resolve(HERE, '../..');
-const REPORT_PATH = path.join(REPO, 'factory/captures/visual-report.html');
+const REPO = path.resolve(HERE, '../../..');
+const REPORT_PATH = path.join(REPO, 'factories/obsidian-factory/captures/visual-report.html');
 
 export function writeVisualReport(results: VisualDiffResult[]): string {
   mkdirSync(path.dirname(REPORT_PATH), { recursive: true });

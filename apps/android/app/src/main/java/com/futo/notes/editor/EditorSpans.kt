@@ -251,7 +251,7 @@ class FutoLinkTargetSpan(
  * Wrapped continuation rows deliberately return to the editor's left edge,
  * matching the shared editor contract instead of Android's usual hanging
  * list indent. */
-class FutoListIndentSpan(private val firstLineMargin: Int) : LeadingMarginSpan, FutoSpan {
+class FutoListIndentSpan(val firstLineMargin: Int) : LeadingMarginSpan, FutoSpan {
     override fun getLeadingMargin(first: Boolean): Int = if (first) firstLineMargin else 0
 
     override fun drawLeadingMargin(

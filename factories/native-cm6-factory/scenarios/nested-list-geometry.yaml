@@ -1,0 +1,24 @@
+name: nested-list-geometry
+feature: Nested unordered-list geometry and glyphs
+kind: list-geometry
+spec: docs/spec/editor.md#markdown-elements-rendered--decorated
+platforms: [android, ios]
+oracle: cm6
+input: real
+observe: [document, selection, rendered-semantics, geometry, screenshot]
+description: >
+  Open the same blurred three-level unordered list in CM6 and the native
+  editor. Compare the rendered glyph at each depth and marker/content screen
+  rectangles in logical units. The base nesting inset is 24 pt/dp; including
+  CM6's marker run, marker-to-marker screen position advances by about 31.2
+  logical pixels. The glyphs are bullet, white bullet, and small square. No
+  cursor is placed on a list line because marker reveal intentionally shows
+  the raw Markdown marker.
+note: |
+  - top level
+    - nested level
+      - deep level
+assert:
+  glyphs: ["•", "◦", "▪"]
+  indentStep: 31.2
+  tolerance: 1.5

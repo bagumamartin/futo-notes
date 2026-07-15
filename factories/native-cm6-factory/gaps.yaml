@@ -1,0 +1,11 @@
+interaction:nested-list-geometry:
+  android:
+    spec: docs/spec/editor.md
+    reason: Native Compose uses a 20dp nesting step while CM6 uses 24px.
+  ios:
+    spec: docs/spec/editor.md
+    reason: Native TextKit uses a 20pt nesting step while CM6 uses 24px.
+interaction:checkbox-toggle:
+  ios:
+    spec: docs/spec/editor.md
+    reason: The checkbox and UITextView caret recognizers currently run simultaneously.

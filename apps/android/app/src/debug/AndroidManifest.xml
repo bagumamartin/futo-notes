@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Debug-only additions. The interaction-judge state hook
-     (tests/interaction-judge/) reads editor state over `adb shell content
+     (factories/native-cm6-factory/) reads editor state over `adb shell content
      query`, so the provider must be exported for the shell uid to reach it.
      It is read-only and reports geometry + content hashes only (never note
      text), and this manifest is merged into DEBUG builds only, so it never

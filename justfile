@@ -328,48 +328,69 @@ test-rust-full:
   mkdir -p dist
   cargo test --workspace
 
-# Factory: compare our editor to Obsidian's, scenario by scenario.
-# See factory/AGENTS.md.
+# Obsidian factory: compare CM6 to Obsidian scenario by scenario.
+# See factories/obsidian-factory/AGENTS.md. The historical `factory-*`
+# recipe names remain as stable aliases for existing workflows.
 factory-judge *args:
-  pnpm exec tsx factory/judge/run.ts --no-moves {{args}}
+  pnpm exec tsx factories/obsidian-factory/judge/run.ts --no-moves {{args}}
 
 factory-judge-headed *args:
-  pnpm exec tsx factory/judge/run.ts --no-moves --headed {{args}}
+  pnpm exec tsx factories/obsidian-factory/judge/run.ts --no-moves --headed {{args}}
 
 # Boot a long-running judge: Obsidian + chromium stay up, listening on
-# factory/captures/daemon.sock. Use `factory-run`, `factory-watch`, and
+# factories/obsidian-factory/captures/daemon.sock. Use `factory-run`, `factory-watch`, and
 # `factory-down` to drive it. Foreground process — Ctrl-C tears down.
 factory-up *args:
-  pnpm exec tsx factory/judge/run.ts daemon {{args}}
+  pnpm exec tsx factories/obsidian-factory/judge/run.ts daemon {{args}}
 
 # Send a one-shot run to the daemon and stream divergences as they
 # happen. Defaults to --no-moves like factory-judge.
 factory-run *args:
-  pnpm exec tsx factory/judge/run.ts run --no-moves {{args}}
+  pnpm exec tsx factories/obsidian-factory/judge/run.ts run --no-moves {{args}}
 
 # Re-run on every save of editor source files. Talks to the running
 # daemon and reloads the futo-notes page before each run so HMR drift
 # can't lie to you.
 factory-watch *args:
-  pnpm exec tsx factory/judge/run.ts watch --no-moves {{args}}
+  pnpm exec tsx factories/obsidian-factory/judge/run.ts watch --no-moves {{args}}
 
 factory-down:
-  pnpm exec tsx factory/judge/run.ts down
+  pnpm exec tsx factories/obsidian-factory/judge/run.ts down
 
 # Phase-1 visual oracle: inject a neutral theme into both editors,
 # screenshot every scenario in the curated visual set, run a pixel
-# diff, and emit factory/captures/visual-report.html. Pair with
+# diff, and emit factories/obsidian-factory/captures/visual-report.html. Pair with
 # `just factory-up` (daemon must be running). After the run, ask
 # Claude Code to "review the visual report" for an LLM-judge pass.
 factory-visual *args:
-  pnpm exec tsx factory/judge/run.ts run --no-moves --visual-only {{args}}
+  pnpm exec tsx factories/obsidian-factory/judge/run.ts run --no-moves --visual-only {{args}}
 
 factory-summary:
-  @node -e "const r = require('./factory/captures/last-run.json'); \
+  @node -e "const r = require('./factories/obsidian-factory/captures/last-run.json'); \
     console.log(JSON.stringify(r.summary, null, 2)); \
     const fail = r.reports.filter(x => x.divergences.length).sort((a,b) => b.divergences.length - a.divergences.length); \
     console.log('\\nWorst scenarios:'); \
     for (const x of fail.slice(0, 15)) console.log(' ', String(x.divergences.length).padStart(3), x.name);"
+
+# Native-vs-CM6 factory: the embedded CM6 editor is the oracle and each
+# native adapter receives the same real platform input. The generated matrix
+# is the completion ledger for Markdown cases, toolbar commands, and interaction
+# scenarios across iOS + Android.
+native-cm6-matrix:
+  node --import tsx factories/native-cm6-factory/matrix.ts --write
+
+native-cm6-check:
+  node --import tsx --test factories/native-cm6-factory/matrix.test.ts
+  node --import tsx factories/native-cm6-factory/matrix.ts --check
+
+native-cm6-factory *args:
+  node factories/native-cm6-factory/run.mjs {{args}}
+
+native-cm6-android *args:
+  node factories/native-cm6-factory/run.mjs --platform android {{args}}
+
+native-cm6-ios *args:
+  node factories/native-cm6-factory/run.mjs --platform ios {{args}}
 
 # Regenerate docs/spec/GAPS.md from the inline `> **Gap:**` notes in
 # docs/spec/*.md (which remain the source of truth).
