@@ -608,6 +608,67 @@ final class TextKitEditorCore: NSObject {
             .compactMap { ($0 as? UILabel)?.text }
     }
 
+    #if DEBUG
+        /// Read-only mounted-view snapshot for the native-vs-CM6 factory. It
+        /// exposes fixture hashes/geometry, never note text, and is compiled out
+        /// of release builds.
+        func parityDebugState() -> [String: Any] {
+            forceLayout()
+            refreshVisibleOverlaysForTesting()
+            var bullets: [[String: Any]] = []
+            var checkboxes: [[String: Any]] = []
+            for line in overlaysByLine.keys.sorted() {
+                guard let views = overlaysByLine[line], let widgets = widgetsByLine[line] else {
+                    continue
+                }
+                let lineStart = lineStartOffsets.indices.contains(line) ? lineStartOffsets[line] : 0
+                let indent =
+                    (storage.attribute(
+                        .paragraphStyle, at: min(lineStart, max(0, storage.length - 1)),
+                        effectiveRange: nil) as? NSParagraphStyle)?.firstLineHeadIndent ?? 0
+                for view in views where view.tag >= 0 && view.tag < widgets.count {
+                    let widget = widgets[view.tag]
+                    let frame = textView.convert(view.frame, to: nil)
+                    switch widget.kind {
+                    case .bullet:
+                        bullets.append([
+                            "line": line,
+                            "glyph": ((view as? UILabel)?.text ?? "").trimmingCharacters(
+                                in: .whitespaces),
+                            "indent": indent,
+                            "left": frame.minX,
+                            "right": frame.maxX,
+                            "top": frame.minY,
+                            "bottom": frame.maxY,
+                        ])
+                    case .checkbox(let checked):
+                        checkboxes.append([
+                            "line": line, "checked": checked,
+                            "left": frame.minX, "right": frame.maxX,
+                            "top": frame.minY, "bottom": frame.maxY,
+                        ])
+                    default:
+                        break
+                    }
+                }
+            }
+            return [
+                "kind": "native",
+                "contentHash": String(hashText(text: storage.string)),
+                "contentLength": storage.length,
+                "checkedPresent": storage.string.contains("- [x] toggle me"),
+                "selection": [
+                    "anchor": textView.selectedRange.location,
+                    "head": textView.selectedRange.location + textView.selectedRange.length,
+                ],
+                "focused": textView.isFirstResponder,
+                "keyboardVisible": textView.isFirstResponder,
+                "bullets": bullets,
+                "checkboxes": checkboxes,
+            ]
+        }
+    #endif
+
     /// Image decoding seam. Production loads validated vault-relative files;
     /// the harness injects an in-memory bitmap so tests never touch disk.
     var imageLoader: (String) -> UIImage? = { src in

@@ -3,13 +3,13 @@
 //
 // Modes (subcommand as first non-flag arg):
 //
-//   tsx factory/judge/run.ts                      # one-shot: boot, run, teardown
-//   tsx factory/judge/run.ts daemon               # keep Obsidian + chromium up; listen on socket
-//   tsx factory/judge/run.ts run [--filter ..]    # client: ask daemon to run, stream results
-//   tsx factory/judge/run.ts down                 # client: tell daemon to shut down
-//   tsx factory/judge/run.ts watch                # client: re-run on save of editor source files
+//   tsx factories/obsidian-factory/judge/run.ts                      # one-shot
+//   tsx factories/obsidian-factory/judge/run.ts daemon               # persistent oracle
+//   tsx factories/obsidian-factory/judge/run.ts run [--filter ..]    # daemon client
+//   tsx factories/obsidian-factory/judge/run.ts down                 # daemon shutdown
+//   tsx factories/obsidian-factory/judge/run.ts watch                # rerun on save
 //
-// All client commands talk to the daemon over factory/captures/daemon.sock.
+// All clients use factories/obsidian-factory/captures/daemon.sock.
 
 import { spawn, ChildProcess } from 'child_process';
 import { chromium, Browser, Page } from 'playwright';
@@ -17,8 +17,8 @@ import { writeFileSync, readFileSync, mkdirSync, copyFileSync, existsSync, rmSyn
 import * as net from 'net';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { loadSpecCases, getCasesDir } from '../../markdown-spec/loader.ts';
-import type { SpecCase, CursorMove } from '../../markdown-spec/schema.ts';
+import { loadSpecCases, getCasesDir } from '../../../markdown-spec/loader.ts';
+import type { SpecCase, CursorMove } from '../../../markdown-spec/schema.ts';
 import { diffStates, summarize, type ScenarioReport } from './diff.ts';
 import { runLayoutInvariants } from './layoutInvariants.ts';
 import {
@@ -29,9 +29,10 @@ import { writeVisualReport } from './visualReport.ts';
 import type { DriverEvent, DriverState } from '../driver/protocol.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const REPO = path.resolve(HERE, '../..');
-const VAULT_DIR = path.join(REPO, 'factory/captures/obsidian-vault');
-const PLUGIN_SRC = path.join(REPO, 'factory/obsidian-plugin');
+const REPO = path.resolve(HERE, '../../..');
+const FACTORY_DIR = path.join(REPO, 'factories/obsidian-factory');
+const VAULT_DIR = path.join(FACTORY_DIR, 'captures/obsidian-vault');
+const PLUGIN_SRC = path.join(FACTORY_DIR, 'obsidian-plugin');
 const OBSIDIAN_CDP_PORT = 9876;
 const OBSIDIAN_CONFIG_DIR = path.join(
   process.env.HOME || '',
@@ -39,8 +40,8 @@ const OBSIDIAN_CONFIG_DIR = path.join(
 );
 const FACTORY_VAULT_ID = 'fac701ffac701ff0';
 const DEV_URL = 'http://localhost:5173';
-const REPORT_OUT = path.join(REPO, 'factory/captures/last-run.json');
-const SOCKET_PATH = path.join(REPO, 'factory/captures/daemon.sock');
+const REPORT_OUT = path.join(FACTORY_DIR, 'captures/last-run.json');
+const SOCKET_PATH = path.join(FACTORY_DIR, 'captures/daemon.sock');
 
 // ---------------------------------------------------------------------------
 // Argv helpers
@@ -410,9 +411,9 @@ async function clientWatch(): Promise<never> {
     path.join(REPO, 'src/lib/liveMarkdownTransform.ts'),
     path.join(REPO, 'src/components/MarkdownEditor.svelte'),
     path.join(REPO, 'src/styles/markdown.css'),
-    path.join(REPO, 'factory/driver/futoNotes.ts'),
-    path.join(REPO, 'factory/driver/semanticKind.ts'),
-    path.join(REPO, 'factory/judge/diff.ts'),
+    path.join(FACTORY_DIR, 'driver/futoNotes.ts'),
+    path.join(FACTORY_DIR, 'driver/semanticKind.ts'),
+    path.join(FACTORY_DIR, 'judge/diff.ts'),
   ];
   console.log(`[watch] watching ${watchPaths.length} files (Ctrl-C to stop)`);
 
@@ -753,7 +754,7 @@ async function installObsidianDriver(page: Page): Promise<void> {
           (set.has('cm-md-link') || set.has('cm-link'))) out.add('link-text');
       if (set.has('cm-url') || set.has('cm-md-link-url')) out.add('link-url');
       // Task widgets/decorations are intentionally not bucketed — see
-      // factory/driver/semanticKind.ts for the reasoning.
+      // factories/obsidian-factory/driver/semanticKind.ts for the reasoning.
       if (set.has('cm-md-bullet') || set.has('cm-md-number')) out.add('list-marker');
       const isQuoteMarker = set.has('cm-formatting-quote') || set.has('cm-md-quote-marker') || set.has('cm-md-quote-marker-hidden');
       if (set.has('cm-md-quote-marker')) out.add('quote-marker');

@@ -12,7 +12,7 @@ export interface Divergence {
     // SF-only geometric/computed-style assertion failed. These don't
     // compare to Obsidian — they're absolute UX guarantees on the
     // FUTO Notes editor (cursor must clear the bullet, headings must
-    // shrink monotonically, etc.). See factory/judge/layoutInvariants.ts.
+    // shrink monotonically, etc.). See obsidian-factory/judge/layoutInvariants.ts.
     | 'layout-violation'
     // Pixel diff between SF and OB screenshots exceeded tolerance
     // after the neutral theme was injected. See visualDiff.ts.

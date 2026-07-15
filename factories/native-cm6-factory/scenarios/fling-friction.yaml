@@ -1,5 +1,11 @@
 name: fling-friction
+feature: Native scroll physics
 kind: fling
+spec: docs/spec/editor.md#markdown-elements-rendered--decorated
+platforms: [android, ios]
+oracle: cm6
+input: real
+observe: [selection, focus, scroll-curve, geometry, screenshot]
 description: >
   A ~2,500-line mixed note (prose + lists + quotes + headings) flung with three
   identical downward swipes. Both legs receive the IDENTICAL adb swipe; the
@@ -10,7 +16,7 @@ description: >
 generate: prose-2500
 gesture:
   swipes: 3
-  swipe: { x: 540, y1: 1700, y2: 500, durationMs: 120 }
+  swipe: { xFraction: 0.5, y1Fraction: 0.8, y2Fraction: 0.2, durationMs: 120 }
   gapMs: 550
   sampleMs: 3200
   sampleIntervalMs: 25

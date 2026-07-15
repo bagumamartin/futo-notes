@@ -1,7 +1,13 @@
 name: caret-scroll
+feature: Caret stability while scrolling
 kind: caret-scroll
+spec: docs/spec/editor.md#cursor
+platforms: [android, ios]
+oracle: cm6
+input: real
+observe: [selection, focus, geometry, scroll-curve, screenshot]
 description: >
-  Place the caret on line 10 with a real tap, dismiss the keyboard, then fling
+  Place the caret on an initially visible line with a real tap, dismiss the keyboard, then fling
   down twice and back up. Three invariants, diffed native vs CM6:
     (a) the caret's SOURCE offset must not change while scrolling;
     (b) when the caret's line scrolls off-screen, the caret rect must go
@@ -11,10 +17,10 @@ description: >
   Reproduces the "caret misbehaves on scroll" report.
 generate: prose-2500
 setup:
-  caretLine: 10 # 1-based human line
+  caretLine: 5 # 1-based human line; remains visible on the smallest pooled AVD
 gesture:
-  swipe: { x: 540, y1: 1700, y2: 400, durationMs: 200 }
+  swipe: { xFraction: 0.5, y1Fraction: 0.8, y2Fraction: 0.2, durationMs: 200 }
   downSwipes: 2
-  upSwipes: 2
+  upSwipes: 3
   gapMs: 500
   settleMs: 700

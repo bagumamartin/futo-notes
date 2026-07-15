@@ -16,9 +16,10 @@ import { PNG } from 'pngjs';
 import pixelmatch from 'pixelmatch';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
-const REPO = path.resolve(HERE, '../..');
-const SCREENSHOTS_DIR = path.join(REPO, 'factory/captures/screenshots');
-const NEUTRAL_THEME = readFileSync(path.join(REPO, 'factory/themes/neutral.css'), 'utf8');
+const REPO = path.resolve(HERE, '../../..');
+const FACTORY_DIR = path.join(REPO, 'factories/obsidian-factory');
+const SCREENSHOTS_DIR = path.join(FACTORY_DIR, 'captures/screenshots');
+const NEUTRAL_THEME = readFileSync(path.join(FACTORY_DIR, 'themes/neutral.css'), 'utf8');
 
 // Scenarios that exercise distinct visual structure. Keep tight —
 // pixel diff is fragile and we'd rather look at ~30 carefully than

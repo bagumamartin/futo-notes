@@ -1,12 +1,21 @@
 name: checkbox-toggle
+feature: Interactive task checkbox
 kind: checkbox
+spec: docs/spec/editor.md#interactive-elements
+platforms: [android, ios]
+oracle: cm6
+input: real
+observe:
+  [document, selection, focus, keyboard, persistence, geometry, screenshot]
 description: >
   A note with two unchecked tasks. The harness resolves the FIRST task line's
   checkbox to screen pixels (native: line rect from the state hook, left edge
   where the checkbox glyph sits; CM6: the .cm-md-task-checkbox-wrapper client
   rect × devicePixelRatio + webview origin) and taps it with a real adb tap.
-  A working checkbox toggles the source to "- [x]". Expected split: CM6 toggles
-  (pass), native does not (dead checkboxes — the bug).
+  A working checkbox toggles the source to "- [x]", saves, and consumes the
+  tap without moving the selection/caret. CM6 may focus its editor wrapper and
+  let the platform show a keyboard while keeping the selection fixed; those
+  focus/keyboard effects are recorded but are not themselves failures.
 note: |
   # Checkbox test
 
@@ -19,3 +28,5 @@ target:
 assert:
   docChanged: true
   checkedMarker: "- [x] toggle me"
+  selectionUnchanged: true
+  persisted: true
