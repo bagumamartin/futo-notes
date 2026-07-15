@@ -103,8 +103,8 @@ func expectDumpMatchesOracle(
     guard dump.count == lineCount, sourceLines.count == lineCount else { return }
     for line in 0..<lineCount {
         let render = oracle.lineDecor(line: UInt32(line))
-        // SKIP: table-region lines (plan §5 — the POC renders them as raw
-        // monospace source, a deliberate divergence from cell substitution).
+        // Table-region lines use the interactive overlay's dedicated semantic
+        // and round-trip tests instead of ordinary inline dump composition.
         let isTableLine =
             render.blockRole == .tableFirst || render.blockRole == .tableCont
             || render.widgets.contains { widgetKindName($0.kind) == "Table" }

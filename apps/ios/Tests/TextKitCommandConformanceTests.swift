@@ -147,6 +147,19 @@ struct TextKitToolbarCommandConformance {
             core, expectedText: expectedText, expectedSelection: plan.selection,
             context: execCase.id)
     }
+
+    @Test func pickerFilenameInsertionUsesTheNativeStorageAndMirrorLoop() throws {
+        let core = makeCore(content: "hello")
+        setSelectionThroughRealPath(core, NSRange(location: 5, length: 0))
+
+        core.insertImage(filename: "image-20260714.png")
+
+        try expectCommandOutcome(
+            core,
+            expectedText: "hello![](image-20260714.png)\n",
+            expectedSelection: Utf16Range(start: 29, end: 29),
+            context: "image insertion")
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -155,6 +168,35 @@ struct TextKitToolbarCommandConformance {
 
 @MainActor
 struct TextKitReturnKeyConformance {
+    @Test func backspaceAtListContentStartRemovesTheMarker() throws {
+        let doc = "- item"
+        let core = makeCore(content: doc)
+        let caret = NSRange(location: 2, length: 0)
+        setSelectionThroughRealPath(core, caret)
+
+        let intercepted = core.textView(
+            core.textView, shouldChangeTextIn: NSRange(location: 1, length: 1),
+            replacementText: "")
+
+        #expect(intercepted == false, "list-aware Backspace was not intercepted")
+        try expectCommandOutcome(
+            core,
+            expectedText: "item",
+            expectedSelection: Utf16Range(start: 0, end: 0),
+            context: "list marker Backspace")
+    }
+
+    @Test func ordinaryEditRenumbersTheRemainingOrderedBlock() {
+        let core = makeCore(content: "1. a\n2. remove\n3. b")
+        setSelectionThroughRealPath(core, NSRange(location: 5, length: 0))
+
+        core.storage.replaceCharacters(in: NSRange(location: 5, length: 10), with: "")
+        core.flushPendingOrderedRenumberForTesting()
+
+        #expect(core.storage.string == "1. a\n2. b")
+        #expect(core.engine?.text() == core.storage.string)
+    }
+
     /// "- item⏎" continues the list; a second ⏎ on the now-empty item exits
     /// it. Expected text/selection derive from the oracle's own plans.
     @Test func returnContinuesThenExitsAList() throws {
@@ -322,9 +364,9 @@ struct TextKitCheckboxTap {
     @Test func tapHitTestResolvesTheCheckboxOverlay() throws {
         let doc = "- [ ] task"
         let core = makeCore(content: doc)
-        // The checkbox overlay sits at the line start: container inset
-        // (8, 12) + a ~body-height glyph.
-        let onCheckbox = CGPoint(x: 14, y: 22)
+        let checkboxFrame = try #require(
+            core.checkboxFrameForTesting(line: 0), "checkbox overlay not rendered")
+        let onCheckbox = CGPoint(x: checkboxFrame.midX, y: checkboxFrame.midY)
         let action = try #require(core.tapAction(at: onCheckbox), "checkbox not hit")
         action()
         core.flushPendingDamage()
@@ -341,6 +383,82 @@ struct TextKitCheckboxTap {
 
 @MainActor
 struct TextKitWikilinkAndToolbarState {
+    @Test func externalSyncAdoptPreservesSelectionAndScroll() throws {
+        let core = makeCore(content: (0..<40).map { "line \($0)" }.joined(separator: "\n"))
+        core.textView.frame = CGRect(x: 0, y: 0, width: 390, height: 160)
+        setSelectionThroughRealPath(core, NSRange(location: 12, length: 3))
+        core.textView.contentOffset = CGPoint(x: 0, y: 90)
+
+        let updated = "prefix\n" + core.storage.string
+        core.applyExternalContent(updated)
+
+        #expect(core.textView.selectedRange == NSRange(location: 12, length: 3))
+        #expect(core.textView.contentOffset.y == 90)
+        #expect(core.engine?.text() == updated)
+    }
+
+    @Test func tableCellEditsAndReturnRowsUseSharedPlans() throws {
+        let core = makeCore(content: "| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |")
+        core.forceLayout()
+        core.refreshVisibleOverlaysForTesting()
+        #expect(core.tableCellIdentifiersForTesting.count == 6)
+        #expect(core.tableCellIdentifiersForTesting.contains("futo-table-cell-0--1-0"))
+        #expect(core.tableCellIdentifiersForTesting.contains("futo-table-cell-0-1-1"))
+
+        #expect(
+            core.commitTableCellForTesting(
+                headerLine: 0, row: 0, col: 1, text: "rocket | 🚀"))
+        #expect(core.storage.string.contains("| 1 | rocket \\| 🚀 |"))
+
+        #expect(core.insertTableRowForTesting(headerLine: 0, index: 1))
+        #expect(
+            core.storage.string
+                == "| A | B |\n| --- | --- |\n| 1 | rocket \\| 🚀 |\n|  |  |\n| 3 | 4 |"
+        )
+        #expect(core.engine?.text() == core.storage.string)
+    }
+
+    @Test func clipboardImagePasteSavesThenUsesSharedInsertionPlan() async throws {
+        let core = makeCore(content: "before")
+        setSelectionThroughRealPath(core, NSRange(location: 6, length: 0))
+        core.imageSaver = { data, ext in
+            #expect(data == Data([1, 2, 3]))
+            #expect(ext == "png")
+            return "image-paste.png"
+        }
+
+        await core.handleImagePasteForTesting(
+            data: Data([1, 2, 3]), preferredExtension: "png")
+        #expect(core.storage.string == "before![](image-paste.png)\n")
+        #expect(core.engine?.text() == core.storage.string)
+    }
+
+    @Test func typingOpenWikilinkShowsNativeRowsAndCommitsFullPath() throws {
+        let core = makeCore(content: "see [[road")
+        core.setNoteIds(["Projects/Roadmap", "Inbox"])
+        setSelectionThroughRealPath(core, NSRange(location: 10, length: 0))
+
+        #expect(core.completionLabelsForTesting == ["Roadmap"])
+        #expect(core.commitWikilinkCompletionForTesting(at: 0))
+        #expect(core.storage.string == "see [[Projects/Roadmap]]")
+        #expect(core.engine?.text() == core.storage.string)
+    }
+
+    @Test func externalLinksCarryTheirURLAndActivateTheShellCallback() throws {
+        let core = makeCore(content: "visit [FUTO](https://futo.org) or https://example.com")
+        core.forceLayout()
+
+        let futo = (core.storage.string as NSString).range(of: "FUTO").location
+        let bare = (core.storage.string as NSString).range(of: "https://example.com").location
+        #expect(core.storage.attribute(.futoURLTarget, at: futo, effectiveRange: nil) as? String == "https://futo.org")
+        #expect(core.storage.attribute(.futoURLTarget, at: bare, effectiveRange: nil) as? String == "https://example.com")
+
+        var opened: [String] = []
+        core.onOpenURL = { opened.append($0) }
+        core.openExternalURL("https://futo.org")
+        #expect(opened == ["https://futo.org"])
+    }
+
     @Test func noteIdsResolveStampsAndTapCallback() throws {
         let core = makeCore(content: "see [[Roadmap]] and [[Missing]]")
         core.setNoteIds(["Projects/Roadmap", "Other/Note"])
@@ -352,6 +470,10 @@ struct TextKitWikilinkAndToolbarState {
         let resolved =
             storage.attribute(.futoWikilinkTarget, at: 6, effectiveRange: nil) as? String
         #expect(resolved == "Roadmap")
+        let underline = storage.attribute(.underlineStyle, at: 6, effectiveRange: nil) as? Int
+        #expect(
+            underline == (NSUnderlineStyle.single.union(.patternDash)).rawValue,
+            "wikilinks use CM6's dashed underline")
         #expect(storage.attribute(.futoWikilinkTarget, at: 22, effectiveRange: nil) == nil)
 
         // Tap activation resolves through the engine (canonical model rule)

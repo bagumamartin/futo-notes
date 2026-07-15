@@ -87,6 +87,34 @@ class NativeEditorCheckboxToggleTest {
         }
     }
 
+    @Test
+    fun toolbarCommandAndImageInsertionUseTheNativeMirrorLoop() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val ctx = instrumentation.targetContext
+
+        instrumentation.runOnMainSync {
+            val view = NativeEditorView(ctx)
+            val changes = mutableListOf<String>()
+            view.onChange = { changes += it }
+            view.setContent("hello world")
+            view.setSelection(6, 11)
+
+            assertTrue("bold is a native toolbar command", view.performToolbarCommand("bold"))
+            assertEquals("hello **world**", view.text.toString())
+            assertEquals(
+                "toolbar command keeps the engine mirror equal",
+                view.engineForTesting!!.textHash(),
+                hashText(view.text.toString()),
+            )
+
+            view.setSelection(view.text!!.length)
+            view.insertImage("image-20260714.png")
+            assertEquals("hello **world**![](image-20260714.png)\n", view.text.toString())
+            assertEquals("image insertion reaches the save path", view.text.toString(), changes.last())
+            assertEquals("zero divergences", 0, view.divergenceCount)
+        }
+    }
+
     /** A tap far right of the checkbox glyph (on the task text) must NOT toggle —
      *  it should place a caret to edit. Exercised through the same hit-test the
      *  tap handler uses, via a laid-out view and a synthetic single tap. */

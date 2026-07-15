@@ -76,6 +76,10 @@ struct TextKitAccessibilityTests {
         let image = try #require(
             elements.first { $0.accessibilityLabel == "FUTO Notes icon" })
         #expect(image.accessibilityTraits.contains(.image))
+        let header = try #require(elements.first { $0.accessibilityLabel == "Name Score" })
+        let row = try #require(elements.first { $0.accessibilityLabel == "Ada 10" })
+        #expect(header.accessibilityTraits.contains(.button))
+        #expect(row.accessibilityTraits.contains(.button))
 
         let widgetOverlays = core.textView.subviews.filter {
             $0.accessibilityIdentifier == "futo-table-row"

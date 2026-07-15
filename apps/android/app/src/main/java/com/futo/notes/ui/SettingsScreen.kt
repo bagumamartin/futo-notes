@@ -218,7 +218,7 @@ fun SettingsScreen(
                     // Reopen the note after flipping — the branch is chosen at
                     // editor-screen composition time.
                     SettingsRow(
-                        title = "Native editor (spike)",
+                            title = "Native editor",
                         subtitle = "Use the Rust/EditText editor instead of the WebView",
                     ) {
                         Switch(

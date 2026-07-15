@@ -28,6 +28,16 @@ targets:
         buildPhase: resources
       - path: Assets.xcassets
         buildPhase: resources
+      # Reuse the exact offline Barlow TTFs bundled by Android so the native
+      # TextKit editor and the embedded CM6 editor have identical typography.
+      - path: ../android/app/src/main/res/font/barlow_regular.ttf
+        buildPhase: resources
+      - path: ../android/app/src/main/res/font/barlow_medium.ttf
+        buildPhase: resources
+      - path: ../android/app/src/main/res/font/barlow_semibold.ttf
+        buildPhase: resources
+      - path: ../android/app/src/main/res/font/barlow_bold.ttf
+        buildPhase: resources
     dependencies:
       # Rust note-domain + sync/auth/E2EE facade (UniFFI). Static lib
       # xcframework — don't embed. Exposes NoteStore + rules + SyncClient.

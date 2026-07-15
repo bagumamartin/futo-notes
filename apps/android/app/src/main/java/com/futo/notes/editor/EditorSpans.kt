@@ -2,18 +2,27 @@ package com.futo.notes.editor
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.Typeface
 import android.text.TextPaint
+import android.text.style.MetricAffectingSpan
 import android.text.style.AbsoluteSizeSpan
 import android.text.style.BackgroundColorSpan
+import android.text.style.CharacterStyle
 import android.text.style.ForegroundColorSpan
+import android.text.style.LeadingMarginSpan
+import android.text.style.LineBackgroundSpan
+import android.text.style.LineHeightSpan
 import android.text.style.RelativeSizeSpan
 import android.text.style.ReplacementSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
+import android.text.style.UnderlineSpan
 import uniffi.futo_notes_ffi.TextAlign
+import uniffi.futo_notes_ffi.SyntaxClass
+import uniffi.futo_notes_ffi.CodePos
 
 /**
  * Marker interface for every span the native editor adapter applies. The
@@ -33,13 +42,279 @@ class FutoStyleSpan(style: Int) : StyleSpan(style), FutoSpan
 
 class FutoStrikeSpan : StrikethroughSpan(), FutoSpan
 
+class FutoUnderlineSpan : UnderlineSpan(), FutoSpan
+
 class FutoMonoSpan : TypefaceSpan("monospace"), FutoSpan
 
 class FutoFgSpan(color: Int) : ForegroundColorSpan(color), FutoSpan
 
 class FutoBgSpan(color: Int) : BackgroundColorSpan(color), FutoSpan
 
+/** Paint-plan marker for CM6 inline-code geometry. NativeEditorView draws the
+ * rounded, padded background before TextView draws glyphs, so source offsets
+ * and caret movement remain fully native (unlike a ReplacementSpan). */
+class FutoInlineCodeSpan(
+    val backgroundColor: Int,
+    val horizontalPaddingPx: Float,
+    val verticalPaddingPx: Float,
+    val radiusPx: Float,
+) : CharacterStyle(), FutoSpan {
+    override fun updateDrawState(tp: TextPaint) = Unit
+}
+
+/** Exact CM6 visual line box. This is paragraph-scoped (including the newline)
+ * so blank Markdown rows retain the same rhythm as visible body rows. */
+class FutoExactLineHeightSpan(val heightPx: Int) : LineHeightSpan.WithDensity, FutoSpan {
+    override fun chooseHeight(
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        spanstartv: Int,
+        lineHeight: Int,
+        fm: Paint.FontMetricsInt,
+        paint: TextPaint,
+    ) = adjust(fm)
+
+    override fun chooseHeight(
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        spanstartv: Int,
+        lineHeight: Int,
+        fm: Paint.FontMetricsInt,
+    ) = adjust(fm)
+
+    private fun adjust(fm: Paint.FontMetricsInt) {
+        val target = heightPx.coerceAtLeast(1)
+        val center = (fm.ascent + fm.descent) / 2
+        fm.ascent = center - target / 2
+        fm.descent = fm.ascent + target
+        fm.top = fm.ascent
+        fm.bottom = fm.descent
+        fm.leading = 0
+    }
+}
+
+class FutoSyntaxSpan(
+    val tokenClass: SyntaxClass,
+    color: Int,
+) : ForegroundColorSpan(color), FutoSpan
+
 class FutoSizeSpan(proportion: Float) : RelativeSizeSpan(proportion), FutoSpan
+
+class FutoTypefaceSpan(val font: Typeface) : MetricAffectingSpan(), FutoSpan {
+    override fun updateDrawState(tp: TextPaint) { tp.typeface = font }
+    override fun updateMeasureState(tp: TextPaint) { tp.typeface = font }
+}
+
+/** CM6-equivalent fenced-code geometry: 0-height fence rows; a 0.88em,
+ * 1.55-line-height content block inset 24dp; 24dp cap padding; rounded block
+ * background; and the language label painted into the first row's cap. */
+class FutoCodeBlockSpan(
+    val position: CodePos,
+    private val backgroundColor: Int,
+    private val markerColor: Int,
+    val languageLabel: String?,
+    density: Float,
+    private val bodyTextSizePx: Float,
+) : LeadingMarginSpan, LineHeightSpan.WithDensity, LineBackgroundSpan, FutoSpan {
+    val topPaddingPx: Float =
+        if (position == CodePos.SINGLE || position == CodePos.FIRST) 24f * density else 0f
+    val bottomPaddingPx: Float =
+        if (position == CodePos.SINGLE || position == CodePos.LAST) 24f * density else 0f
+    val isCollapsedFence: Boolean =
+        position == CodePos.OPENING_FENCE || position == CodePos.CLOSING_FENCE
+    private val indentPx = (24f * density).toInt()
+    private val radiusPx = 6f * density
+    private val labelInsetPx = 20f * density
+    private val labelTopPx = 16f * density
+
+    override fun getLeadingMargin(first: Boolean): Int = if (isCollapsedFence) 0 else indentPx
+
+    override fun drawLeadingMargin(
+        canvas: Canvas,
+        paint: Paint,
+        x: Int,
+        dir: Int,
+        top: Int,
+        baseline: Int,
+        bottom: Int,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        first: Boolean,
+        layout: android.text.Layout,
+    ) = Unit
+
+    override fun chooseHeight(
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        spanstartv: Int,
+        lineHeight: Int,
+        fm: Paint.FontMetricsInt,
+        paint: TextPaint,
+    ) = adjustHeight(fm)
+
+    override fun chooseHeight(
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        spanstartv: Int,
+        lineHeight: Int,
+        fm: Paint.FontMetricsInt,
+    ) = adjustHeight(fm)
+
+    private fun adjustHeight(fm: Paint.FontMetricsInt) {
+        if (isCollapsedFence) {
+            fm.top = 0
+            fm.ascent = 0
+            fm.descent = 0
+            fm.bottom = 0
+            fm.leading = 0
+            return
+        }
+        val current = fm.descent - fm.ascent
+        val target = (bodyTextSizePx * 0.88f * 1.55f).toInt().coerceAtLeast(1)
+        val extra = (target - current).coerceAtLeast(0)
+        fm.ascent -= extra / 2 + topPaddingPx.toInt()
+        fm.top = fm.ascent
+        fm.descent += extra - extra / 2 + bottomPaddingPx.toInt()
+        fm.bottom = fm.descent
+    }
+
+    override fun drawBackground(
+        canvas: Canvas,
+        paint: Paint,
+        left: Int,
+        right: Int,
+        top: Int,
+        baseline: Int,
+        bottom: Int,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        lineNumber: Int,
+    ) {
+        if (isCollapsedFence) return
+        val oldColor = paint.color
+        val oldStyle = paint.style
+        val oldTextSize = paint.textSize
+        val oldTypeface = paint.typeface
+        paint.color = backgroundColor
+        paint.style = Paint.Style.FILL
+        val l = left.toFloat()
+        val r = right.toFloat()
+        val t = top.toFloat()
+        val b = bottom.toFloat()
+        when (position) {
+            CodePos.SINGLE -> canvas.drawRoundRect(l, t, r, b, radiusPx, radiusPx, paint)
+            CodePos.FIRST -> {
+                canvas.drawRoundRect(l, t, r, b, radiusPx, radiusPx, paint)
+                canvas.drawRect(l, (t + b) / 2f, r, b, paint)
+            }
+            CodePos.LAST -> {
+                canvas.drawRoundRect(l, t, r, b, radiusPx, radiusPx, paint)
+                canvas.drawRect(l, t, r, (t + b) / 2f, paint)
+            }
+            else -> canvas.drawRect(l, t, r, b, paint)
+        }
+        if ((position == CodePos.SINGLE || position == CodePos.FIRST) && !languageLabel.isNullOrEmpty()) {
+            paint.color = markerColor
+            paint.textSize = 14f * resourcesDensity(bodyTextSizePx)
+            paint.typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            val width = paint.measureText(languageLabel)
+            canvas.drawText(languageLabel, r - labelInsetPx - width, t + labelTopPx, paint)
+        }
+        paint.color = oldColor
+        paint.style = oldStyle
+        paint.textSize = oldTextSize
+        paint.typeface = oldTypeface
+    }
+
+    private fun resourcesDensity(bodySize: Float): Float = bodySize / 18f
+}
+
+enum class FutoLinkKind { EXTERNAL, WIKILINK }
+
+/** Semantic tap target stamped from the engine's data-url/data-wikilink
+ * attributes. Paint remains owned by the ordinary foreground/underline
+ * spans; this span only keeps activation data aligned with the text. */
+class FutoLinkTargetSpan(
+    val target: String,
+    val kind: FutoLinkKind,
+) : CharacterStyle(), FutoSpan {
+    override fun updateDrawState(textPaint: TextPaint) = Unit
+}
+
+/** Indent only the marker-bearing first visual row of a nested list item.
+ * Wrapped continuation rows deliberately return to the editor's left edge,
+ * matching the shared editor contract instead of Android's usual hanging
+ * list indent. */
+class FutoListIndentSpan(private val firstLineMargin: Int) : LeadingMarginSpan, FutoSpan {
+    override fun getLeadingMargin(first: Boolean): Int = if (first) firstLineMargin else 0
+
+    override fun drawLeadingMargin(
+        canvas: Canvas,
+        paint: Paint,
+        x: Int,
+        dir: Int,
+        top: Int,
+        baseline: Int,
+        bottom: Int,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        first: Boolean,
+        layout: android.text.Layout,
+    ) = Unit
+}
+
+/** Nested blockquote indentation plus one 2dp gutter bar for each level. */
+class FutoQuoteSpan(
+    val depth: Int,
+    private val step: Int,
+    val barColor: Int,
+) : LeadingMarginSpan, FutoSpan {
+    val margin: Int = depth * step
+
+    override fun getLeadingMargin(first: Boolean): Int = margin
+
+    override fun drawLeadingMargin(
+        canvas: Canvas,
+        paint: Paint,
+        x: Int,
+        dir: Int,
+        top: Int,
+        baseline: Int,
+        bottom: Int,
+        text: CharSequence,
+        start: Int,
+        end: Int,
+        first: Boolean,
+        layout: android.text.Layout,
+    ) {
+        val oldColor = paint.color
+        val oldStyle = paint.style
+        paint.color = barColor
+        paint.style = Paint.Style.FILL
+        val barWidth = (step * 2f / 16f).coerceAtLeast(1f)
+        val barInset = step * 4f / 16f
+        repeat(depth) { level ->
+            val left = x.toFloat() + dir * (level * step + barInset)
+            val right = left + dir * barWidth
+            canvas.drawRect(
+                minOf(left, right),
+                top.toFloat(),
+                maxOf(left, right),
+                bottom.toFloat(),
+                paint,
+            )
+        }
+        paint.color = oldColor
+        paint.style = oldStyle
+    }
+}
 
 /**
  * Concealment (plan D5.1): the direct analog of iOS's 0.01pt concealed font.
@@ -110,7 +385,7 @@ class FutoImageSpan(private val bitmap: Bitmap) : ReplacementSpan(), FutoSpan {
  * string ([WidgetKind.display_text]); Kotlin only paints it (D1).
  */
 class FutoGlyphSpan(
-    private val glyph: String,
+    val glyph: String,
     private val color: Int,
     private val bold: Boolean = false,
 ) : ReplacementSpan(), FutoSpan {
@@ -145,6 +420,55 @@ class FutoGlyphSpan(
         paint: Paint,
     ) {
         canvas.drawText(glyph, x, y.toFloat(), paintFor(paint))
+    }
+}
+
+/** The shared engine's collapsed wikilink label substitution. A resolved
+ * `[[Roadmap]]` can display `Projects/Roadmap` when that is the shortest
+ * unique suffix, while the raw target remains in the Editable underneath. */
+class FutoWikilinkDisplaySpan(
+    val display: String,
+    private val color: Int,
+) : ReplacementSpan(), FutoSpan {
+    val usesDashedUnderline: Boolean = true
+    private var dashEffect: DashPathEffect? = null
+    override fun getSize(
+        paint: Paint,
+        text: CharSequence?,
+        start: Int,
+        end: Int,
+        fm: Paint.FontMetricsInt?,
+    ): Int = paint.measureText(display).toInt().coerceAtLeast(1)
+
+    override fun draw(
+        canvas: Canvas,
+        text: CharSequence?,
+        start: Int,
+        end: Int,
+        x: Float,
+        top: Int,
+        y: Int,
+        bottom: Int,
+        paint: Paint,
+    ) {
+        val original = paint.color
+        val originalUnderline = paint.isUnderlineText
+        val originalEffect = paint.pathEffect
+        val originalStrokeWidth = paint.strokeWidth
+        paint.color = color
+        paint.isUnderlineText = false
+        canvas.drawText(display, x, y.toFloat(), paint)
+        paint.color = (color and 0x00FF_FFFF) or (0x59 shl 24)
+        paint.strokeWidth = maxOf(1f, paint.textSize * 0.055f)
+        paint.pathEffect = dashEffect ?: DashPathEffect(
+            floatArrayOf(paint.textSize * 0.22f, paint.textSize * 0.16f), 0f,
+        ).also { dashEffect = it }
+        val underlineY = y + paint.textSize * 0.12f
+        canvas.drawLine(x, underlineY, x + paint.measureText(display), underlineY, paint)
+        paint.color = original
+        paint.isUnderlineText = originalUnderline
+        paint.pathEffect = originalEffect
+        paint.strokeWidth = originalStrokeWidth
     }
 }
 
@@ -276,12 +600,25 @@ class TableMetrics(
     val rowHeight: Float,
     val separatorHeight: Float,
     val cellPadH: Float,
+    val viewportWidth: Float,
     val totalWidth: Float,
     val headerBg: Int,
+    val alternateRowBg: Int,
     val border: Int,
     val bodyPaint: TextPaint,
     val headerPaint: TextPaint,
-)
+) {
+    var scrollOffset: Float = 0f
+        private set
+
+    val scrollRange: Float get() = (totalWidth - viewportWidth).coerceAtLeast(0f)
+
+    fun scrollBy(distance: Float) = scrollTo(scrollOffset + distance)
+
+    fun scrollTo(offset: Float) {
+        scrollOffset = offset.coerceIn(0f, scrollRange)
+    }
+}
 
 /**
  * One row of a rendered table grid. Each covers exactly ONE document line
@@ -293,7 +630,39 @@ class FutoTableRowSpan(
     private val metrics: TableMetrics,
     private val cells: List<String>,
     private val kind: TableRowKind,
+    val bodyRowIndex: Int = -1,
 ) : ReplacementSpan(), FutoSpan {
+
+    val isEditableRow: Boolean get() = kind != TableRowKind.SEPARATOR
+    val columnCount: Int get() = metrics.colWidths.size
+    val hasHorizontalOverflow: Boolean get() = metrics.scrollRange > 0f
+    val naturalWidthForTesting: Float get() = metrics.totalWidth
+    val viewportWidthForTesting: Float get() = metrics.viewportWidth
+    val scrollRangeForTesting: Float get() = metrics.scrollRange
+    val scrollOffsetForTesting: Float get() = metrics.scrollOffset
+
+    fun scrollBy(distance: Float) = metrics.scrollBy(distance)
+    fun scrollTo(offset: Float) = metrics.scrollTo(offset)
+    fun scrollByForTesting(distance: Float) = scrollBy(distance)
+
+    fun columnAt(localX: Float): Int? {
+        if (!isEditableRow || localX < 0f || localX > metrics.viewportWidth) return null
+        val contentX = localX + metrics.scrollOffset
+        var edge = 0f
+        for (column in metrics.colWidths.indices) {
+            edge += metrics.colWidths[column]
+            if (contentX <= edge) return column
+        }
+        return null
+    }
+
+    fun columnLeft(column: Int): Float =
+        metrics.colWidths.take(column).sum() - metrics.scrollOffset
+
+    fun columnWidth(column: Int): Float = metrics.colWidths.getOrNull(column) ?: 0f
+
+    fun alignmentAt(column: Int): TextAlign =
+        metrics.alignments.getOrNull(column) ?: TextAlign.LEFT
 
     override fun getSize(
         paint: Paint,
@@ -309,7 +678,7 @@ class FutoTableRowSpan(
             it.descent = 0
             it.bottom = 0
         }
-        return metrics.totalWidth.toInt()
+        return metrics.viewportWidth.toInt()
     }
 
     override fun draw(
@@ -325,6 +694,9 @@ class FutoTableRowSpan(
     ) {
         val t = top.toFloat()
         val b = bottom.toFloat()
+        val checkpoint = canvas.save()
+        canvas.clipRect(x, t, x + metrics.viewportWidth, b)
+        canvas.translate(-metrics.scrollOffset, 0f)
         val stroke = Paint().apply {
             color = metrics.border
             style = Paint.Style.STROKE
@@ -335,6 +707,7 @@ class FutoTableRowSpan(
             // A thin full-width rule between the header and the body rows.
             val mid = (t + b) / 2f
             canvas.drawLine(x, mid, x + metrics.totalWidth, mid, stroke)
+            canvas.restoreToCount(checkpoint)
             return
         }
         val cellPaint = if (kind == TableRowKind.HEADER) metrics.headerPaint else metrics.bodyPaint
@@ -345,6 +718,9 @@ class FutoTableRowSpan(
             val w = metrics.colWidths[i]
             if (kind == TableRowKind.HEADER) {
                 val bg = Paint().apply { color = metrics.headerBg; style = Paint.Style.FILL }
+                canvas.drawRect(cx, t, cx + w, b, bg)
+            } else if (bodyRowIndex % 2 == 1) {
+                val bg = Paint().apply { color = metrics.alternateRowBg; style = Paint.Style.FILL }
                 canvas.drawRect(cx, t, cx + w, b, bg)
             }
             canvas.drawRect(cx, t, cx + w, b, stroke)
@@ -360,5 +736,6 @@ class FutoTableRowSpan(
             }
             cx += w
         }
+        canvas.restoreToCount(checkpoint)
     }
 }

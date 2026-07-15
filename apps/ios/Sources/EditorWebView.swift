@@ -105,6 +105,7 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
     nonisolated static let logger = Logger(subsystem: "com.futo.notes", category: "editor-webview")
 
     private var onChange: (String) -> Void = { _ in }
+    weak var nativeCore: TextKitEditorCore?
     private var onReady: (() -> Void)? = nil
     private var onOpenNote: ((String) -> Void)? = nil
     private var autoFocus = false
@@ -262,6 +263,10 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate,
     /// content) is a no-op instead of a caret-resetting setContent.
     func applyExternal(content: String) {
         desiredContent = content
+        if let nativeCore {
+            nativeCore.applyExternalContent(content)
+            return
+        }
         guard isReady else { return }
         lastPushedContent = content
         let js = "window.FutoEditor && window.FutoEditor.applyExternalContent(\(jsLiteral(content)));"

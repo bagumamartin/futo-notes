@@ -27,5 +27,12 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>UIAppFonts</key>
+	<array>
+		<string>barlow_regular.ttf</string>
+		<string>barlow_medium.ttf</string>
+		<string>barlow_semibold.ttf</string>
+		<string>barlow_bold.ttf</string>
+	</array>
 </dict>
 </plist>

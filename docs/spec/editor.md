@@ -1,9 +1,15 @@
 # Editor — Spec
 
-The editor is a shared CodeMirror 6 WebView — the **same `editor.html` /
-`packages/editor` bytes on all platforms**. It renders Obsidian-style live
-preview. Fine-grained decoration/cursor cases live in `markdown-spec/cases/`;
-this file states the behaviors a human cares about.
+The editor renders Obsidian-style live preview. Desktop uses CodeMirror 6. The
+native shells have two interchangeable renderers: the same embedded CM6
+`editor.html` / `packages/editor` bytes, and a full-native TextKit 2 (iOS) or
+EditText (Android) renderer backed by the shared Rust `EditorEngine`. The two
+native renderers are an A/B implementation detail: their visible output,
+editing behavior, toolbar, navigation, accessibility semantics, saving, and
+sync-adopt behavior must be indistinguishable to a user. Fine-grained
+decoration/cursor cases live in `markdown-spec/cases/`; this file states the
+behaviors a human cares about. → EditorTextKitView.swift, NativeEditorView.kt,
+futo-notes-ffi `EditorEngine`
 
 ## Theming
 
@@ -17,6 +23,11 @@ this file states the behaviors a human cares about.
   so the native app background (iOS `Theme.background`, Android Compose
   surface) shows through and the editor pane matches the surrounding UI in
   both light and dark. → editor.html, EditorWebView.swift, EditorWebView.kt
+- The full-native renderers use the same app theme and CM6 palette: bundled
+  Barlow typography, accent links/tags/inline code, muted markers and quotes,
+  Atom One code colors, transparent editor background, and matching light/dark
+  block surfaces. → EditorTextKitView.swift `EditorPalette`, NativeEditorView.kt
+  `EditorPalette`
 
 ## Live preview
 
@@ -26,6 +37,12 @@ this file states the behaviors a human cares about.
 - A blurred editor reveals nothing — all markers stay hidden.
 - Reveal is per-line: moving the cursor onto a line reveals its markers; moving
   off re-hides them.
+- Full-native reveal, decoration, widget, command, cursor-movement, and list
+  continuation decisions come from the shared Rust engine; Swift/Kotlin only
+  translate those plans into native text attributes and controls. Their
+  adapters are conformance-checked against the same Markdown fixture corpus as
+  CM6. → futo-notes-ffi `EditorEngine`, TextKitAdapterConformanceTests.swift,
+  NativeEditorConformanceTest.kt
 
 ## Cursor
 
@@ -79,6 +96,18 @@ this file states the behaviors a human cares about.
   affordance (`overscroll-behavior: contain` — iOS bounce / Android stretch) must
   be preserved. → src/lib/heightMapWarm.ts, docs/learnings/hr-scroll-jank.md
 - Wikilinks `[[Title]]`.
+- Full-native visual geometry matches the embedded renderer: 18 pt/dp Barlow
+  body text and 20 pt/dp reading insets; the same h1–h6 ramp; taller empty
+  Markdown separator rows than wrapped body rows; marker-to-content gaps;
+  padded rounded inline code; continuous rounded fenced-code backgrounds even
+  when a source row wraps; aligned interactive tables; and inline images. A
+  table wider than the reading viewport keeps its natural, non-compressed
+  column widths and scrolls horizontally as one grid: header, separator, and
+  every body row share the same horizontal offset. Tapping a cell after that
+  scroll edits the cell under the finger, not the underlying Markdown caret.
+  Verified by native A/B screenshots on iOS simulator and Android emulator
+  2026-07-14. → TextKitAdapterConformanceTests.swift,
+  NativeEditorWidgetTest.kt
 
 ## Tags
 
@@ -188,7 +217,10 @@ native shells edit tags as text in the body, which is not a gap.
   button is defined once in markdownToolbar.ts (`TOOLBAR_EXEC`). Toolbars
   are dumb dispatchers: no platform restates the item list or reimplements
   a command. → packages/editor/src/toolbar.ts, src/lib/markdownToolbar.ts
-- Native shells, toolbar chrome is NATIVE, commands are shared (bridge v3):
+- Native-shell toolbar chrome is NATIVE and commands are shared: in embedded
+  mode the host drives CM6 over bridge v3; in full-native mode it applies the
+  corresponding `EditorEngine` edit plan through the native text storage.
+  In both modes,
   the host renders its own toolbar from a GENERATED copy of the manifest and
   drives the editor over the bridge — `exec(id)` runs the shared command,
   the `cursorContext` message drives Indent/Outdent visibility, `blur()`

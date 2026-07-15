@@ -38,6 +38,61 @@ import uniffi.futo_notes_ffi.hashText
 class NativeEditorImeGuardTest {
 
     @Test
+    fun softKeyboardBackspaceAtListContentStartRemovesTheMarker() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val ctx = instrumentation.targetContext
+
+        instrumentation.runOnMainSync {
+            val view = NativeEditorView(ctx)
+            view.setContent("- item")
+            view.setSelection(2)
+            val ic: InputConnection = view.onCreateInputConnection(EditorInfo())!!
+
+            assertTrue(ic.deleteSurroundingText(1, 0))
+            assertEquals("item", view.text.toString())
+            assertEquals(0, view.selectionStart)
+            assertEquals(view.engineForTesting!!.textHash(), hashText(view.text.toString()))
+        }
+    }
+
+    @Test
+    fun ordinaryEditRenumbersTheRemainingOrderedBlock() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val ctx = instrumentation.targetContext
+
+        instrumentation.runOnMainSync {
+            val view = NativeEditorView(ctx)
+            view.setContent("1. a\n2. remove\n3. b")
+            view.text!!.delete(5, 15)
+
+            assertEquals("1. a\n2. b", view.text.toString())
+            assertEquals(view.engineForTesting!!.textHash(), hashText(view.text.toString()))
+            assertEquals(0, view.divergenceCount)
+        }
+    }
+
+    @Test
+    fun softKeyboardEnterContinuesThenExitsAListThroughTheSharedEngine() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val ctx = instrumentation.targetContext
+
+        instrumentation.runOnMainSync {
+            val view = NativeEditorView(ctx)
+            view.setContent("- item")
+            view.setSelection(view.text!!.length)
+            val ic: InputConnection = view.onCreateInputConnection(EditorInfo())!!
+
+            assertTrue(ic.commitText("\n", 1))
+            assertEquals("- item\n- ", view.text.toString())
+
+            assertTrue(ic.commitText("\n", 1))
+            assertEquals("- item\n", view.text.toString())
+            assertEquals(view.engineForTesting!!.textHash(), hashText(view.text.toString()))
+            assertEquals(0, view.divergenceCount)
+        }
+    }
+
+    @Test
     fun compositionIsMirroredDeferredAndDrained() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val ctx = instrumentation.targetContext

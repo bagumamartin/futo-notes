@@ -12,8 +12,7 @@ import uniffi.futo_notes_ffi.BlockRole
 import uniffi.futo_notes_ffi.EditorEngine
 
 /**
- * Layer-2 adapter conformance for the native-editor spike
- * (docs/plan/editor-decision.md E1 / P0-4) — the Android counterpart of iOS's
+ * Layer-2 adapter conformance for the full-native editor — the Android counterpart of iOS's
  * TextKitAdapterConformanceTests.swift.
  *
  * Layer 1 (the cargo markdown-spec harness) already proves the ENGINE's
@@ -28,7 +27,8 @@ import uniffi.futo_notes_ffi.EditorEngine
  * reconstructed visible text. Kind-level styled-run fidelity (bold/italic/link
  * colour) is exercised in manual/emulator QA rather than re-encoded here, since
  * the adapter collapses semantic kinds into platform spans without a semantic
- * tag. Widgets are raw source in the spike, so widget lines are not asserted.
+ * tag. Interactive widgets have dedicated geometry and round-trip suites, so
+ * those lines are not duplicated in this semantic-span harness.
  */
 @RunWith(AndroidJUnit4::class)
 class NativeEditorConformanceTest {

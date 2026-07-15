@@ -69,4 +69,58 @@ struct TextKitWidgetTests {
         #expect(table.rows.first == ["Ada", "11"])
         #expect(core.storage.string.contains("| Ada | 11 |"))
     }
+
+    @Test func wideTableKeepsCm6NaturalWidthAndScrollsEveryRowTogether() {
+        let markdown = """
+            | A very long first column | Another very long column | Third wide column |
+            | --- | --- | --- |
+            | alpha alpha alpha | beta beta beta | gamma gamma gamma |
+            """
+        let core = makeCore(content: markdown)
+        core.refreshVisibleOverlaysForTesting()
+
+        #expect(core.tableHorizontalScrollRangeForTesting(headerLine: 0) > 0)
+        #expect(core.setTableHorizontalOffsetForTesting(headerLine: 0, offset: 96))
+        #expect(core.tableVisibleHorizontalOffsetsForTesting(headerLine: 0) == Set([96]))
+    }
+
+    @Test func tappingAScrolledTableCellFocusesTheCellInsteadOfTheTextCaret() async throws {
+        let markdown = """
+            | First wide column | Second wide column | Third wide column |
+            | --- | --- | --- |
+            | alpha alpha | beta beta | gamma gamma |
+            """
+        let core = makeCore(content: markdown)
+        let host = UIViewController()
+        host.view.frame = core.textView.frame
+        host.view.addSubview(core.textView)
+        let window = UIWindow(frame: core.textView.frame)
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        core.refreshVisibleOverlaysForTesting()
+        #expect(core.setTableHorizontalOffsetForTesting(headerLine: 0, offset: 96))
+
+        func descendants(of view: UIView) -> [UIView] {
+            view.subviews + view.subviews.flatMap { descendants(of: $0) }
+        }
+        let cell = try #require(
+            descendants(of: core.textView).first {
+                $0.accessibilityIdentifier == "futo-table-cell-0-0-2"
+        })
+        let frame = cell.convert(cell.bounds, to: core.textView)
+        let hit = core.textView.hitTest(CGPoint(x: frame.midX, y: frame.midY), with: nil)
+        #expect(hit?.accessibilityIdentifier == "futo-table-cell-0-0-2")
+        let action = core.tapAction(at: CGPoint(x: frame.midX, y: frame.midY))
+        let tableTap = try #require(action)
+        tableTap()
+        await Task.yield()
+        await Task.yield()
+
+        let focused = descendants(of: core.textView).first {
+            $0.accessibilityIdentifier == "futo-table-cell-0-0-2"
+        }
+        #expect(focused?.isFirstResponder == true)
+        #expect(core.textView.isFirstResponder == false)
+    }
 }

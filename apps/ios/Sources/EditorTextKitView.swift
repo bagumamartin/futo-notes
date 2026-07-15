@@ -1,18 +1,18 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 // ═══════════════════════════════════════════════════════════════════════════
-//  EditorTextKitView — native TextKit 2 markdown editor (POC, plan
-//  docs/plan/ios-textkit2-editor-poc.md §3 D1/D5, milestones P2–P3).
+//  EditorTextKitView — full native TextKit 2 markdown editor.
 //
-//  P3 scope: EDITABLE. The platform text view owns text + input (keyboard,
+//  The platform text view owns text + input (keyboard,
 //  IME composition, autocorrect, selection handles); the shared Rust engine
 //  (`EditorEngine`, futo-notes-ffi) is a reconciled MIRROR and the semantic
 //  authority — it decides every decoration: styled spans, line styles,
 //  widget substitutions, and concealed marker ranges. Swift applies exactly
 //  what the engine computes as NSAttributedString attributes — no markdown
-//  semantics live here (that is the "thin layer" claim the POC exists to
-//  test).
+//  semantics live here. The adapter is deliberately thin and conformance-
+//  checked against the same corpus as CM6.
 //
 //  The editing loop (plan D1):
 //    keystroke/IME/paste → NSTextStorage mutates
@@ -59,6 +59,10 @@ extension NSAttributedString.Key {
     /// stamped on RESOLVED wikilink text so the tap hit-test can navigate
     /// (P4). Broken wikilinks are never stamped — they must not navigate.
     static let futoWikilinkTarget = NSAttributedString.Key("futo.wikilinkTarget")
+    /// `String` external URL from the engine span's `data-url` attribute.
+    static let futoURLTarget = NSAttributedString.Key("futo.urlTarget")
+    /// `String` shared fenced-code token class, for adapter conformance.
+    static let futoSyntaxClass = NSAttributedString.Key("futo.syntaxClass")
 }
 
 // ── Semantic naming (shared by the style pass, the dump, and the harness) ──
@@ -97,6 +101,17 @@ func widgetKindName(_ kind: WidgetKind) -> String {
     case .hr: return "Hr"
     case .table: return "Table"
     case .wikilinkDisplay: return "WikilinkDisplay"
+    }
+}
+
+func syntaxClassName(_ kind: SyntaxClass) -> String {
+    switch kind {
+    case .keyword: return "Keyword"
+    case .type: return "Type"
+    case .function: return "Function"
+    case .string: return "String"
+    case .number: return "Number"
+    case .comment: return "Comment"
     }
 }
 
@@ -177,8 +192,8 @@ struct WidgetMark: Equatable, Codable {
 
 struct LineSemantics: Equatable, Codable {
     /// Line text after concealment + widget substitution (engine
-    /// `compose_display` parity). Table-region lines show raw source — the
-    /// POC renders tables as monospace decorated source (plan §5).
+    /// `compose_display` parity). Table-region rows use their dedicated
+    /// semantic cell representation instead of this line dump.
     var visibleText: String
     /// Styled runs read back from the storage's `.futoStyleKinds` stamps,
     /// sorted by start; adjacent runs with equal kinds merged.
@@ -211,28 +226,45 @@ private struct TableOverlayRow {
     let table: TableData
     let cells: [String]
     let kind: TableOverlayRowKind
+    let headerLine: Int
+    /// Header is -1; body rows are zero-based. Separator has no cells.
+    let row: Int32
 }
 
 // ── Fonts & colors ──
 
 private enum EditorFont {
-    static let bodySize: CGFloat = 17
+    static let bodySize: CGFloat = 18
 
-    static func body() -> UIFont { .systemFont(ofSize: bodySize) }
+    private static func barlow(_ weight: String, size: CGFloat) -> UIFont {
+        UIFont(name: "Barlow-\(weight)", size: size) ?? .systemFont(ofSize: size)
+    }
+
+    static func body() -> UIFont { barlow("Regular", size: bodySize) }
 
     static func heading(_ level: Int) -> UIFont {
-        let sizes: [CGFloat] = [28, 24, 21, 19, 17, 16]
-        let size = sizes[min(max(level, 1), 6) - 1]
-        return .boldSystemFont(ofSize: size)
+        let clamped = min(max(level, 1), 6)
+        let sizes: [CGFloat] = [28, 23, 20, 18, 16, 14]
+        return barlow(clamped <= 3 ? "Bold" : "SemiBold", size: sizes[clamped - 1])
+    }
+
+    static func headingLineHeight(_ level: Int) -> CGFloat {
+        let clamped = min(max(level, 1), 6)
+        let heights: [CGFloat] = [30.8, 26.45, 24, 22.5, 20.8, 19.6]
+        return heights[clamped - 1]
     }
 
     static func mono() -> UIFont {
-        .monospacedSystemFont(ofSize: bodySize - 2, weight: .regular)
+        .monospacedSystemFont(ofSize: bodySize * 0.88, weight: .regular)
     }
+
+    static func tableBody() -> UIFont { barlow("Regular", size: bodySize * 0.93) }
+    static func tableHeader() -> UIFont { barlow("SemiBold", size: bodySize * 0.93) }
+    static func semibold(size: CGFloat) -> UIFont { barlow("SemiBold", size: size) }
 
     /// Concealment font (plan D5.1): near-zero advance width. Paired with a
     /// clear foreground; line height is protected by minimumLineHeight.
-    static func concealed() -> UIFont { .systemFont(ofSize: 0.01) }
+    static func concealed() -> UIFont { barlow("Regular", size: 0.01) }
 
     static func applying(traits: UIFontDescriptor.SymbolicTraits, to font: UIFont) -> UIFont {
         guard !traits.isEmpty else { return font }
@@ -243,15 +275,11 @@ private enum EditorFont {
 }
 
 private enum EditorSpacing {
-    static let bodyLine: CGFloat = 2
-    static let bodyAfter: CGFloat = 5
-    static let headingBefore: CGFloat = 14
-    static let headingAfter: CGFloat = 8
-    static let listLine: CGFloat = 1
-    static let listAfter: CGFloat = 2
-    static let quoteAfter: CGFloat = 5
-    static let codeLine: CGFloat = 0
-    static let codeAfter: CGFloat = 0
+    // CodeMirror's unlayered default line-height wins over the editor shell's
+    // layered 1.7 declaration. Match the embedded editor's actual 1.4 render.
+    static let bodyLineHeight: CGFloat = EditorFont.bodySize * 1.4
+    static let blankLineHeight: CGFloat = EditorFont.bodySize * 1.7
+    static let codeLineHeight: CGFloat = EditorFont.bodySize * 0.88 * 1.55
     static let ruleBefore: CGFloat = 10
     static let ruleAfter: CGFloat = 12
 }
@@ -271,16 +299,170 @@ private enum EditorPalette {
     static let marker = UIColor.tertiaryLabel
     /// Broken wikilinks are visually distinct from resolved ones.
     static let brokenWikilink = UIColor.secondaryLabel
-    static let tagBackground = accent.withAlphaComponent(0.15)
     static let inlineCodeBackground = UIColor.secondarySystemFill
     static let codeBlockBackground = UIColor.secondarySystemBackground
     static let quoteText = UIColor.secondaryLabel
     static let hrLine = UIColor.separator
+
+    static func syntax(_ token: SyntaxClass) -> UIColor {
+        UIColor { traits in
+            let dark = traits.userInterfaceStyle == .dark
+            let rgb: UInt32
+            switch (token, dark) {
+            case (.keyword, false): rgb = 0xA626A4
+            case (.keyword, true): rgb = 0xC678DD
+            case (.type, false): rgb = 0xC18401
+            case (.type, true): rgb = 0xE5C07B
+            case (.function, false): rgb = 0x4078F2
+            case (.function, true): rgb = 0x61AFEF
+            case (.string, false): rgb = 0x50A14F
+            case (.string, true): rgb = 0x98C379
+            case (.number, false): rgb = 0x986801
+            case (.number, true): rgb = 0xD19A66
+            case (.comment, false): rgb = 0xA0A1A7
+            case (.comment, true): rgb = 0x5C6370
+            }
+            return UIColor(
+                red: CGFloat((rgb >> 16) & 0xFF) / 255,
+                green: CGFloat((rgb >> 8) & 0xFF) / 255,
+                blue: CGFloat(rgb & 0xFF) / 255,
+                alpha: 1)
+        }
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
 //  TextKitEditorCore — the engine→TextKit adapter, reachable from tests.
 // ═══════════════════════════════════════════════════════════════════════════
+
+@MainActor
+private final class FutoEditorTextView: UITextView {
+    var onPasteImage: (() -> Bool)?
+    var interactiveOverlayHitTest: ((CGPoint, UIEvent?) -> UIView?)?
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        interactiveOverlayHitTest?(point, event) ?? super.hitTest(point, with: event)
+    }
+
+    override func paste(_ sender: Any?) {
+        if onPasteImage?() == true { return }
+        super.paste(sender)
+    }
+}
+
+@MainActor
+private final class TableCellTextField: UITextField {
+    let headerLine: Int
+    let tableRow: Int32
+    let tableColumn: Int
+    let rowCount: Int
+    let columnCount: Int
+    private var committedText: String
+
+    var onCommit: ((TableCellTextField) -> Void)?
+    var onTab: ((TableCellTextField, Bool) -> Void)?
+    var onReturn: ((TableCellTextField) -> Void)?
+    var onEscape: ((TableCellTextField) -> Void)?
+    var onVertical: ((TableCellTextField, Int) -> Void)?
+
+    init(
+        frame: CGRect, text: String, headerLine: Int, row: Int32, column: Int,
+        rowCount: Int, columnCount: Int
+    ) {
+        self.headerLine = headerLine
+        tableRow = row
+        tableColumn = column
+        self.rowCount = rowCount
+        self.columnCount = columnCount
+        committedText = text
+        super.init(frame: frame)
+        self.text = text
+        borderStyle = .none
+        addTarget(self, action: #selector(editingEnded), for: .editingDidEnd)
+        addTarget(self, action: #selector(returnPressed), for: .editingDidEndOnExit)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func textRect(forBounds bounds: CGRect) -> CGRect {
+        bounds.insetBy(dx: 14, dy: 0)
+    }
+
+    override func editingRect(forBounds bounds: CGRect) -> CGRect {
+        bounds.insetBy(dx: 14, dy: 0)
+    }
+
+    @discardableResult
+    func commitIfNeeded() -> Bool {
+        let value = text ?? ""
+        guard value != committedText else { return false }
+        committedText = value
+        onCommit?(self)
+        return true
+    }
+
+    @objc private func editingEnded() { _ = commitIfNeeded() }
+    @objc private func returnPressed() { onReturn?(self) }
+
+    override var keyCommands: [UIKeyCommand]? {
+        [
+            UIKeyCommand(input: "\t", modifierFlags: [], action: #selector(tabForward)),
+            UIKeyCommand(input: "\t", modifierFlags: [.shift], action: #selector(tabBackward)),
+            UIKeyCommand(input: UIKeyCommand.inputEscape, modifierFlags: [], action: #selector(escape)),
+            UIKeyCommand(input: UIKeyCommand.inputUpArrow, modifierFlags: [], action: #selector(arrowUp)),
+            UIKeyCommand(input: UIKeyCommand.inputDownArrow, modifierFlags: [], action: #selector(arrowDown)),
+        ]
+    }
+
+    @objc private func tabForward() { onTab?(self, false) }
+    @objc private func tabBackward() { onTab?(self, true) }
+    @objc private func escape() { onEscape?(self) }
+    @objc private func arrowUp() { onVertical?(self, -1) }
+    @objc private func arrowDown() { onVertical?(self, 1) }
+}
+
+@MainActor
+private final class HorizontalTableScrollView: UIScrollView {
+    let headerLine: Int
+    var onHorizontalOffsetChange: ((CGFloat) -> Void)?
+    private var applyingSynchronizedOffset = false
+
+    init(frame: CGRect, headerLine: Int) {
+        self.headerLine = headerLine
+        super.init(frame: frame)
+        alwaysBounceVertical = false
+        alwaysBounceHorizontal = false
+        isDirectionalLockEnabled = true
+        delaysContentTouches = false
+        keyboardDismissMode = .interactive
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var contentOffset: CGPoint {
+        didSet {
+            guard !applyingSynchronizedOffset, oldValue.x != contentOffset.x else { return }
+            onHorizontalOffsetChange?(contentOffset.x)
+        }
+    }
+
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === panGestureRecognizer {
+            let velocity = panGestureRecognizer.velocity(in: self)
+            guard abs(velocity.x) > abs(velocity.y) else { return false }
+        }
+        return super.gestureRecognizerShouldBegin(gestureRecognizer)
+    }
+
+    func setSynchronizedOffset(_ offset: CGFloat) {
+        let maximum = max(0, contentSize.width - bounds.width)
+        let clamped = min(maximum, max(0, offset))
+        guard contentOffset.x != clamped else { return }
+        applyingSynchronizedOffset = true
+        contentOffset = CGPoint(x: clamped, y: 0)
+        applyingSynchronizedOffset = false
+    }
+}
 
 @MainActor
 final class TextKitEditorCore: NSObject {
@@ -298,12 +480,21 @@ final class TextKitEditorCore: NSObject {
     /// dump's display-text composition; zero-length widget ranges can't be
     /// stamped as storage attributes, so this table is authoritative).
     private var widgetsByLine: [Int: [WidgetAt]] = [:]
-    /// Lines rendered as raw monospace source because they belong to a table
-    /// region (plan §5: no table layout in the POC adapter).
+    /// Lines owned by the interactive native table overlay. They are excluded
+    /// from ordinary inline semantic composition and tested cell-by-cell.
     private var tableLines: Set<Int> = []
     /// Per-line visual plans derived from the ONE TableData payload emitted
     /// on TableFirst. Continuation lines never parse pipes in Swift.
     private var tableRowsByLine: [Int: TableOverlayRow] = [:]
+    private var tableHorizontalOffsets: [Int: CGFloat] = [:]
+    private var quoteDepthByLine: [Int: Int] = [:]
+    /// Fenced-code geometry and labels are line-keyed because the engine is
+    /// the only Markdown parser. The opening fence contributes the formatted
+    /// language label to its first content line; content lines contribute the
+    /// shared position class used for cap padding and corner geometry.
+    private var codePositionByLine: [Int: CodePos] = [:]
+    private var codeLabelsByLine: [Int: String] = [:]
+    private var inlineCodeRangesByLine: [Int: [NSRange]] = [:]
     /// Widget overlay views keyed by document line. Only visible/prefetched
     /// lines get overlay subviews; off-screen lines keep semantic widget data
     /// in `widgetsByLine` and are materialized when the viewport reaches them.
@@ -315,8 +506,8 @@ final class TextKitEditorCore: NSObject {
     /// still bounding overlay work on giant notes.
     private static let overlayViewportPaddingLines = 80
     private static let overlayFallbackVisibleLines = 180
-    private static let tableRowHeight: CGFloat = 34
-    private static let tableSeparatorHeight: CGFloat = 8
+    private static let tableRowHeight: CGFloat = 40
+    private static let tableSeparatorHeight: CGFloat = 1
 
     // ── P3 editing-loop state ──
 
@@ -338,6 +529,10 @@ final class TextKitEditorCore: NSObject {
     /// reveal neighborhood, so the flushed union covers the composition area
     /// (restyling any line is idempotent and per-line correct).
     private var pendingDamage: [Range<Int>] = []
+    private var pendingOrderedRenumberLines: Set<UInt32> = []
+    private var orderedRenumberScheduled = false
+    private var isApplyingOrderedRenumber = false
+    private var suppressChangeNotification = false
     private var flushScheduled = false
     /// Test hook: called INSTEAD of `assertionFailure` when the mirror hash
     /// diverges (the resync still runs). Production leaves it nil.
@@ -347,6 +542,71 @@ final class TextKitEditorCore: NSObject {
     var hasQueuedDamage: Bool { !pendingDamage.isEmpty }
     var overlayLinesForTesting: Set<Int> { Set(overlaysByLine.keys) }
     var tableRowsForTesting: Set<Int> { Set(tableRowsByLine.keys) }
+    func tableHorizontalScrollRangeForTesting(headerLine: Int) -> CGFloat {
+        tableScrollViews(headerLine: headerLine)
+            .map { max(0, $0.contentSize.width - $0.bounds.width) }
+            .max() ?? 0
+    }
+    @discardableResult
+    func setTableHorizontalOffsetForTesting(headerLine: Int, offset: CGFloat) -> Bool {
+        guard !tableScrollViews(headerLine: headerLine).isEmpty else { return false }
+        synchronizeTableOffset(headerLine: headerLine, offset: offset, source: nil)
+        return true
+    }
+    func tableVisibleHorizontalOffsetsForTesting(headerLine: Int) -> Set<CGFloat> {
+        Set(tableScrollViews(headerLine: headerLine).map { $0.contentOffset.x })
+    }
+    var tableCellIdentifiersForTesting: Set<String> {
+        Set(
+            overlaysByLine.values.flatMap { $0 }.flatMap(\.subviews)
+                .compactMap { ($0 as? TableCellTextField)?.accessibilityIdentifier })
+    }
+    func quoteBarFramesForTesting(line: Int) -> [CGRect] {
+        overlaysByLine[line]?
+            .filter { $0.accessibilityIdentifier == "futo-quote-bar" }
+            .map(\.frame) ?? []
+    }
+    func quoteBarsUseAccentForTesting(line: Int) -> Bool {
+        let bars = overlaysByLine[line]?
+            .filter { $0.accessibilityIdentifier == "futo-quote-bar" } ?? []
+        return !bars.isEmpty && bars.allSatisfy {
+            $0.backgroundColor?.isEqual(EditorPalette.accent) == true
+        }
+    }
+    func checkboxFrameForTesting(line: Int) -> CGRect? {
+        guard let widgets = widgetsByLine[line] else { return nil }
+        return overlaysByLine[line]?.first(where: { view in
+            guard view.tag >= 0, view.tag < widgets.count else { return false }
+            if case .checkbox = widgets[view.tag].kind { return true }
+            return false
+        })?.frame
+    }
+    var codeBackgroundFramesForTesting: [CGRect] {
+        overlaysByLine.values.flatMap { $0 }
+            .filter { $0.accessibilityIdentifier == "futo-code-background" }
+            .map(\.frame)
+    }
+    var codeLanguageLabelsForTesting: [String] {
+        overlaysByLine.values.flatMap { $0 }
+            .filter { $0.accessibilityIdentifier == "futo-code-language-label" }
+            .compactMap { ($0 as? UILabel)?.text }
+    }
+    var inlineCodeBackgroundFramesForTesting: [CGRect] {
+        overlaysByLine.values.flatMap { $0 }
+            .filter { $0.accessibilityIdentifier == "futo-inline-code-background" }
+            .map(\.frame)
+    }
+    var inlineCodeCornerRadiiForTesting: [CGFloat] {
+        overlaysByLine.values.flatMap { $0 }
+            .filter { $0.accessibilityIdentifier == "futo-inline-code-background" }
+            .map(\.layer.cornerRadius)
+    }
+    var bulletLabelsForTesting: [String] {
+        overlaysByLine.values.flatMap { $0 }
+            .filter { $0.accessibilityIdentifier == "futo-bullet-widget" }
+            .sorted { $0.frame.minY < $1.frame.minY }
+            .compactMap { ($0 as? UILabel)?.text }
+    }
 
     /// Image decoding seam. Production loads validated vault-relative files;
     /// the harness injects an in-memory bitmap so tests never touch disk.
@@ -357,6 +617,22 @@ final class TextKitEditorCore: NSObject {
         return UIImage(
             contentsOfFile: NotesStore.resolveNotesRoot().appendingPathComponent(src).path)
     }
+    var imageSaver: (Data, String) async -> String? = { data, ext in
+        await VaultImages.save(data: data, preferredExtension: ext)
+    }
+    var pasteboardImageProvider: () -> (Data, String)? = {
+        let pasteboard = UIPasteboard.general
+        if let png = pasteboard.data(forPasteboardType: UTType.png.identifier) {
+            return (png, "png")
+        }
+        if let jpeg = pasteboard.data(forPasteboardType: UTType.jpeg.identifier) {
+            return (jpeg, "jpg")
+        }
+        if let image = pasteboard.image, let png = image.pngData() {
+            return (png, "png")
+        }
+        return nil
+    }
     private var imageCache: [String: UIImage] = [:]
 
     /// Fired after every MIRRORED USER edit with the engine's full text
@@ -365,13 +641,13 @@ final class TextKitEditorCore: NSObject {
     var onChange: ((String) -> Void)?
     /// P4: resolved-wikilink tap — receives the RESOLVED note id.
     var onOpenNote: ((String) -> Void)?
+    var onOpenURL: ((String) -> Void)?
 
     // ── P4 command/toolbar state ──
 
-    /// Reactive inputs for the shared toolbar (EditorActionSink). The image
-    /// items are hidden: image insertion is OUT of the POC scope (plan §4 —
-    /// the EditorImages plumbing stays webview-only).
-    let toolbarState = EditorToolbarState(showsImageItems: false)
+    /// Reactive inputs for the shared toolbar (EditorActionSink). Native and
+    /// CM6 hosts expose the same generated surface, including image actions.
+    let toolbarState = EditorToolbarState(showsImageItems: true)
     /// Whether the ENGINE currently holds focus/reveal state (any
     /// handleSelectionChanged since the last blur/reload). applyPlan echoes
     /// its post-plan selection into the engine only while focused, so a
@@ -380,20 +656,34 @@ final class TextKitEditorCore: NSObject {
     private var engineFocused = false
     /// Last note-id universe pushed (dedupe + re-apply on engine rebuild).
     private var currentNoteIds: [String]?
+    /// Shared-engine `[[query` results. The option data is retained separately
+    /// from the popup so the same completion path is directly testable without
+    /// attaching the text view to a window.
+    private var wikilinkCompletionOptions: [WikilinkCompletion] = []
+    private var wikilinkCompletionView: UIView?
+    var completionLabelsForTesting: [String] {
+        wikilinkCompletionOptions.map(\.label)
+    }
 
     override init() {
         // TextKit 2 explicitly (plan D5): the designated TextKit 2 UITextView
         // initializer. NEVER read `textView.layoutManager` — that one access
         // silently downgrades the whole view to TextKit 1.
-        textView = UITextView(usingTextLayoutManager: true)
+        textView = FutoEditorTextView(usingTextLayoutManager: true)
         textView.isEditable = true  // P3: the editing loop is live
         textView.isSelectable = true
         textView.smartQuotesType = .no  // plan D5 input traps: smart quotes
         textView.smartDashesType = .no  // and dashes corrupt markdown syntax
         textView.backgroundColor = .clear
-        textView.textContainerInset = UIEdgeInsets(top: 12, left: 8, bottom: 12, right: 8)
+        textView.textContainerInset = UIEdgeInsets(top: 0, left: 20, bottom: 12, right: 20)
         textView.adjustsFontForContentSizeCategory = false
         super.init()
+        (textView as? FutoEditorTextView)?.onPasteImage = { [weak self] in
+            self?.pasteImageFromPasteboard() ?? false
+        }
+        (textView as? FutoEditorTextView)?.interactiveOverlayHitTest = { [weak self] point, event in
+            self?.interactiveTableHitTest(at: point, event: event)
+        }
         textView.delegate = self
         storage.delegate = self
         // P4: the shared toolbar (EditorActionSink seam) docks as the text
@@ -453,9 +743,15 @@ final class TextKitEditorCore: NSObject {
         widgetsByLine = [:]
         tableLines = []
         tableRowsByLine = [:]
+        tableHorizontalOffsets = [:]
+        quoteDepthByLine = [:]
+        codePositionByLine = [:]
+        codeLabelsByLine = [:]
+        inlineCodeRangesByLine = [:]
         imageCache = [:]
         materializedOverlayLineRange = nil
         pendingDamage = []
+        hideWikilinkCompletions()
         let engine = EditorEngine(markdown: markdown)
         self.engine = engine
         engineFocused = false
@@ -465,6 +761,10 @@ final class TextKitEditorCore: NSObject {
         if let ids = currentNoteIds { _ = engine.setNoteIds(ids: ids) }
         isProgrammaticMutation = true
         storage.setAttributedString(NSAttributedString(string: markdown))
+        suppressSelectionEcho = true
+        textView.selectedRange = NSRange(location: 0, length: 0)
+        suppressSelectionEcho = false
+        textView.setContentOffset(.zero, animated: false)
         isProgrammaticMutation = false
         applyStyles(lines: 0..<Int(engine.lineCount()))
         rebuildVisibleOverlays(resetExisting: true)
@@ -473,6 +773,30 @@ final class TextKitEditorCore: NSObject {
         // engine's focus/reveal at the (clamped) platform caret.
         if textView.isFirstResponder { handleSelectionChanged() }
         assert(textView.textLayoutManager != nil, "TextKit 2 downgraded during style pass")
+    }
+
+    /// CM6 `applyExternalContent` parity for live-sync adoption: retain native
+    /// selection and scroll while replacing the backing document without an
+    /// undo entry or change echo.
+    func applyExternalContent(_ markdown: String) {
+        guard markdown != currentContent else { return }
+        let selection = textView.selectedRange
+        let offset = textView.contentOffset
+        let wasFocused = textView.isFirstResponder
+        setContent(markdown)
+        let length = storage.length
+        let start = min(selection.location, length)
+        let end = min(selection.location + selection.length, length)
+        suppressSelectionEcho = true
+        textView.selectedRange = NSRange(location: start, length: end - start)
+        suppressSelectionEcho = false
+        textView.layoutIfNeeded()
+        textView.setContentOffset(offset, animated: false)
+        if wasFocused {
+            handleSelectionChanged()
+        } else {
+            _ = engine?.blur()
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════════
@@ -537,6 +861,10 @@ final class TextKitEditorCore: NSObject {
         // 5. Restyle: deferred out of the processEditing window; queued past
         //    the whole composition while marked text is active (IME guard).
         queueDamage(damage)
+        for range in damage.ranges {
+            pendingOrderedRenumberLines.formUnion(range.start..<range.end)
+        }
+        scheduleOrderedRenumber()
         scheduleFlush()
         // 6. Change notification (the engine text — hash-verified equal to
         //    the storage; after a divergence resync the engine was rebuilt
@@ -544,10 +872,49 @@ final class TextKitEditorCore: NSObject {
         #if DEBUG
             probeMark = CACurrentMediaTime()
         #endif
-        onChange?(self.engine?.text() ?? snapshot)
+        if !suppressChangeNotification {
+            onChange?(self.engine?.text() ?? snapshot)
+        }
         #if DEBUG
             probeLap(\.onChangeMs)
         #endif
+    }
+
+    private func applyPendingOrderedRenumberIfPossible() {
+        guard !isComposing, !isApplyingOrderedRenumber,
+            !pendingOrderedRenumberLines.isEmpty, let engine
+        else { return }
+        let lines = pendingOrderedRenumberLines.sorted()
+        pendingOrderedRenumberLines.removeAll()
+        let plan = engine.orderedListRenumber(affectedLines: lines)
+        guard !plan.replacements.isEmpty else { return }
+        isApplyingOrderedRenumber = true
+        let wasSuppressing = suppressChangeNotification
+        suppressChangeNotification = true
+        applyPlan(plan)
+        suppressChangeNotification = wasSuppressing
+        isApplyingOrderedRenumber = false
+        if !wasSuppressing {
+            onChange?(engine.text())
+        }
+    }
+
+    private func scheduleOrderedRenumber() {
+        guard !orderedRenumberScheduled else { return }
+        orderedRenumberScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.orderedRenumberScheduled = false
+            self.applyPendingOrderedRenumberIfPossible()
+        }
+    }
+
+    /// Harness seam for direct NSTextStorage edits, which do not receive
+    /// UIKit's textViewDidChange callback. Production uses the same drain from
+    /// textViewDidChange or the scheduled next-main-turn fallback.
+    func flushPendingOrderedRenumberForTesting() {
+        orderedRenumberScheduled = false
+        applyPendingOrderedRenumberIfPossible()
     }
 
     /// Debug divergence assertion (plan D1/§8 risk table): compare the
@@ -578,6 +945,10 @@ final class TextKitEditorCore: NSObject {
         widgetsByLine = [:]
         tableLines = []
         tableRowsByLine = [:]
+        quoteDepthByLine = [:]
+        codePositionByLine = [:]
+        codeLabelsByLine = [:]
+        inlineCodeRangesByLine = [:]
         materializedOverlayLineRange = nil
         pendingDamage = []
         let fresh = EditorEngine(markdown: snapshot)
@@ -611,6 +982,7 @@ final class TextKitEditorCore: NSObject {
         if toolbarState.onListLine != onListLine {
             toolbarState.onListLine = onListLine
         }
+        refreshWikilinkCompletions()
     }
 
     /// Replay one engine motion (fixture semantics: sticky-goal visual rows
@@ -643,6 +1015,114 @@ final class TextKitEditorCore: NSObject {
         guard let engine else { return }
         queueDamage(engine.setNoteIds(ids: ids))
         flushPendingDamage()
+        refreshWikilinkCompletions()
+    }
+
+    private func refreshWikilinkCompletions() {
+        guard let engine else {
+            wikilinkCompletionOptions = []
+            hideWikilinkCompletionView()
+            return
+        }
+        wikilinkCompletionOptions =
+            engine.wikilinkCompletions(limit: 20)?.options ?? []
+        guard !wikilinkCompletionOptions.isEmpty, !isComposing,
+            textView.isFirstResponder, textView.window != nil
+        else {
+            hideWikilinkCompletionView()
+            return
+        }
+        showWikilinkCompletionView()
+    }
+
+    @discardableResult
+    func commitWikilinkCompletionForTesting(at index: Int) -> Bool {
+        guard wikilinkCompletionOptions.indices.contains(index), let engine else {
+            return false
+        }
+        let option = wikilinkCompletionOptions[index]
+        applyPlan(engine.completeWikilink(id: option.id))
+        hideWikilinkCompletions()
+        return true
+    }
+
+    private func hideWikilinkCompletions() {
+        wikilinkCompletionOptions = []
+        hideWikilinkCompletionView()
+    }
+
+    private func hideWikilinkCompletionView() {
+        wikilinkCompletionView?.removeFromSuperview()
+        wikilinkCompletionView = nil
+    }
+
+    private func showWikilinkCompletionView() {
+        hideWikilinkCompletionView()
+
+        let scroll = UIScrollView()
+        scroll.backgroundColor = .secondarySystemBackground
+        scroll.layer.cornerRadius = 10
+        scroll.layer.borderWidth = 1 / UIScreen.main.scale
+        scroll.layer.borderColor = UIColor.separator.cgColor
+        scroll.layer.shadowColor = UIColor.black.cgColor
+        scroll.layer.shadowOpacity = 0.18
+        scroll.layer.shadowRadius = 8
+        scroll.layer.shadowOffset = CGSize(width: 0, height: 3)
+        scroll.clipsToBounds = false
+        scroll.accessibilityLabel = "Note suggestions"
+
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.alignment = .fill
+        scroll.addSubview(stack)
+        let width = min(320, max(220, textView.bounds.width - 24))
+        for (index, option) in wikilinkCompletionOptions.enumerated() {
+            let detail = option.detail ?? ""
+            var configuration = UIButton.Configuration.plain()
+            configuration.title = option.label
+            configuration.subtitle = detail.isEmpty ? nil : detail
+            configuration.titleAlignment = .leading
+            configuration.contentInsets = NSDirectionalEdgeInsets(
+                top: 7, leading: 12, bottom: 7, trailing: 12)
+            let button = UIButton(configuration: configuration)
+            button.contentHorizontalAlignment = .leading
+            button.heightAnchor.constraint(greaterThanOrEqualToConstant: 46).isActive = true
+            button.accessibilityLabel = detail.isEmpty
+                ? option.label : "\(option.label), \(detail)"
+            button.addAction(
+                UIAction { [weak self] _ in
+                    _ = self?.commitWikilinkCompletionForTesting(at: index)
+                }, for: .touchUpInside)
+            stack.addArrangedSubview(button)
+        }
+
+        textView.addSubview(scroll)
+        wikilinkCompletionView = scroll
+        let contentHeight = min(CGFloat(wikilinkCompletionOptions.count), 6) * 46
+        scroll.frame.size = CGSize(width: width, height: contentHeight)
+        stack.frame = CGRect(
+            origin: .zero,
+            size: CGSize(
+                width: width,
+                height: CGFloat(wikilinkCompletionOptions.count) * 46))
+        scroll.contentSize = stack.frame.size
+        positionWikilinkCompletionView()
+    }
+
+    private func positionWikilinkCompletionView() {
+        guard let popup = wikilinkCompletionView,
+            let selected = textView.selectedTextRange
+        else { return }
+        let caret = textView.caretRect(for: selected.end)
+        let horizontalMargin: CGFloat = 12
+        let x = min(
+            max(horizontalMargin, caret.minX),
+            max(horizontalMargin, textView.bounds.width - popup.bounds.width - horizontalMargin))
+        let below = caret.maxY + 6
+        let y = below + popup.bounds.height <= textView.bounds.maxY
+            ? below : max(textView.bounds.minY, caret.minY - popup.bounds.height - 6)
+        popup.frame.origin = CGPoint(x: x, y: y)
+        textView.bringSubviewToFront(popup)
     }
 
     /// The manifest `.exec` id → engine command mapping. One line per
@@ -668,6 +1148,59 @@ final class TextKitEditorCore: NSObject {
     func applyCommand(_ cmd: EditorCommand) {
         guard let engine else { return }
         applyPlan(engine.command(cmd: cmd))
+    }
+
+    /// Insert a picker-saved vault filename using the shared Rust plan, then
+    /// apply it through NSTextStorage so undo, mirror sync, and autosave follow
+    /// the same path as toolbar commands and typing.
+    func insertImage(filename: String) {
+        guard let engine else { return }
+        applyPlan(engine.insertImage(filename: filename))
+    }
+
+    private func pasteImageFromPasteboard() -> Bool {
+        guard let (data, ext) = pasteboardImageProvider() else { return false }
+        Task { @MainActor [weak self] in
+            await self?.handleImagePasteForTesting(
+                data: data, preferredExtension: ext)
+        }
+        return true
+    }
+
+    func handleImagePasteForTesting(data: Data, preferredExtension ext: String) async {
+        guard let filename = await imageSaver(data, ext) else { return }
+        insertImage(filename: filename)
+    }
+
+    @discardableResult
+    func commitTableCellForTesting(
+        headerLine: Int, row: Int32, col: Int, text: String
+    ) -> Bool {
+        guard let engine, headerLine >= 0, col >= 0 else { return false }
+        let plan = engine.tableSetCell(
+            headerLine: UInt32(headerLine), row: row, col: UInt32(col), text: text)
+        guard !plan.replacements.isEmpty else { return false }
+        applyPlan(plan)
+        return true
+    }
+
+    @discardableResult
+    func insertTableRowForTesting(headerLine: Int, index: Int) -> Bool {
+        guard let engine, headerLine >= 0, index >= 0 else { return false }
+        let plan = engine.tableInsertRow(
+            headerLine: UInt32(headerLine), index: UInt32(index))
+        guard !plan.replacements.isEmpty else { return false }
+        applyPlan(plan)
+        return true
+    }
+
+    @discardableResult
+    private func appendTableRow(headerLine: Int) -> Bool {
+        guard let engine, headerLine >= 0 else { return false }
+        let plan = engine.tableAppendRow(headerLine: UInt32(headerLine))
+        guard !plan.replacements.isEmpty else { return false }
+        applyPlan(plan)
+        return true
     }
 
     /// Checkbox widget tap (the gesture handler calls this with the
@@ -753,6 +1286,10 @@ final class TextKitEditorCore: NSObject {
         onOpenNote?(id)
     }
 
+    func openExternalURL(_ url: String) {
+        onOpenURL?(url)
+    }
+
     // ── Tap routing (P4) ──
     // The tap intent is captured at touch-BEGIN (gestureRecognizer(_:
     // shouldReceive:)) and executed at tap recognition. Two reasons this is
@@ -781,7 +1318,60 @@ final class TextKitEditorCore: NSObject {
     /// wikilink text, or nothing. Internal so the layer-2 harness can
     /// exercise the geometry hit-test.
     func tapAction(at point: CGPoint) -> (() -> Void)? {
-        overlayTapAction(at: point) ?? wikilinkTapAction(at: point)
+        tableCellTapAction(at: point) ?? overlayTapAction(at: point) ?? wikilinkTapAction(at: point)
+            ?? externalLinkTapAction(at: point)
+    }
+
+    /// UITextView's private text-interaction recognizers can win a tap even
+    /// when it lands on an interactive table subview. Route the same pre-tap
+    /// geometry used by links/checkboxes through the editor-level recognizer,
+    /// then hand focus back to the exact cell after TextKit's caret gesture has
+    /// finished. Capturing coordinates instead of the field instance survives
+    /// the reveal/re-conceal overlay rebuild triggered by that caret gesture.
+    private func tableCellTapAction(at point: CGPoint) -> (() -> Void)? {
+        for scrollView in tableScrollViews(headerLine: nil) {
+            let visibleFrame = scrollView.convert(scrollView.bounds, to: textView)
+            guard visibleFrame.contains(point) else { continue }
+            for case let field as TableCellTextField in scrollView.subviews {
+                let fieldFrame = field.convert(field.bounds, to: textView)
+                guard fieldFrame.intersection(visibleFrame).contains(point) else { continue }
+                let headerLine = field.headerLine
+                let row = field.tableRow
+                let column = field.tableColumn
+                return { [weak self] in
+                    self?.activateTableCell(headerLine: headerLine, row: row, col: column)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// UITextView's private hit-testing prefers its text-interaction surface
+    /// over arbitrary overlay subviews. Explicitly return the native table
+    /// scroll view / text field beneath the touch so UIKit routes the original
+    /// touch sequence to the control, not merely a corrective focus callback
+    /// after the text caret has already won.
+    private func interactiveTableHitTest(at point: CGPoint, event: UIEvent?) -> UIView? {
+        for scrollView in tableScrollViews(headerLine: nil).reversed() {
+            let local = scrollView.convert(point, from: textView)
+            guard scrollView.bounds.contains(local) else { continue }
+            if let hit = scrollView.hitTest(local, with: event) { return hit }
+        }
+        return nil
+    }
+
+    private func activateTableCell(headerLine: Int, row: Int32, col: Int) {
+        // If the underlying TextKit gesture focused/revealed the source first,
+        // ending that edit synchronously blurs the engine and restores the grid.
+        // focusTableCell retries on the next main turn against the rebuilt rows.
+        if textView.isFirstResponder {
+            textView.resignFirstResponder()
+        } else if engineFocused, let engine {
+            engineFocused = false
+            queueDamage(engine.blur())
+            flushPendingDamage()
+        }
+        focusTableCell(headerLine: headerLine, row: row, col: col)
     }
 
     /// Hit-test the widget overlay views (with a small slop — the glyphs
@@ -830,6 +1420,20 @@ final class TextKitEditorCore: NSObject {
                     as? Bool) == true
             guard concealed else { continue }
             return { [weak self] in self?.openWikilink(target: target) }
+        }
+        return nil
+    }
+
+    private func externalLinkTapAction(at point: CGPoint) -> (() -> Void)? {
+        guard let position = textView.closestPosition(to: point) else { return nil }
+        let offset = textView.offset(from: textView.beginningOfDocument, to: position)
+        let storage = self.storage
+        for index in [offset, offset - 1] where index >= 0 && index < storage.length {
+            guard
+                let url = storage.attribute(.futoURLTarget, at: index, effectiveRange: nil)
+                    as? String
+            else { continue }
+            return { [weak self] in self?.openExternalURL(url) }
         }
         return nil
     }
@@ -959,6 +1563,22 @@ final class TextKitEditorCore: NSObject {
             uniqueKeysWithValues: tableRowsByLine.compactMap { key, value in
                 remap(key).map { ($0, value) }
             })
+        quoteDepthByLine = Dictionary(
+            uniqueKeysWithValues: quoteDepthByLine.compactMap { key, value in
+                remap(key).map { ($0, value) }
+            })
+        codePositionByLine = Dictionary(
+            uniqueKeysWithValues: codePositionByLine.compactMap { key, value in
+                remap(key).map { ($0, value) }
+            })
+        codeLabelsByLine = Dictionary(
+            uniqueKeysWithValues: codeLabelsByLine.compactMap { key, value in
+                remap(key).map { ($0, value) }
+            })
+        inlineCodeRangesByLine = Dictionary(
+            uniqueKeysWithValues: inlineCodeRangesByLine.compactMap { key, value in
+                remap(key).map { ($0, value) }
+            })
         var remappedOverlays: [Int: [UIView]] = [:]
         for (key, views) in overlaysByLine {
             if let newKey = remap(key) {
@@ -998,6 +1618,21 @@ final class TextKitEditorCore: NSObject {
         let lineRange = nsRange(ofLine: line)
         let paragraphRange = nsRange(ofLine: line, includingNewline: true)
         widgetsByLine[line] = render.widgets.isEmpty ? nil : render.widgets
+        let inlineCodeRanges = render.spans.compactMap { span -> NSRange? in
+            guard span.styles.contains(where: {
+                if case .inlineCode = $0 { return true }
+                return false
+            }) else { return nil }
+            return clampedRange(
+                start: Int(span.start), end: Int(span.end), within: lineRange)
+        }
+        inlineCodeRangesByLine[line] = inlineCodeRanges.isEmpty ? nil : inlineCodeRanges
+        if let label = render.widgets.compactMap({ widget -> String? in
+            if case .codeLangLabel(let label) = widget.kind { return label }
+            return nil
+        }).first {
+            codeLabelsByLine[line + 1] = label
+        }
 
         // The engine emits one TableData payload on TableFirst; derive visual
         // continuation rows from that payload. No source/pipe parsing here.
@@ -1008,25 +1643,29 @@ final class TextKitEditorCore: NSObject {
         // 1. Line-style base attributes.
         var baseFont = EditorFont.body()
         var baseColor = EditorPalette.text
-        var lineBackground: UIColor?
         let para = NSMutableParagraphStyle()
-        para.lineSpacing = EditorSpacing.bodyLine
-        para.paragraphSpacing = EditorSpacing.bodyAfter
+        para.lineSpacing = 0
+        para.paragraphSpacing = 0
         var isHeading = false
+        var headingLevel: Int?
         var isCodeBlock = false
         var isList = false
         var isQuote = false
+        var quoteDepth = 0
         for style in render.lineStyles {
             switch style {
             case .heading(let level):
                 isHeading = true
+                headingLevel = Int(level)
                 baseFont = EditorFont.heading(Int(level))
-            case .codeBlock:
+                if level >= 5 { baseColor = UIColor.secondaryLabel }
+            case .codeBlock(let pos):
                 isCodeBlock = true
                 baseFont = EditorFont.mono()
-                lineBackground = EditorPalette.codeBlockBackground
+                codePositionByLine[line] = pos
             case .quote(let depth):
                 isQuote = true
+                quoteDepth = Int(depth)
                 let indent = CGFloat(depth) * 16
                 para.firstLineHeadIndent = indent
                 para.headIndent = indent
@@ -1035,53 +1674,93 @@ final class TextKitEditorCore: NSObject {
                 isList = true
                 let indent = CGFloat(indentLevel) * 20
                 para.firstLineHeadIndent = indent
-                para.headIndent = indent + 20  // hanging indent for wraps
+                para.headIndent = 0
             }
         }
+        quoteDepthByLine[line] = quoteDepth > 0 ? quoteDepth : nil
+        if !isCodeBlock { codePositionByLine[line] = nil }
         let isRuleLine = render.widgets.contains {
             if case .hr = $0.kind { return true }
             return false
         }
         if isHeading {
-            para.paragraphSpacingBefore = line == 0 ? 0 : EditorSpacing.headingBefore
-            para.paragraphSpacing = EditorSpacing.headingAfter
+            // CM6 heading lines have an explicit font-size × line-height and
+            // no CSS margins. Blank source lines provide all inter-block gap.
+            para.paragraphSpacingBefore = 0
+            para.paragraphSpacing = 0
         }
         if isQuote {
-            para.paragraphSpacing = EditorSpacing.quoteAfter
+            para.paragraphSpacing = 0
         }
         if isList {
-            para.lineSpacing = EditorSpacing.listLine
-            para.paragraphSpacing = EditorSpacing.listAfter
+            para.lineSpacing = 0
+            para.paragraphSpacing = 0
         }
         if isCodeBlock {
-            para.lineSpacing = EditorSpacing.codeLine
-            para.paragraphSpacing = EditorSpacing.codeAfter
+            para.lineSpacing = 0
+            para.paragraphSpacing = 0
+            if let position = codePositionByLine[line] {
+                switch position {
+                case .single, .first, .middle, .last:
+                    para.firstLineHeadIndent = 24
+                    para.headIndent = 24
+                    para.tailIndent = -24
+                    if position == .single || position == .first {
+                        para.paragraphSpacingBefore = 24
+                    }
+                    if position == .single || position == .last {
+                        para.paragraphSpacing = 24
+                    }
+                case .openingFence, .closingFence:
+                    baseFont = EditorFont.concealed()
+                    para.minimumLineHeight = 0.01
+                    para.maximumLineHeight = 0.01
+                }
+            }
         }
         if isRuleLine {
             para.paragraphSpacingBefore = EditorSpacing.ruleBefore
             para.paragraphSpacing = EditorSpacing.ruleAfter
         }
-        // D5 sharp edge — line-height stability: pin the paragraph to the
-        // dominant font's height so an all-marker line (blurred "# ")
-        // concealed to a 0.01pt font cannot collapse.
-        para.minimumLineHeight = baseFont.lineHeight
-        if let tableRow {
+        // Match CM6's explicit per-line CSS metrics. Blank source lines—not
+        // invented paragraph margins—provide inter-block whitespace.
+        if let headingLevel {
+            let lineHeight = EditorFont.headingLineHeight(headingLevel)
+            para.minimumLineHeight = lineHeight
+            // CSS lets the 28px Barlow H1 glyph overflow its 30.8px line box.
+            // TextKit clips that glyph completely when the same maximum is
+            // imposed, so H1 keeps the CSS minimum without a clipping cap.
+            para.maximumLineHeight = headingLevel == 1 ? 0 : lineHeight
+        } else if let tableRow {
             para.minimumLineHeight =
                 tableRow.kind == .separator
                 ? Self.tableSeparatorHeight : Self.tableRowHeight
             para.maximumLineHeight = para.minimumLineHeight
             para.lineSpacing = 0
             para.paragraphSpacing = 0
+        } else if isCodeBlock {
+            let position = codePositionByLine[line]
+            if position != .openingFence && position != .closingFence {
+                para.minimumLineHeight = EditorSpacing.codeLineHeight
+                para.maximumLineHeight = EditorSpacing.codeLineHeight
+            }
         } else if let imageHeight = imageHeight(for: render) {
-            para.minimumLineHeight = max(para.minimumLineHeight, imageHeight)
+            let lineHeight = max(EditorSpacing.bodyLineHeight, imageHeight)
+            para.minimumLineHeight = lineHeight
+            para.maximumLineHeight = lineHeight
+        } else {
+            let lineHeight = lineRange.length == 0
+                ? EditorSpacing.blankLineHeight : EditorSpacing.bodyLineHeight
+            para.minimumLineHeight = lineHeight
+            para.maximumLineHeight = lineHeight
         }
 
-        var base: [NSAttributedString.Key: Any] = [
+        let base: [NSAttributedString.Key: Any] = [
             .font: baseFont,
             .foregroundColor: baseColor,
             .paragraphStyle: para,
+            .obliqueness: isQuote ? 0.2 : 0,
         ]
-        if let lineBackground { base[.backgroundColor] = lineBackground }
         storage.setAttributes(base, range: paragraphRange)
 
         if tableRow != nil {
@@ -1113,28 +1792,32 @@ final class TextKitEditorCore: NSObject {
                 case .strong:
                     traits.insert(.traitBold)
                 case .emphasis:
-                    traits.insert(.traitItalic)
+                    // Barlow has no bundled italic face. WebKit synthesizes
+                    // CSS italics; TextKit's obliqueness preserves Barlow's
+                    // exact weight and metrics while producing the same slant.
+                    attrs[.obliqueness] = 0.2
                 case .strikethrough:
                     attrs[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
                 case .inlineCode:
                     font = EditorFont.mono()
-                    attrs[.backgroundColor] = EditorPalette.inlineCodeBackground
+                    attrs[.foregroundColor] = EditorPalette.accent
                 case .wikilink(let broken):
                     attrs[.foregroundColor] =
                         broken ? EditorPalette.brokenWikilink : EditorPalette.accent
-                    attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
+                    attrs[.underlineStyle] =
+                        NSUnderlineStyle.single.union(.patternDash).rawValue
+                    attrs[.underlineColor] = EditorPalette.accent.withAlphaComponent(0.35)
                 case .link, .autolink:
                     attrs[.foregroundColor] = EditorPalette.accent
                     attrs[.underlineStyle] = NSUnderlineStyle.single.rawValue
                 case .tag:
-                    // Pill-ish: accent text over a soft accent background.
                     attrs[.foregroundColor] = EditorPalette.accent
-                    attrs[.backgroundColor] = EditorPalette.tagBackground
                 case .headingMarker, .emphasisMarker, .strongMarker,
                     .strikethroughMarker, .codeMarker, .inlineMarker, .quoteMarker:
                     // Revealed markers render dimmed (concealment below wins
                     // when the marker is hidden).
                     attrs[.foregroundColor] = EditorPalette.marker
+                    attrs[.obliqueness] = 0
                 case .ulItem, .olItem, .taskContent:
                     break  // structural kinds; the line style already indents
                 }
@@ -1154,7 +1837,25 @@ final class TextKitEditorCore: NSObject {
             {
                 attrs[.futoWikilinkTarget] = target
             }
+            if let url = span.attrs.first(where: { $0.key == "data-url" })?.value {
+                attrs[.futoURLTarget] = url
+            }
             storage.addAttributes(attrs, range: range)
+        }
+
+        // Token boundaries come from the shared Rust syntax highlighter;
+        // TextKit contributes only the theme-aware Atom One palette.
+        for token in render.syntaxSpans {
+            guard
+                let range = clampedRange(
+                    start: Int(token.start), end: Int(token.end), within: lineRange)
+            else { continue }
+            storage.addAttributes(
+                [
+                    .foregroundColor: EditorPalette.syntax(token.`class`),
+                    .futoSyntaxClass: syntaxClassName(token.`class`),
+                ],
+                range: range)
         }
 
         // 3. Widget source ranges: keep the source characters (and their
@@ -1175,6 +1876,11 @@ final class TextKitEditorCore: NSObject {
                     .foregroundColor: UIColor.clear,
                     .futoWidget: widgetKindName(widget.kind),
                 ], range: range)
+            if case .bullet(let depth) = widget.kind, depth > 0, range.length > 0 {
+                storage.addAttribute(
+                    .kern, value: 8,
+                    range: NSRange(location: NSMaxRange(range) - 1, length: 1))
+            }
         }
 
         // 4. Concealed marker ranges (plan D5.1): near-zero font + clear.
@@ -1204,13 +1910,17 @@ final class TextKitEditorCore: NSObject {
                 tableRowsByLine.removeValue(forKey: line)
                 return nil
             }
-            let header = TableOverlayRow(table: table, cells: table.headers, kind: .header)
+            let header = TableOverlayRow(
+                table: table, cells: table.headers, kind: .header,
+                headerLine: line, row: -1)
             tableRowsByLine[line] = header
             tableRowsByLine[line + 1] = TableOverlayRow(
-                table: table, cells: [], kind: .separator)
+                table: table, cells: [], kind: .separator,
+                headerLine: line, row: -1)
             for (index, cells) in table.rows.enumerated() {
                 tableRowsByLine[line + 2 + index] = TableOverlayRow(
-                    table: table, cells: cells, kind: .body)
+                    table: table, cells: cells, kind: .body,
+                    headerLine: line, row: Int32(index))
             }
             return header
         case .tableCont:
@@ -1262,7 +1972,11 @@ final class TextKitEditorCore: NSObject {
         // the lines that actually carry widgets. Scanning (and sorting) every
         // widget line in a 10k note per reposition was the whole-document cost
         // behind the P5 per-keystroke stall — the band is a few hundred lines.
-        for line in visible where widgetsByLine[line] != nil || tableRowsByLine[line] != nil {
+        for line in visible
+        where widgetsByLine[line] != nil || tableRowsByLine[line] != nil
+            || quoteDepthByLine[line] != nil || codePositionByLine[line] != nil
+            || inlineCodeRangesByLine[line] != nil
+        {
             buildOverlays(line: line)
         }
         materializedOverlayLineRange = visible
@@ -1363,7 +2077,7 @@ final class TextKitEditorCore: NSObject {
     }
 
     private func fallbackOverlayLineRange(lineCount: Int, padding: Int) -> Range<Int> {
-        let lineHeight = max(EditorFont.body().lineHeight + EditorSpacing.bodyLine, 1)
+        let lineHeight = max(EditorSpacing.bodyLineHeight, 1)
         let viewportHeight = max(textView.bounds.height, lineHeight)
         let firstVisible = Int(
             max(0, textView.contentOffset.y - textView.textContainerInset.top) / lineHeight)
@@ -1414,9 +2128,141 @@ final class TextKitEditorCore: NSObject {
             }
             return
         }
-        guard let widgets = widgetsByLine[line] else { return }
         var views: [UIView] = []
+        if let inlineRanges = inlineCodeRangesByLine[line] {
+            for docRange in inlineRanges {
+                guard let range = textRange(for: docRange, in: tcm) else { continue }
+                tlm.ensureLayout(for: range)
+                tlm.enumerateTextSegments(in: range, type: .standard, options: []) {
+                    _, segmentRect, _, _ in
+                    var rect = segmentRect
+                    rect.origin.x += inset.left - 6
+                    rect.origin.y += inset.top - 2
+                    rect.size.width += 12
+                    rect.size.height += 4
+                    let background = UIView(frame: rect)
+                    background.backgroundColor = EditorPalette.inlineCodeBackground
+                    background.accessibilityIdentifier = "futo-inline-code-background"
+                    background.accessibilityElementsHidden = true
+                    background.isUserInteractionEnabled = false
+                    background.layer.cornerRadius = 4
+                    background.tag = -1
+                    textView.addSubview(background)
+                    textView.sendSubviewToBack(background)
+                    views.append(background)
+                    return true
+                }
+            }
+        }
+        if let position = codePositionByLine[line],
+            position != .openingFence, position != .closingFence
+        {
+            var codeRect: CGRect?
+            if let range = textRange(for: lineRange, in: tcm) {
+                tlm.ensureLayout(for: range)
+                codeRect = textSegmentUnionRect(textRange: range, tlm: tlm)
+            }
+            if codeRect == nil,
+                let textPosition = textView.position(
+                    from: textView.beginningOfDocument, offset: lineRange.location)
+            {
+                codeRect = textView.caretRect(for: textPosition)
+            }
+            if var rect = codeRect {
+                let topPadding: CGFloat =
+                    position == .single || position == .first ? 24 : 0
+                let bottomPadding: CGFloat =
+                    position == .single || position == .last ? 24 : 0
+                rect.origin.x = inset.left
+                rect.origin.y += inset.top - topPadding
+                rect.size.width = max(1, textView.bounds.width - inset.left - inset.right)
+                rect.size.height = max(
+                    EditorFont.mono().lineHeight, rect.height) + topPadding + bottomPadding
+
+                let background = UIView(frame: rect)
+                background.backgroundColor = EditorPalette.codeBlockBackground
+                background.accessibilityIdentifier = "futo-code-background"
+                background.accessibilityElementsHidden = true
+                background.isUserInteractionEnabled = false
+                background.layer.cornerRadius = 6
+                background.tag = -1
+                background.layer.maskedCorners = {
+                    switch position {
+                    case .single:
+                        return [
+                            .layerMinXMinYCorner, .layerMaxXMinYCorner,
+                            .layerMinXMaxYCorner, .layerMaxXMaxYCorner,
+                        ]
+                    case .first:
+                        return [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+                    case .last:
+                        return [.layerMinXMaxYCorner, .layerMaxXMaxYCorner]
+                    default:
+                        return []
+                    }
+                }()
+                textView.addSubview(background)
+                textView.sendSubviewToBack(background)
+                views.append(background)
+
+                if (position == .single || position == .first),
+                    let language = codeLabelsByLine[line], !language.isEmpty
+                {
+                    let label = UILabel()
+                    label.text = language
+                    label.font = EditorFont.semibold(size: 14)
+                    label.textColor = EditorPalette.marker
+                    label.accessibilityIdentifier = "futo-code-language-label"
+                    label.accessibilityElementsHidden = true
+                    label.isUserInteractionEnabled = false
+                    label.tag = -1
+                    label.sizeToFit()
+                    label.frame.origin = CGPoint(
+                        x: rect.maxX - 20 - label.frame.width,
+                        y: rect.minY + max(2, (topPadding - label.frame.height) / 2))
+                    textView.addSubview(label)
+                    views.append(label)
+                }
+            }
+        }
+        if let depth = quoteDepthByLine[line], depth > 0 {
+            var quoteRect: CGRect?
+            if let range = textRange(for: lineRange, in: tcm) {
+                tlm.ensureLayout(for: range)
+                quoteRect = widgetAnchorRect(
+                    docRange: lineRange, textRange: range, tlm: tlm)
+            }
+            if quoteRect == nil,
+                let position = textView.position(
+                    from: textView.beginningOfDocument, offset: lineRange.location)
+            {
+                quoteRect = textView.caretRect(for: position)
+            }
+            if var rect = quoteRect {
+                rect.origin.y += inset.top
+                for level in 0..<depth {
+                    let bar = UIView(
+                        frame: CGRect(
+                            x: inset.left + CGFloat(level) * 16 + 4,
+                            y: rect.minY,
+                            width: 2,
+                            height: max(rect.height, EditorFont.body().lineHeight)))
+                    bar.backgroundColor = EditorPalette.accent
+                    bar.accessibilityIdentifier = "futo-quote-bar"
+                    bar.accessibilityElementsHidden = true
+                    bar.isUserInteractionEnabled = false
+                    bar.tag = -1
+                    textView.addSubview(bar)
+                    views.append(bar)
+                }
+            }
+        }
+        guard let widgets = widgetsByLine[line] else {
+            if !views.isEmpty { overlaysByLine[line] = views }
+            return
+        }
         for (index, widget) in widgets.enumerated() {
+            if case .codeLangLabel = widget.kind { continue }
             let docRange = NSRange(
                 location: lineRange.location + Int(widget.start),
                 length: max(0, Int(widget.end) - Int(widget.start)))
@@ -1452,12 +2298,30 @@ final class TextKitEditorCore: NSObject {
         return frame
     }
 
+    private func textSegmentUnionRect(
+        textRange: NSTextRange, tlm: NSTextLayoutManager
+    ) -> CGRect? {
+        var frame: CGRect?
+        tlm.enumerateTextSegments(in: textRange, type: .standard, options: []) {
+            _, rect, _, _ in
+            frame = frame.map { $0.union(rect) } ?? rect
+            return true
+        }
+        return frame
+    }
+
     private func overlayView(for kind: WidgetKind, at rect: CGRect) -> UIView? {
         switch kind {
         case .bullet, .number, .wikilinkDisplay, .codeLangLabel:
             let label = UILabel()
             label.text = widgetDisplayText(kind)
             switch kind {
+            case .bullet(let depth):
+                label.text = widgetDisplayText(kind) + " "
+                label.accessibilityIdentifier = "futo-bullet-widget"
+                label.font = depth > 0
+                    ? UIFont.systemFont(ofSize: 14) : EditorFont.body()
+                label.textColor = EditorPalette.marker
             case .codeLangLabel:
                 label.font = .preferredFont(forTextStyle: .caption2)
                 label.textColor = .secondaryLabel
@@ -1563,45 +2427,198 @@ final class TextKitEditorCore: NSObject {
                 - textView.textContainerInset.right - 16)
         let height =
             row.kind == .separator ? Self.tableSeparatorHeight : Self.tableRowHeight
-        let view = UIView(frame: CGRect(x: rect.minX, y: rect.minY, width: width, height: height))
+        let columnWidths = tableColumnWidths(for: row.table, viewportWidth: width)
+        let contentWidth = columnWidths.reduce(0, +)
+        let view = HorizontalTableScrollView(
+            frame: CGRect(x: rect.minX, y: rect.minY, width: width, height: height),
+            headerLine: row.headerLine)
+        view.contentSize = CGSize(width: contentWidth, height: height)
+        view.showsHorizontalScrollIndicator = contentWidth > width
+        view.setSynchronizedOffset(tableHorizontalOffsets[row.headerLine] ?? 0)
+        view.onHorizontalOffsetChange = { [weak self, weak view] offset in
+            guard let self, let view else { return }
+            self.synchronizeTableOffset(
+                headerLine: row.headerLine, offset: offset, source: view)
+        }
         view.accessibilityIdentifier = "futo-table-row"
         view.isAccessibilityElement = false
-        // Table cells are represented once by the engine-derived semantic tree.
+        // Reading mode exposes one engine-derived semantic node per row; its
+        // activation focuses these native fields without duplicating them in
+        // VoiceOver's traversal.
         view.accessibilityElementsHidden = true
         if row.kind == .separator {
-            let rule = UIView(frame: CGRect(x: 0, y: height / 2, width: width, height: 1))
+            let rule = UIView(frame: CGRect(x: 0, y: height / 2, width: contentWidth, height: 1))
             rule.backgroundColor = EditorPalette.hrLine
             view.addSubview(rule)
             return view
         }
 
         let columns = max(1, row.table.headers.count)
-        let columnWidth = width / CGFloat(columns)
+        var columnX: CGFloat = 0
         for column in 0..<columns {
-            let label = UILabel(
+            let columnWidth = columnWidths[column]
+            let value = row.cells.indices.contains(column) ? row.cells[column] : ""
+            let field = TableCellTextField(
                 frame: CGRect(
-                    x: CGFloat(column) * columnWidth, y: 0,
-                    width: columnWidth, height: height))
-            label.text = row.cells.indices.contains(column) ? row.cells[column] : ""
-            label.font =
+                    x: columnX, y: 0,
+                    width: columnWidth, height: height),
+                text: value,
+                headerLine: row.headerLine,
+                row: row.row,
+                column: column,
+                rowCount: row.table.rows.count,
+                columnCount: columns)
+            field.font = row.kind == .header ? EditorFont.tableHeader() : EditorFont.tableBody()
+            field.textColor = EditorPalette.text
+            field.tintColor = EditorPalette.accent
+            field.backgroundColor =
                 row.kind == .header
-                ? .boldSystemFont(ofSize: EditorFont.bodySize) : EditorFont.body()
-            label.textColor = EditorPalette.text
-            label.backgroundColor = row.kind == .header ? UIColor.secondarySystemBackground : .clear
-            label.layer.borderColor = UIColor.separator.cgColor
-            label.layer.borderWidth = 0.5
-            label.numberOfLines = 1
+                ? UIColor.secondarySystemBackground
+                : (row.row % 2 == 1
+                    ? UIColor.tertiarySystemFill.withAlphaComponent(0.18) : .clear)
+            field.layer.borderColor = UIColor.separator.cgColor
+            field.layer.borderWidth = 0.5
+            field.returnKeyType = .next
+            field.accessibilityIdentifier =
+                "futo-table-cell-\(row.headerLine)-\(row.row)-\(column)"
+            field.accessibilityLabel =
+                row.row == -1
+                ? "Table header, column \(column + 1)"
+                : "Table row \(Int(row.row) + 1), column \(column + 1)"
             switch row.table.alignments.indices.contains(column)
                 ? row.table.alignments[column] : .left
             {
-            case .left: label.textAlignment = .left
-            case .center: label.textAlignment = .center
-            case .right: label.textAlignment = .right
+            case .left: field.textAlignment = .left
+            case .center: field.textAlignment = .center
+            case .right: field.textAlignment = .right
             }
-            label.frame = label.frame.insetBy(dx: 8, dy: 0)
-            view.addSubview(label)
+            field.onCommit = { [weak self] field in
+                _ = self?.commitTableCellForTesting(
+                    headerLine: field.headerLine, row: field.tableRow,
+                    col: field.tableColumn, text: field.text ?? "")
+            }
+            field.onTab = { [weak self] field, backward in
+                self?.moveTableCell(field, delta: backward ? -1 : 1)
+            }
+            field.onReturn = { [weak self] field in self?.returnFromTableCell(field) }
+            field.onEscape = { [weak self] field in self?.escapeTableCell(field) }
+            field.onVertical = { [weak self] field, delta in
+                self?.moveTableCellVertically(field, delta: delta)
+            }
+            view.addSubview(field)
+            columnX += columnWidth
         }
         return view
+    }
+
+    private func tableColumnWidths(for table: TableData, viewportWidth: CGFloat) -> [CGFloat] {
+        let columns = max(1, table.headers.count)
+        var widths = Array(repeating: CGFloat(80), count: columns)
+        func consider(_ cells: [String], font: UIFont) {
+            for column in 0..<columns {
+                let value = cells.indices.contains(column) ? cells[column] : ""
+                let measured = (value as NSString).size(withAttributes: [.font: font]).width + 28
+                widths[column] = max(widths[column], ceil(measured))
+            }
+        }
+        consider(table.headers, font: EditorFont.tableHeader())
+        for row in table.rows { consider(row, font: EditorFont.tableBody()) }
+        let total = widths.reduce(0, +)
+        if total < viewportWidth {
+            let extra = (viewportWidth - total) / CGFloat(columns)
+            widths = widths.map { $0 + extra }
+        }
+        return widths
+    }
+
+    private func tableScrollViews(headerLine: Int?) -> [HorizontalTableScrollView] {
+        overlaysByLine.values.flatMap { $0 }
+            .compactMap { $0 as? HorizontalTableScrollView }
+            .filter { headerLine == nil || $0.headerLine == headerLine }
+    }
+
+    private func synchronizeTableOffset(
+        headerLine: Int, offset: CGFloat, source: HorizontalTableScrollView?
+    ) {
+        let maximum = tableScrollViews(headerLine: headerLine)
+            .map { max(0, $0.contentSize.width - $0.bounds.width) }
+            .max() ?? 0
+        let clamped = min(maximum, max(0, offset))
+        tableHorizontalOffsets[headerLine] = clamped
+        for view in tableScrollViews(headerLine: headerLine) where view !== source {
+            view.setSynchronizedOffset(clamped)
+        }
+    }
+
+    private func moveTableCell(_ field: TableCellTextField, delta: Int) {
+        _ = field.commitIfNeeded()
+        var row = Int(field.tableRow)
+        var col = field.tableColumn + delta
+        if col >= field.columnCount {
+            col = 0
+            row += 1
+        } else if col < 0 {
+            col = field.columnCount - 1
+            row -= 1
+        }
+        if row >= field.rowCount {
+            guard appendTableRow(headerLine: field.headerLine) else { return }
+            row = field.rowCount
+            col = 0
+        }
+        if row < -1 {
+            row = -1
+            col = 0
+        }
+        focusTableCell(headerLine: field.headerLine, row: Int32(row), col: col)
+    }
+
+    private func moveTableCellVertically(_ field: TableCellTextField, delta: Int) {
+        guard let selection = field.selectedTextRange else { return }
+        let caret = field.offset(from: field.beginningOfDocument, to: selection.start)
+        let length = (field.text ?? "").utf16.count
+        guard (delta < 0 && caret == 0) || (delta > 0 && caret == length) else { return }
+        let next = min(max(Int(field.tableRow) + delta, -1), field.rowCount - 1)
+        guard next != Int(field.tableRow) else { return }
+        _ = field.commitIfNeeded()
+        focusTableCell(
+            headerLine: field.headerLine, row: Int32(next), col: field.tableColumn)
+    }
+
+    private func returnFromTableCell(_ field: TableCellTextField) {
+        _ = field.commitIfNeeded()
+        let newRow = max(0, Int(field.tableRow) + 1)
+        guard insertTableRowForTesting(headerLine: field.headerLine, index: newRow) else { return }
+        focusTableCell(
+            headerLine: field.headerLine, row: Int32(newRow), col: field.tableColumn)
+    }
+
+    private func escapeTableCell(_ field: TableCellTextField) {
+        _ = field.commitIfNeeded()
+        let lastLine = field.headerLine + 1 + field.rowCount
+        let caret = NSMaxRange(nsRange(ofLine: lastLine))
+        textView.selectedRange = NSRange(location: caret, length: 0)
+        textView.becomeFirstResponder()
+    }
+
+    private func focusTableCell(headerLine: Int, row: Int32, col: Int) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.rebuildVisibleOverlays()
+            let target = self.overlaysByLine.values
+                .flatMap { $0 }
+                .flatMap(\.subviews)
+                .compactMap { $0 as? TableCellTextField }
+                .first {
+                    $0.headerLine == headerLine && $0.tableRow == row
+                        && $0.tableColumn == col
+                }
+            if let target {
+                target.becomeFirstResponder()
+                target.selectedTextRange = target.textRange(
+                    from: target.beginningOfDocument, to: target.endOfDocument)
+            }
+        }
     }
 
     private func textRange(for range: NSRange, in tcm: NSTextContentStorage) -> NSTextRange? {
@@ -1656,6 +2673,15 @@ final class TextKitEditorCore: NSObject {
 
             if imageAlt != nil {
                 element.accessibilityTraits = .image
+            } else if let tableRow = tableRowsByLine[line], tableRow.kind != .separator {
+                element.accessibilityTraits = .button
+                element.accessibilityHint = "Double tap to edit this table row."
+                element.onActivate = { [weak self] in
+                    guard let self else { return false }
+                    self.focusTableCell(
+                        headerLine: tableRow.headerLine, row: tableRow.row, col: 0)
+                    return true
+                }
             } else if let checked = checkboxState(onLine: line) {
                 element.accessibilityTraits = .button
                 element.accessibilityValue = checked ? "Checked" : "Unchecked"
@@ -1880,9 +2906,22 @@ extension TextKitEditorCore: UITextViewDelegate {
         _ textView: UITextView, shouldChangeTextIn range: NSRange,
         replacementText text: String
     ) -> Bool {
-        guard text == "\n", textView.markedTextRange == nil, let engine else {
+        guard textView.markedTextRange == nil, let engine else {
             return true
         }
+        if text.isEmpty {
+            let selection = textView.selectedRange
+            queueDamage(
+                engine.setSelection(
+                    anchor: UInt64(selection.location),
+                    head: UInt64(selection.location + selection.length)))
+            engineFocused = true
+            let plan = engine.command(cmd: .backspace)
+            guard !plan.replacements.isEmpty else { return true }
+            applyPlan(plan)
+            return false
+        }
+        guard text == "\n" else { return true }
         // The plan is computed against the engine selection — sync it to
         // the range UIKit is about to edit (normally the current selection).
         queueDamage(
@@ -1897,7 +2936,9 @@ extension TextKitEditorCore: UITextViewDelegate {
         // Same-turn flush for user edits (didProcessEditing deferred it out
         // of the processEditing window). While composing this is a no-op;
         // the first didChange after the composition commits drains the queue.
+        applyPendingOrderedRenumberIfPossible()
         flushPendingDamage()
+        refreshWikilinkCompletions()
     }
 
     func textViewDidChangeSelection(_ textView: UITextView) {
@@ -1914,6 +2955,7 @@ extension TextKitEditorCore: UITextViewDelegate {
     func textViewDidEndEditing(_ textView: UITextView) {
         guard let engine else { return }
         engineFocused = false
+        hideWikilinkCompletions()
         queueDamage(engine.blur())
         flushPendingDamage()
         refreshAccessibilityElements()
@@ -1921,6 +2963,7 @@ extension TextKitEditorCore: UITextViewDelegate {
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         scheduleOverlayReposition()
+        positionWikilinkCompletionView()
     }
 
     // P5 large-note fix: scroll ticks use a bounded materialized overlay band,
@@ -1964,11 +3007,16 @@ extension TextKitEditorCore: EditorActionSink {
                 return
             }
             applyCommand(cmd)
-        case .pickImage:
-            // Image insertion is OUT of the POC scope (plan §4) — the items
-            // are hidden in native mode (showsImageItems=false), so this is
-            // unreachable unless that guard regresses.
-            break
+        case .pickImage(let source):
+            ImagePicker.present(source: source) { [weak self] data, ext in
+                guard let self, let data else { return }
+                Task { @MainActor in
+                    guard let filename = await VaultImages.save(
+                        data: data, preferredExtension: ext)
+                    else { return }
+                    self.insertImage(filename: filename)
+                }
+            }
         case .dismiss:
             // Drop the keyboard; textViewDidEndEditing runs engine.blur()
             // → re-conceal restyle, same contract as the webview's blur().
@@ -2046,13 +3094,16 @@ struct EditorTextKitView: UIViewRepresentable {
     let onChange: (String) -> Void
     /// P4: resolved-wikilink tap — receives the RESOLVED note id.
     var onOpenNote: ((String) -> Void)? = nil
+    var onOpenURL: ((String) -> Void)? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> UITextView {
         let core = context.coordinator.core
+        EditorHost.shared.nativeCore = core
         core.onChange = onChange
         core.onOpenNote = onOpenNote
+        core.onOpenURL = onOpenURL
         core.setTheme(theme)
         core.setNoteIds(noteIds)
         core.setContent(content)
@@ -2063,10 +3114,17 @@ struct EditorTextKitView: UIViewRepresentable {
         return core.textView
     }
 
+    static func dismantleUIView(_ uiView: UITextView, coordinator: Coordinator) {
+        if EditorHost.shared.nativeCore === coordinator.core {
+            EditorHost.shared.nativeCore = nil
+        }
+    }
+
     func updateUIView(_ uiView: UITextView, context: Context) {
         let core = context.coordinator.core
         core.onChange = onChange
         core.onOpenNote = onOpenNote
+        core.onOpenURL = onOpenURL
         core.setTheme(theme)
         core.setNoteIds(noteIds)
         // Full reload ONLY on external content change (initial disk read,

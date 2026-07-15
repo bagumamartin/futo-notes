@@ -30,8 +30,8 @@ struct NoteEditorView: View {
     @State private var showMove = false
     /// Destructive delete is always confirmed (list.md parity).
     @State private var showDeleteConfirm = false
-    /// TextKit 2 native-editor POC toggle (plan D6, settable from the DEBUG
-    /// Developer section in Settings). Off = the shipping EditorWebView.
+    /// TextKit 2 native-editor parity toggle, settable from the DEBUG
+    /// Developer section in Settings. Off selects the embedded EditorWebView.
     @AppStorage("futo.nativeEditorEnabled") private var nativeEditorEnabled = false
 
     /// Path of the enclosing NavigationStack. A resolved-wikilink tap REPLACES
@@ -70,7 +70,7 @@ struct NoteEditorView: View {
         // standard (inline) nav bar remains for Back + the Rename menu.
         Group {
             if useNativeEditor {
-                // TextKit 2 native editor POC (plan D6 runtime toggle). Same
+                // TextKit 2 native editor. Same
                 // closure contract as EditorWebView. The note universe rides
                 // a plain prop (the core dedupes): the native editor only
                 // needs ids for wikilink resolution — the webview keeps its
@@ -86,6 +86,13 @@ struct NoteEditorView: View {
                     },
                     onOpenNote: { id in
                         openLinkedNote(id)
+                    },
+                    onOpenURL: { raw in
+                        let normalized = raw.contains("://") || raw.hasPrefix("mailto:")
+                            ? raw : "https://\(raw)"
+                        if let url = URL(string: normalized) {
+                            UIApplication.shared.open(url)
+                        }
                     }
                 )
             } else {

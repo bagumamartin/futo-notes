@@ -42,10 +42,12 @@
 //!   thousands of untouched lines between them.
 //! - `set_note_ids` returns `DamagedLines` too (wikilink resolution can
 //!   restyle any line; it reports full damage).
-//! - `WidgetKind::Table` carries a pragmatic `TableData` (cell strings +
-//!   alignments) — tables are render-only in the POC.
-//! - `InsertNewline` plans do NOT include the ordered-list renumber pass
-//!   (desktop runs it as a follow-up transaction); acceptable POC scope.
+//! - `WidgetKind::Table` carries `TableData` (cell strings + alignments), and
+//!   shared cell/row edit plans keep both native table adapters authoritative.
+//! - Ordered-list renumbering is exposed as a pure follow-up plan. Native
+//!   adapters feed it the post-edit damaged lines and apply it through their
+//!   ordinary text-storage mirror loop, just as desktop dispatches a follow-up
+//!   transaction.
 
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -53,6 +55,7 @@ use std::sync::{Arc, Mutex};
 use futo_notes_editor::buffer::{Bias, Buffer, ChangeSet};
 use futo_notes_editor::commands::{self, Command, CommandEdit};
 use futo_notes_editor::decor::reveal::RevealState;
+use futo_notes_editor::decor::syntax::SyntaxClass as EdSyntaxClass;
 use futo_notes_editor::decor::{
     self, BlockRole as EdBlockRole, CodePos as EdCodePos, LineStyle as EdLineStyle,
     StyleKind as EdStyleKind, WidgetKind as EdWidgetKind,
@@ -63,7 +66,10 @@ use futo_notes_editor::headless::FIXTURE_WRAP_COLUMNS;
 use futo_notes_editor::list_continuation;
 use futo_notes_editor::motion::{self, CursorState, VerticalDir};
 use futo_notes_editor::parse::block::BlockMap;
-use futo_notes_editor::parse::table::{Align as EdAlign, ParsedTable};
+use futo_notes_editor::parse::table::{
+    parse_markdown_table, Align as EdAlign, ParsedTable,
+};
+use futo_notes_editor::parse::table_ops;
 
 // ════════════════════════════════════════════════════════════════════════
 //  FFI value types
@@ -143,6 +149,25 @@ pub enum CodePos {
     ClosingFence,
 }
 
+/// Language-token class for fenced-code content. Native adapters own only
+/// the theme palette; tokenization remains shared in the Rust editor engine.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntaxClass {
+    Keyword,
+    Type,
+    Function,
+    String,
+    Number,
+    Comment,
+}
+
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct SyntaxSpan {
+    pub start: u32,
+    pub end: u32,
+    pub class: SyntaxClass,
+}
+
 /// FFI mirror of the engine's `LineStyle`.
 #[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
 pub enum LineStyle {
@@ -160,7 +185,7 @@ pub enum TextAlign {
     Right,
 }
 
-/// Pragmatic table payload for the render-only POC table widget.
+/// Parsed table payload shared by the native renderers and cell editors.
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct TableData {
     pub headers: Vec<String>,
@@ -221,6 +246,25 @@ pub struct LineRender {
     /// For interior fenced-code content lines: the fence language (empty =
     /// no info word). Drives paint-time syntax coloring later.
     pub code_lang: Option<String>,
+    pub syntax_spans: Vec<SyntaxSpan>,
+}
+
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccessibilityRole {
+    Text,
+    Heading,
+    Checkbox,
+    Image,
+    TableRow,
+}
+
+/// Engine-composed reading semantics for one document line. Native screen
+/// readers consume this instead of announcing concealed Markdown source.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct LineAccessibility {
+    pub label: String,
+    pub role: AccessibilityRole,
+    pub checked: Option<bool>,
 }
 
 /// Cursor motion, replayed through the engine's motion layer (visual rows
@@ -254,6 +298,9 @@ pub enum EditorCommand {
     /// Return key: list/quote continuation via `list_continuation.rs`;
     /// falls back to a plain `\n` replacing the selection.
     InsertNewline,
+    /// Backspace at list-content start: dedent or remove the marker; an empty
+    /// plan means the platform should perform its ordinary character delete.
+    Backspace,
     /// Tap on the checkbox widget of `line`: flips the first `[ ]`/`[x]`.
     ToggleCheckbox { line: u32 },
 }
@@ -284,6 +331,24 @@ pub struct CursorContext {
     /// Whether that line is a bullet / ordered / task item (drives the
     /// toolbar Indent/Outdent visibility).
     pub on_list_line: bool,
+}
+
+/// One native `[[` autocomplete row. `label` is the shortest unique suffix
+/// shown to the user; `id` is always the unambiguous full path inserted into
+/// Markdown. `detail` shows that full path when it differs from the label.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct WikilinkCompletion {
+    pub id: String,
+    pub label: String,
+    pub detail: Option<String>,
+}
+
+/// Current open wikilink query and its ranked native completion rows.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct WikilinkCompletionState {
+    pub replace: Utf16Range,
+    pub query: String,
+    pub options: Vec<WikilinkCompletion>,
 }
 
 // ════════════════════════════════════════════════════════════════════════
@@ -417,6 +482,51 @@ fn merged(mut ranges: Vec<Range<usize>>, line_count: usize) -> DamagedLines {
     DamagedLines { ranges: out }
 }
 
+fn table_transform_plan(
+    state: &Mutex<EngineState>,
+    header_line: u32,
+    transform: impl FnOnce(&ParsedTable) -> ParsedTable,
+) -> EditPlan {
+    let s = state.lock().unwrap();
+    let current = || Utf16Range {
+        start: s.buffer.byte_to_utf16(s.anchor) as u64,
+        end: s.buffer.byte_to_utf16(s.head) as u64,
+    };
+    let Some(region) = s.blocks.table_region_at(header_line as usize) else {
+        return EditPlan { replacements: Vec::new(), selection: current() };
+    };
+    if region.header_line != header_line as usize {
+        return EditPlan { replacements: Vec::new(), selection: current() };
+    }
+    let from = s.buffer.line_start_byte(region.header_line);
+    let to = s.buffer.line_end_byte(region.last_line);
+    let old = s.buffer.slice(from..to);
+    let Some(table) = parse_markdown_table(&old) else {
+        return EditPlan { replacements: Vec::new(), selection: current() };
+    };
+    let replacement = table_ops::serialize(&transform(&table));
+    if replacement == old {
+        return EditPlan { replacements: Vec::new(), selection: current() };
+    }
+
+    let changes = ChangeSet::single(from..to, old, replacement.clone());
+    let anchor = changes.map_offset(s.anchor, Bias::Before);
+    let head = changes.map_offset(s.head, Bias::Before);
+    let mut post = s.buffer.clone();
+    post.apply(&changes);
+    EditPlan {
+        replacements: vec![Replacement {
+            start: s.buffer.byte_to_utf16(from) as u64,
+            end: s.buffer.byte_to_utf16(to) as u64,
+            text: replacement,
+        }],
+        selection: Utf16Range {
+            start: post.byte_to_utf16(anchor) as u64,
+            end: post.byte_to_utf16(head) as u64,
+        },
+    }
+}
+
 // ── engine → FFI type conversions ──
 
 fn conv_style(k: &EdStyleKind) -> StyleKind {
@@ -451,6 +561,17 @@ fn conv_code_pos(p: EdCodePos) -> CodePos {
         EdCodePos::Last => CodePos::Last,
         EdCodePos::OpeningFence => CodePos::OpeningFence,
         EdCodePos::ClosingFence => CodePos::ClosingFence,
+    }
+}
+
+fn conv_syntax_class(class: EdSyntaxClass) -> SyntaxClass {
+    match class {
+        EdSyntaxClass::Keyword => SyntaxClass::Keyword,
+        EdSyntaxClass::Type => SyntaxClass::Type,
+        EdSyntaxClass::Function => SyntaxClass::Function,
+        EdSyntaxClass::String => SyntaxClass::String,
+        EdSyntaxClass::Number => SyntaxClass::Number,
+        EdSyntaxClass::Comment => SyntaxClass::Comment,
     }
 }
 
@@ -713,6 +834,7 @@ impl EditorEngine {
                 concealed: Vec::new(),
                 block_role: None,
                 code_lang: None,
+                syntax_spans: Vec::new(),
             };
         }
         let reveal = s.reveal();
@@ -720,6 +842,21 @@ impl EditorEngine {
         let ls_b = s.buffer.line_start_byte(line);
         let ls_16 = s.buffer.byte_to_utf16(ls_b);
         let to16 = |b: usize| (s.buffer.byte_to_utf16(ls_b + b) - ls_16) as u32;
+        let syntax_spans = ld
+            .code_lang
+            .as_deref()
+            .map(|lang| {
+                let text = s.buffer.line_text(line);
+                decor::syntax::highlight_line(lang, &text)
+                    .into_iter()
+                    .map(|(range, class)| SyntaxSpan {
+                        start: to16(range.start),
+                        end: to16(range.end),
+                        class: conv_syntax_class(class),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         LineRender {
             line_styles: ld.line_style.iter().map(conv_line_style).collect(),
             spans: ld
@@ -758,7 +895,82 @@ impl EditorEngine {
                 .collect(),
             block_role: ld.block.map(conv_block_role),
             code_lang: ld.code_lang,
+            syntax_spans,
         }
+    }
+
+    /// Rendered reading semantics for TalkBack/VoiceOver. This deliberately
+    /// composes from the canonical decor model inside Rust: native adapters
+    /// must not independently strip Markdown markers or parse table cells.
+    pub fn line_accessibility(&self, line: u32) -> LineAccessibility {
+        let s = self.state.lock().unwrap();
+        let line = line as usize;
+        if line >= s.buffer.len_lines() {
+            return LineAccessibility {
+                label: String::new(),
+                role: AccessibilityRole::Text,
+                checked: None,
+            };
+        }
+
+        if let Some(region) = s.blocks.table_region_at(line) {
+            let from = s.buffer.line_start_byte(region.header_line);
+            let to = s.buffer.line_end_byte(region.last_line);
+            if let Some(table) = parse_markdown_table(&s.buffer.slice(from..to)) {
+                let cells = if line == region.header_line {
+                    Some(&table.headers)
+                } else if line == region.header_line + 1 {
+                    None
+                } else {
+                    table.rows.get(line - region.header_line - 2)
+                };
+                return LineAccessibility {
+                    label: cells
+                        .map(|row| {
+                            row.iter()
+                                .map(|cell| cell.content.as_str())
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                        .unwrap_or_default(),
+                    role: AccessibilityRole::TableRow,
+                    checked: None,
+                };
+            }
+        }
+
+        let source = s.buffer.line_text(line);
+        let decor = decor::line_decorations(
+            &s.buffer,
+            &s.blocks,
+            line,
+            &s.reveal(),
+            &s.note_ids,
+        );
+        let checked = decor.widgets.iter().find_map(|(_, widget)| match widget {
+            EdWidgetKind::Checkbox { checked } => Some(*checked),
+            _ => None,
+        });
+        let image_alt = decor.widgets.iter().find_map(|(_, widget)| match widget {
+            EdWidgetKind::Image { alt, .. } => Some(alt.clone()),
+            _ => None,
+        });
+        let role = if image_alt.is_some() {
+            AccessibilityRole::Image
+        } else if checked.is_some() {
+            AccessibilityRole::Checkbox
+        } else if matches!(decor.line_style, Some(EdLineStyle::Heading(_))) {
+            AccessibilityRole::Heading
+        } else {
+            AccessibilityRole::Text
+        };
+        let label = image_alt.unwrap_or_else(|| {
+            futo_notes_editor::display::map::compose_display(&source, &decor)
+                .0
+                .trim()
+                .to_string()
+        });
+        LineAccessibility { label, role, checked }
     }
 
     /// Compute (but do NOT apply — plan D1) the edit plan for `cmd` against
@@ -790,6 +1002,7 @@ impl EditorEngine {
                 list_continuation::handle_enter(&s.buffer, &s.blocks, sel)
                     .unwrap_or_else(|| plain_newline(&s.buffer, sel)),
             ),
+            EditorCommand::Backspace => list_continuation::handle_backspace(&s.buffer, sel),
             EditorCommand::ToggleCheckbox { line } => checkbox_edit(&s.buffer, *line as usize, sel),
         };
         let Some(edit) = edit else {
@@ -824,6 +1037,112 @@ impl EditorEngine {
         }
     }
 
+    /// Compute the desktop-equivalent ordered-list follow-up transaction for
+    /// the supplied POST-edit document lines. The method is pure: native text
+    /// storage applies the returned replacements and echoes them through
+    /// [`EditorEngine::replace_range`]. Calling it again after applying the
+    /// plan returns no replacements, so adapter mirror loops cannot recurse.
+    pub fn ordered_list_renumber(&self, affected_lines: Vec<u32>) -> EditPlan {
+        let s = self.state.lock().unwrap();
+        let edits = list_continuation::compute_ordered_renumber_changes(
+            &s.buffer,
+            affected_lines.into_iter().map(|line| line as usize),
+        );
+        if edits.is_empty() {
+            return EditPlan {
+                replacements: Vec::new(),
+                selection: Utf16Range {
+                    start: s.buffer.byte_to_utf16(s.anchor) as u64,
+                    end: s.buffer.byte_to_utf16(s.head) as u64,
+                },
+            };
+        }
+        let changes = ChangeSet::from_edits(edits);
+        let selection = (
+            changes.map_offset(s.anchor, Bias::Before),
+            changes.map_offset(s.head, Bias::Before),
+        );
+        let replacements = changes
+            .edits()
+            .iter()
+            .map(|edit| Replacement {
+                start: s.buffer.byte_to_utf16(edit.range.start) as u64,
+                end: s.buffer.byte_to_utf16(edit.range.end) as u64,
+                text: edit.new.clone(),
+            })
+            .collect();
+        let mut post = s.buffer.clone();
+        post.apply(&changes);
+        EditPlan {
+            replacements,
+            selection: Utf16Range {
+                start: post.byte_to_utf16(selection.0) as u64,
+                end: post.byte_to_utf16(selection.1) as u64,
+            },
+        }
+    }
+
+    /// Plan insertion of a vault image reference at the current selection.
+    /// The platform owns the picker and saves the bytes; the shared editor
+    /// owns the Markdown shape so iOS and Android cannot drift from each other.
+    /// Like [`EditorEngine::command`], this is pure: the platform applies the
+    /// returned replacement through its native text storage and echoes the
+    /// mutation through [`EditorEngine::replace_range`].
+    pub fn insert_image(&self, filename: String) -> EditPlan {
+        let s = self.state.lock().unwrap();
+        let from = s.anchor.min(s.head);
+        let to = s.anchor.max(s.head);
+        let insert = format!("![]({filename})\n");
+        let start = s.buffer.byte_to_utf16(from) as u64;
+        let end = s.buffer.byte_to_utf16(to) as u64;
+        let caret = start + insert.encode_utf16().count() as u64;
+        EditPlan {
+            replacements: vec![Replacement {
+                start,
+                end,
+                text: insert,
+            }],
+            selection: Utf16Range {
+                start: caret,
+                end: caret,
+            },
+        }
+    }
+
+    /// Revalidate a native table-cell editor against the current mirror and
+    /// plan a whole-region replacement using the shared table transform.
+    /// `row == -1` addresses the header. Stale header/row/column coordinates
+    /// yield an empty plan, so an overlay can never overwrite a table that
+    /// dissolved or changed shape underneath it.
+    pub fn table_set_cell(
+        &self,
+        header_line: u32,
+        row: i32,
+        col: u32,
+        text: String,
+    ) -> EditPlan {
+        table_transform_plan(&self.state, header_line, |table| {
+            table_ops::set_cell_content(table, row as isize, col as usize, &text)
+        })
+    }
+
+    /// Append one empty data row to a revalidated table. Native adapters use
+    /// this when Tab/Return advances beyond the final cell, matching the CM6
+    /// table editor without duplicating Markdown serialization in Swift/Kotlin.
+    pub fn table_append_row(&self, header_line: u32) -> EditPlan {
+        table_transform_plan(&self.state, header_line, |table| {
+            table_ops::add_row(table, table.rows.len())
+        })
+    }
+
+    /// Insert an empty data row at `index` (clamped to append). Return/Enter
+    /// in a native cell uses this to add a row immediately below that cell.
+    pub fn table_insert_row(&self, header_line: u32, index: u32) -> EditPlan {
+        table_transform_plan(&self.state, header_line, |table| {
+            table_ops::add_row(table, index as usize)
+        })
+    }
+
     /// Toolbar context at the cursor head.
     pub fn cursor_context(&self) -> CursorContext {
         let s = self.state.lock().unwrap();
@@ -831,6 +1150,61 @@ impl EditorEngine {
         CursorContext {
             line: line as u32,
             on_list_line: commands::is_list_line(&s.buffer.line_text(line)),
+        }
+    }
+
+    /// Native equivalent of `wikilinkAutocomplete.ts`: when the collapsed
+    /// caret follows an unclosed `[[query` on its current line, return up to
+    /// `limit` matching note ids. Labels use the canonical shortest-unique
+    /// suffix rule, while commits always insert the full id.
+    pub fn wikilink_completions(&self, limit: u32) -> Option<WikilinkCompletionState> {
+        let s = self.state.lock().unwrap();
+        let (replace, query) = wikilink_query(&s)?;
+        let lower = query.to_lowercase();
+        let options = s
+            .note_ids
+            .iter()
+            .filter(|id| lower.trim().is_empty() || id.to_lowercase().contains(&lower))
+            .take(limit.max(1) as usize)
+            .map(|id| {
+                let label = futo_notes_model::wikilinks::shortest_unique_suffix(id, &s.note_ids);
+                WikilinkCompletion {
+                    detail: (label != *id).then(|| id.clone()),
+                    id: id.clone(),
+                    label,
+                }
+            })
+            .collect::<Vec<_>>();
+        (!options.is_empty()).then_some(WikilinkCompletionState {
+            replace,
+            query,
+            options,
+        })
+    }
+
+    /// Plan a selected native wikilink completion. Recomputes the open query
+    /// at commit time so stale popup rows can never replace unrelated text.
+    pub fn complete_wikilink(&self, id: String) -> EditPlan {
+        let s = self.state.lock().unwrap();
+        let current = Utf16Range {
+            start: s.buffer.byte_to_utf16(s.anchor) as u64,
+            end: s.buffer.byte_to_utf16(s.head) as u64,
+        };
+        let Some((replace, _)) = wikilink_query(&s) else {
+            return EditPlan { replacements: Vec::new(), selection: current };
+        };
+        if !s.note_ids.contains(&id) {
+            return EditPlan { replacements: Vec::new(), selection: current };
+        }
+        let text = format!("{id}]]");
+        let caret = replace.start + text.encode_utf16().count() as u64;
+        EditPlan {
+            replacements: vec![Replacement {
+                start: replace.start,
+                end: replace.end,
+                text,
+            }],
+            selection: Utf16Range { start: caret, end: caret },
         }
     }
 
@@ -865,6 +1239,28 @@ impl EditorEngine {
     pub fn set_wrap_columns(&self, columns: f32) {
         self.state.lock().unwrap().wrap_columns = columns.max(1.0);
     }
+}
+
+fn wikilink_query(s: &EngineState) -> Option<(Utf16Range, String)> {
+    if s.anchor != s.head {
+        return None;
+    }
+    let line = s.buffer.byte_to_line(s.head);
+    let line_start = s.buffer.line_start_byte(line);
+    let before = s.buffer.slice(line_start..s.head);
+    let opener = before.rfind("[[")?;
+    let query = &before[opener + 2..];
+    if query.contains(']') {
+        return None;
+    }
+    let replace_start = line_start + opener + 2;
+    Some((
+        Utf16Range {
+            start: s.buffer.byte_to_utf16(replace_start) as u64,
+            end: s.buffer.byte_to_utf16(s.head) as u64,
+        },
+        query.to_string(),
+    ))
 }
 
 /// Plain-newline fallback for `InsertNewline` when list continuation does
@@ -1383,6 +1779,95 @@ mod tests {
     }
 
     #[test]
+    fn backspace_plan_strips_or_dedents_list_markers_but_leaves_plain_delete_to_platform() {
+        let eng = EditorEngine::new("- item".to_string());
+        eng.set_selection(2, 2);
+        let plan = eng.command(EditorCommand::Backspace);
+        assert_eq!(plan.replacements, vec![Replacement {
+            start: 0,
+            end: 2,
+            text: String::new(),
+        }]);
+        assert_eq!(plan.selection, Utf16Range { start: 0, end: 0 });
+        assert_eq!(eng.text(), "- item", "planning is pure");
+
+        let plain = EditorEngine::new("plain".to_string());
+        plain.set_selection(5, 5);
+        assert!(plain.command(EditorCommand::Backspace).replacements.is_empty());
+    }
+
+    #[test]
+    fn ordered_list_renumber_plan_repairs_affected_blocks_without_mutating() {
+        let eng = EditorEngine::new("1. a\n3. b\n8. c".to_string());
+        eng.set_selection(9, 9);
+
+        let plan = eng.ordered_list_renumber(vec![1]);
+
+        assert_eq!(plan.replacements, vec![
+            Replacement { start: 5, end: 6, text: "2".to_string() },
+            Replacement { start: 10, end: 11, text: "3".to_string() },
+        ]);
+        assert_eq!(plan.selection, Utf16Range { start: 9, end: 9 });
+        assert_eq!(eng.text(), "1. a\n3. b\n8. c", "planning is pure");
+    }
+
+    #[test]
+    fn wikilink_completion_uses_shortest_unique_labels_and_inserts_full_path() {
+        let eng = EditorEngine::new("see [[road".to_string());
+        eng.set_note_ids(vec!["Projects/Roadmap".into(), "Inbox".into()]);
+        eng.set_selection(10, 10);
+
+        let state = eng.wikilink_completions(20).expect("open [[ query");
+        assert_eq!(state.replace, Utf16Range { start: 6, end: 10 });
+        assert_eq!(state.options, vec![WikilinkCompletion {
+            id: "Projects/Roadmap".into(),
+            label: "Roadmap".into(),
+            detail: Some("Projects/Roadmap".into()),
+        }]);
+
+        let plan = eng.complete_wikilink("Projects/Roadmap".into());
+        assert_eq!(plan.replacements, vec![Replacement {
+            start: 6,
+            end: 10,
+            text: "Projects/Roadmap]]".into(),
+        }]);
+        assert_eq!(eng.text(), "see [[road", "completion planning is pure");
+        apply_plan(&eng, &plan);
+        assert_eq!(eng.text(), "see [[Projects/Roadmap]]");
+    }
+
+    #[test]
+    fn wikilink_completion_closes_outside_an_open_query() {
+        let eng = EditorEngine::new("see [[Done]] and plain".to_string());
+        eng.set_note_ids(vec!["Done".into()]);
+        eng.set_selection(22, 22);
+        assert!(eng.wikilink_completions(20).is_none());
+        assert!(eng.complete_wikilink("Done".into()).replacements.is_empty());
+    }
+
+    #[test]
+    fn insert_image_plan_uses_shared_markdown_shape_and_replaces_selection() {
+        let eng = EditorEngine::new("before selected after".to_string());
+        eng.set_selection(7, 15);
+
+        let plan = eng.insert_image("image-20260714.png".to_string());
+
+        assert_eq!(
+            plan.replacements,
+            vec![Replacement {
+                start: 7,
+                end: 15,
+                text: "![](image-20260714.png)\n".to_string(),
+            }]
+        );
+        assert_eq!(plan.selection, Utf16Range { start: 31, end: 31 });
+        assert_eq!(eng.text(), "before selected after", "planning is pure");
+
+        apply_plan(&eng, &plan);
+        assert_eq!(eng.text(), "before ![](image-20260714.png)\n after");
+    }
+
+    #[test]
     fn toggle_checkbox_flips_state_without_moving_selection() {
         let eng = EditorEngine::new("- [ ] Buy milk\n- [x] Done".to_string());
         eng.set_selection(3, 3);
@@ -1520,6 +2005,85 @@ mod tests {
     }
 
     #[test]
+    fn table_cell_edit_revalidates_and_serializes_the_whole_region() {
+        let eng = EditorEngine::new(
+            "before\n| A | B |\n|---|:---:|\n| 1 | 2 |\nafter".to_string(),
+        );
+        let plan = eng.table_set_cell(1, 0, 1, "rocket | 🚀\nlaunch".to_string());
+        assert_eq!(plan.replacements.len(), 1);
+        assert_eq!(
+            plan.replacements[0].text,
+            "| A | B |\n| --- | :---: |\n| 1 | rocket \\| 🚀 launch |"
+        );
+        apply_plan(&eng, &plan);
+        assert_eq!(
+            eng.text(),
+            "before\n| A | B |\n| --- | :---: |\n| 1 | rocket \\| 🚀 launch |\nafter"
+        );
+
+        assert!(
+            eng.table_set_cell(0, 0, 0, "wrong table".to_string())
+                .replacements
+                .is_empty(),
+            "the supplied line must still be the table header"
+        );
+        assert!(
+            eng.table_set_cell(1, 99, 0, "wrong row".to_string())
+                .replacements
+                .is_empty(),
+            "stale native cell coordinates are rejected"
+        );
+    }
+
+    #[test]
+    fn table_append_row_uses_the_shared_table_transform() {
+        let eng = EditorEngine::new("| A | B |\n|---|---:|\n| 1 | 2 |".to_string());
+        let plan = eng.table_append_row(0);
+        assert_eq!(
+            plan.replacements[0].text,
+            "| A | B |\n| --- | ---: |\n| 1 | 2 |\n|  |  |"
+        );
+        apply_plan(&eng, &plan);
+        match &eng.line_decor(0).widgets[0].kind {
+            WidgetKind::Table { table } => assert_eq!(table.rows.len(), 2),
+            other => panic!("expected table widget, got {other:?}"),
+        }
+
+        let eng = EditorEngine::new(
+            "| A | B |\n|---|---:|\n| first | row |\n| last | row |".to_string(),
+        );
+        let plan = eng.table_insert_row(0, 1);
+        assert_eq!(
+            plan.replacements[0].text,
+            "| A | B |\n| --- | ---: |\n| first | row |\n|  |  |\n| last | row |"
+        );
+    }
+
+    #[test]
+    fn accessibility_lines_expose_rendered_semantics_not_markdown_source() {
+        let eng = EditorEngine::new(
+            "# Heading\n- [x] done\n| A | B |\n|---|---|\n| 1 | 2 |\n![Alt](pic.png)"
+                .to_string(),
+        );
+        assert_eq!(
+            eng.line_accessibility(0),
+            LineAccessibility {
+                label: "Heading".into(),
+                role: AccessibilityRole::Heading,
+                checked: None,
+            }
+        );
+        assert_eq!(eng.line_accessibility(1).label, "done");
+        assert_eq!(eng.line_accessibility(1).checked, Some(true));
+        assert_eq!(eng.line_accessibility(2).label, "A B");
+        assert_eq!(eng.line_accessibility(2).role, AccessibilityRole::TableRow);
+        assert!(eng.line_accessibility(3).label.is_empty(), "separator is silent");
+        assert_eq!(eng.line_accessibility(4).label, "1 2");
+        assert_eq!(eng.line_accessibility(5).label, "Alt");
+        assert_eq!(eng.line_accessibility(5).role, AccessibilityRole::Image);
+    }
+
+    #[test]
     fn task_line_renders_checkbox_widget_and_code_lang_rides_content_lines() {
         let eng = EditorEngine::new("- [x] done\n```ruby\ncode\n```".to_string());
         let lr = eng.line_decor(0);
@@ -1533,6 +2097,22 @@ mod tests {
         ));
         assert_eq!(eng.line_decor(2).code_lang.as_deref(), Some("ruby"));
         assert_eq!(eng.line_decor(1).code_lang, None);
+    }
+
+    #[test]
+    fn fenced_code_content_exposes_shared_syntax_tokens_in_utf16() {
+        let eng = EditorEngine::new("```rust\nlet rocket = \"🚀\"; // launch\n```".to_string());
+        let lr = eng.line_decor(1);
+        assert_eq!(lr.code_lang.as_deref(), Some("rust"));
+        assert!(lr.syntax_spans.iter().any(|span| {
+            span.class == SyntaxClass::Keyword && span.start == 0 && span.end == 3
+        }));
+        assert!(lr.syntax_spans.iter().any(|span| {
+            span.class == SyntaxClass::String && span.start == 13 && span.end == 17
+        }));
+        assert!(lr.syntax_spans.iter().any(|span| {
+            span.class == SyntaxClass::Comment && span.start == 19 && span.end == 28
+        }));
     }
 
     #[test]

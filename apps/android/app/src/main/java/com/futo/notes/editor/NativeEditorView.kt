@@ -1,10 +1,20 @@
 package com.futo.notes.editor
 
 import android.content.Context
+import android.content.ClipboardManager
+import android.content.ClipData
+import android.content.ClipDescription
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.drawable.GradientDrawable
+import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.net.Uri
+import android.os.Bundle
 import android.text.Editable
 import android.text.Spannable
 import android.text.TextPaint
@@ -12,14 +22,30 @@ import android.text.TextWatcher
 import android.text.style.CharacterStyle
 import android.util.Log
 import android.view.GestureDetector
+import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputConnectionWrapper
+import android.view.inputmethod.InputMethodManager
 import android.widget.OverScroller
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.PopupWindow
+import android.widget.ScrollView
 import androidx.appcompat.widget.AppCompatEditText
+import androidx.core.content.res.ResourcesCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
+import androidx.customview.widget.ExploreByTouchHelper
 import com.futo.notes.BuildConfig
+import com.futo.notes.R
 import java.io.File
 import org.json.JSONObject
 import uniffi.futo_notes_ffi.BlockRole
+import uniffi.futo_notes_ffi.AccessibilityRole
 import uniffi.futo_notes_ffi.EditorCommand
 import uniffi.futo_notes_ffi.EditorEngine
 import uniffi.futo_notes_ffi.LineRender
@@ -30,9 +56,8 @@ import uniffi.futo_notes_ffi.WidgetKind
 import uniffi.futo_notes_ffi.hashText
 
 /**
- * NativeEditorView — the Android arm of the full-native editor spike
- * (docs/plan/editor-decision.md experiment E1 / criterion P0-4). The Android
- * counterpart of iOS's `EditorTextKitView.swift`.
+ * NativeEditorView — the Android full-native markdown editor and counterpart
+ * of iOS's `EditorTextKitView.swift`.
  *
  * D1 (plan): the platform text widget (this `AppCompatEditText`) OWNS the text
  * and input — keyboard, IME composition, autocorrect, selection handles. The
@@ -53,12 +78,12 @@ import uniffi.futo_notes_ffi.hashText
  *     → post → flush: for each damaged line, engine.lineDecor(line) → spans
  *   selection change → onSelectionChanged → engine.setSelection → reveal damage
  *
- * Widgets: images and tables render as ReplacementSpans (E4 / criterion P0-5),
+ * Widgets: images and tables render as native spans,
  * NOT overlay views (iOS's hard-learned 1.5s/keystroke lesson). The concealed
  * source stays in the Editable, so tapping a widget line reveals its raw
  * markdown for editing through the ordinary mirror loop (the engine's reveal
- * semantics do the omission — Kotlin parses no pipes or `![](...)`). Bullets and
- * checkboxes still render as raw source markers in this spike.
+ * semantics do the omission — Kotlin parses no pipes or `![](...)`). Lists,
+ * checkboxes, links, code blocks, images, and tables all render interactively.
  */
 class NativeEditorView(context: Context) : AppCompatEditText(context) {
 
@@ -66,11 +91,26 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
      *  (never for programmatic setContent). The shell debounces the save. */
     var onChange: ((String) -> Unit)? = null
 
+    /** Native-toolbar state owned by this view, not the parked WebView host. */
+    var onEditorFocusChanged: ((Boolean) -> Unit)? = null
+    var onListLineChanged: ((Boolean) -> Unit)? = null
+    var onOpenNote: ((String) -> Unit)? = null
+    var onOpenUrl: ((String) -> Unit)? = null
+    var onPasteImageUri: ((Uri) -> Boolean)? = null
+
     private var engine: EditorEngine? = null
 
     /** True while OUR code mutates the Editable text (setContent): the
      *  TextWatcher and the selection echo must not re-enter. */
     private var suppressWatcher = false
+
+    /** A shared command can contain several source replacements. Mirror every
+     *  replacement, but publish one atomic content change after the batch. */
+    private var commandBatchDepth = 0
+    private val pendingRenumberLines = linkedSetOf<UInt>()
+    private var completionOptions = emptyList<uniffi.futo_notes_ffi.WikilinkCompletion>()
+    private var completionPopup: PopupWindow? = null
+    private var activeTableCell: ActiveTableCell? = null
 
     /** True while the restyle pass applies spans: guards the selection echo
      *  the framework can fire when a span-driven layout re-clamps selection. */
@@ -101,6 +141,7 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
      *  when the TableFirst line is styled (its widget carries the whole table).
      *  Region-scoped reveal damage keeps a table's lines in one restyle pass. */
     private val tablePlans = HashMap<Int, TableRowPlan>()
+    private val codeLabelsByLine = HashMap<Int, String>()
 
     private var palette = EditorPalette.of(dark = false)
 
@@ -132,12 +173,19 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
     // or, on a checkbox glyph, toggles the task. Long-press still reaches super
     // (text selection) because our detector only classifies scroll/fling/tap.
     private val scroller = OverScroller(context).apply { setFriction(FLING_FRICTION) }
+    private val tableScroller = OverScroller(context).apply { setFriction(FLING_FRICTION) }
     private val gestureDetector = GestureDetector(context, ScrollGestureListener())
+    private val renderedAccessibility = RenderedAccessibilityHelper()
 
     /** True once the current gesture has been classified as a scroll/fling — we
      *  own it and super never sees it (so it can't scroll the caret into view,
      *  which reset scrollY to the top-anchored caret during a multi-swipe fling). */
     private var scrolling = false
+    private enum class ScrollAxis { UNDECIDED, VERTICAL, HORIZONTAL_TABLE }
+    private var scrollAxis = ScrollAxis.UNDECIDED
+    private var activeTableScroll: TableRowHit? = null
+    private var flingingTableScroll: TableRowHit? = null
+    private val tableHorizontalOffsets = HashMap<Int, Float>()
 
     /** The gesture's ACTION_DOWN, held back from super until we know the gesture
      *  is a tap or long-press (not a scroll). A scroll never reaches super. */
@@ -176,6 +224,11 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         setHorizontallyScrolling(false)
         gravity = android.view.Gravity.TOP or android.view.Gravity.START
         textSize = BODY_SP
+        typeface = ResourcesCompat.getFont(context, R.font.barlow_regular)
+        includeFontPadding = false
+        val horizontal = (20 * resources.displayMetrics.density).toInt()
+        val bottom = (12 * resources.displayMetrics.density).toInt()
+        setPadding(horizontal, 0, horizontal, bottom)
         addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence, start: Int, before: Int, count: Int) {
@@ -184,6 +237,50 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
             }
             override fun afterTextChanged(s: Editable) {}
         })
+        ViewCompat.setAccessibilityDelegate(this, renderedAccessibility)
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val editable = text
+        val textLayout = layout
+        if (editable != null && textLayout != null) {
+            val spans = editable.getSpans(0, editable.length, FutoInlineCodeSpan::class.java)
+            if (spans.isNotEmpty()) {
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+                canvas.save()
+                canvas.translate(
+                    compoundPaddingLeft.toFloat() - scrollX,
+                    extendedPaddingTop.toFloat() - scrollY,
+                )
+                for (span in spans) {
+                    val start = editable.getSpanStart(span).coerceAtLeast(0)
+                    val end = editable.getSpanEnd(span).coerceAtLeast(start)
+                    if (start == end) continue
+                    val line = textLayout.getLineForOffset(start)
+                    val endLine = textLayout.getLineForOffset((end - 1).coerceAtLeast(start))
+                    for (lineIndex in line..endLine) {
+                        val segmentStart = maxOf(start, textLayout.getLineStart(lineIndex))
+                        val segmentEnd = minOf(end, textLayout.getLineEnd(lineIndex))
+                        val left = textLayout.getPrimaryHorizontal(segmentStart)
+                        val right = textLayout.getPrimaryHorizontal(segmentEnd)
+                        paint.color = span.backgroundColor
+                        canvas.drawRoundRect(
+                            RectF(
+                                minOf(left, right) - span.horizontalPaddingPx,
+                                textLayout.getLineTop(lineIndex) - span.verticalPaddingPx,
+                                maxOf(left, right) + span.horizontalPaddingPx,
+                                textLayout.getLineBottom(lineIndex) + span.verticalPaddingPx,
+                            ),
+                            span.radiusPx,
+                            span.radiusPx,
+                            paint,
+                        )
+                    }
+                }
+                canvas.restore()
+            }
+        }
+        super.onDraw(canvas)
     }
 
     fun applyTheme(dark: Boolean) {
@@ -200,6 +297,7 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
      */
     fun setContent(markdown: String) {
         if (markdown == lastPushedContent) return
+        dismissActiveTableCell(commit = true)
         lastPushedContent = markdown
         if (BuildConfig.DEBUG) {
             diagDisableSpans = context
@@ -215,12 +313,16 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         this.engine = engine
         pendingDamage.clear()
         tablePlans.clear()
+        tableHorizontalOffsets.clear()
+        codeLabelsByLine.clear()
         bitmapCache.clear()
         lineStartsCache = null
         styledThrough = -1
         suppressWatcher = true
         setText(markdown)
+        setSelection(0)
         suppressWatcher = false
+        scrollTo(0, 0)
         // Style only an initial prefix — enough to fill any phone viewport at the
         // top-anchored open. The rest styles on scroll (advanceStylingTo). This is
         // what turns the ~7s full-doc block into an <100ms open.
@@ -232,12 +334,39 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         } else {
             advanceStylingTo(initial)
         }
+        renderedAccessibility.invalidateRoot()
+    }
+
+    /** CM6 `applyExternalContent` parity: a live-sync adoption replaces the
+     * document without adding undo history while retaining the user's caret,
+     * selection, focus/reveal state, and scroll position. */
+    fun applyExternalContent(markdown: String) {
+        if (markdown == lastPushedContent) return
+        val start = selectionStart.coerceAtLeast(0)
+        val end = selectionEnd.coerceAtLeast(0)
+        val oldScrollX = scrollX
+        val oldScrollY = scrollY
+        val wasFocused = hasFocus()
+        setContent(markdown)
+        val editable = text ?: return
+        suppressWatcher = true
+        setSelection(start.coerceAtMost(editable.length), end.coerceAtMost(editable.length))
+        suppressWatcher = false
+        if (wasFocused) {
+            engine?.let {
+                queueDamage(it.setSelection(selectionStart.toULong(), selectionEnd.toULong()))
+                flush()
+            }
+        }
+        scrollTo(oldScrollX, oldScrollY.coerceIn(0, maxScrollY()))
+        post { scrollTo(oldScrollX, oldScrollY.coerceIn(0, maxScrollY())) }
     }
 
     fun setNoteIds(ids: List<String>) {
         val engine = engine ?: return
         queueDamage(engine.setNoteIds(ids))
         flush()
+        refreshWikilinkCompletions()
     }
 
     // ── mirror loop ──
@@ -255,7 +384,13 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         }
 
         queueDamage(damage)
+        for (range in damage.ranges) {
+            for (line in range.start until range.end) pendingRenumberLines.add(line)
+        }
+        if (commandBatchDepth == 0 && !isComposing()) applyPendingOrderedRenumber()
+        refreshWikilinkCompletions()
         scheduleFlush()
+        renderedAccessibility.invalidateRoot()
         // The engine text is hash-verified equal to the Editable; after a
         // resync the engine was rebuilt FROM the Editable, so still equal.
         val newText = engine.text()
@@ -266,7 +401,7 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         // the caret and any active IME composition (the echo loop the WebView
         // host guards against).
         lastPushedContent = newText
-        onChange?.invoke(newText)
+        if (commandBatchDepth == 0) onChange?.invoke(newText)
     }
 
     override fun onSelectionChanged(selStart: Int, selEnd: Int) {
@@ -278,8 +413,176 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         // view. Cleared unless another real move re-arms it.
         caretIntoViewAllowed = true
         queueDamage(engine.setSelection(selStart.toULong(), selEnd.toULong()))
+        onListLineChanged?.invoke(engine.cursorContext().onListLine)
+        refreshWikilinkCompletions()
         // Reveal must feel instant; drain now (no-op while composing).
         flush()
+    }
+
+    override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+        super.onFocusChanged(focused, direction, previouslyFocusedRect)
+        val engine = engine
+        if (!focused && engine != null) {
+            queueDamage(engine.blur())
+            onListLineChanged?.invoke(false)
+            flush()
+            completionPopup?.dismiss()
+        }
+        renderedAccessibility.invalidateRoot()
+        onEditorFocusChanged?.invoke(focused)
+    }
+
+    /** Execute one generated toolbar id through the shared Rust command plan. */
+    fun performToolbarCommand(id: String): Boolean {
+        val command = when (id) {
+            "bold" -> EditorCommand.Bold
+            "italic" -> EditorCommand.Italic
+            "strikethrough" -> EditorCommand.Strikethrough
+            "heading" -> EditorCommand.Heading
+            "quote" -> EditorCommand.Quote
+            "bullet-list" -> EditorCommand.BulletList
+            "ordered-list" -> EditorCommand.OrderedList
+            "task-list" -> EditorCommand.TaskList
+            "indent" -> EditorCommand.Indent
+            "outdent" -> EditorCommand.Outdent
+            else -> return false
+        }
+        val engine = engine ?: return false
+        return applyPlan(engine.command(command))
+    }
+
+    /** Insert the picker-saved vault filename using the shared Markdown plan. */
+    fun insertImage(filename: String): Boolean {
+        val engine = engine ?: return false
+        return applyPlan(engine.insertImage(filename))
+    }
+
+    fun commitTableCellForTesting(headerLine: Int, row: Int, col: Int, value: String): Boolean {
+        val engine = engine ?: return false
+        if (headerLine < 0 || row < -1 || col < 0) return false
+        return applyPlan(
+            engine.tableSetCell(
+                headerLine.toUInt(), row, col.toUInt(), value,
+            ),
+        )
+    }
+
+    fun insertTableRowForTesting(headerLine: Int, index: Int): Boolean {
+        val engine = engine ?: return false
+        if (headerLine < 0 || index < 0) return false
+        return applyPlan(engine.tableInsertRow(headerLine.toUInt(), index.toUInt()))
+    }
+
+    private fun appendTableRow(headerLine: Int): Boolean {
+        val engine = engine ?: return false
+        if (headerLine < 0) return false
+        return applyPlan(engine.tableAppendRow(headerLine.toUInt()))
+    }
+
+    /** Soft and hardware Return both use the shared list/quote continuation
+     *  command instead of letting EditText insert an unconditional newline. */
+    private fun insertNewline(): Boolean {
+        val engine = engine ?: return false
+        return applyPlan(engine.command(EditorCommand.InsertNewline))
+    }
+
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
+        val base = super.onCreateInputConnection(outAttrs) ?: return null
+        return object : InputConnectionWrapper(base, false) {
+            override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                if (text?.toString() == "\n") return insertNewline()
+                return super.commitText(text, newCursorPosition)
+            }
+
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                if (event.keyCode == KeyEvent.KEYCODE_ENTER) {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                        insertNewline()
+                    }
+                    return true
+                }
+                if (event.keyCode == KeyEvent.KEYCODE_DEL && !isComposing()) {
+                    if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0 && backspaceListMarker()) {
+                        return true
+                    }
+                }
+                return super.sendKeyEvent(event)
+            }
+
+            override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                if (beforeLength == 1 && afterLength == 0 && !isComposing() && backspaceListMarker()) {
+                    return true
+                }
+                return super.deleteSurroundingText(beforeLength, afterLength)
+            }
+
+            override fun finishComposingText(): Boolean {
+                val result = super.finishComposingText()
+                applyPendingOrderedRenumber()
+                return result
+            }
+        }
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        if (keyCode == KeyEvent.KEYCODE_ENTER && event.repeatCount == 0) {
+            return insertNewline()
+        }
+        if (keyCode == KeyEvent.KEYCODE_DEL && event.repeatCount == 0 && !isComposing()) {
+            if (backspaceListMarker()) return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    private fun backspaceListMarker(): Boolean {
+        val engine = engine ?: return false
+        val start = selectionStart.coerceAtLeast(0)
+        val end = selectionEnd.coerceAtLeast(0)
+        engine.setSelection(start.toULong(), end.toULong())
+        return applyPlan(engine.command(EditorCommand.Backspace))
+    }
+
+    private fun applyPendingOrderedRenumber() {
+        if (pendingRenumberLines.isEmpty() || isComposing() || commandBatchDepth > 0) return
+        val engine = engine ?: return
+        val lines = pendingRenumberLines.toList()
+        pendingRenumberLines.clear()
+        applyPlan(engine.orderedListRenumber(lines), notifyChange = false)
+    }
+
+    /** Dismiss both native focus and the IME; blur damage re-conceals markers. */
+    fun dismissKeyboard() {
+        clearFocus()
+        (context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+            ?.hideSoftInputFromWindow(windowToken, 0)
+    }
+
+    /** Apply a pure engine plan through Editable so the ordinary watcher keeps
+     *  the mirror, damage queue, and save delivery on one path. */
+    private fun applyPlan(
+        plan: uniffi.futo_notes_ffi.EditPlan,
+        notifyChange: Boolean = true,
+    ): Boolean {
+        if (plan.replacements.isEmpty()) return false
+        val editable = text ?: return false
+        commandBatchDepth++
+        try {
+            for (replacement in plan.replacements.sortedByDescending { it.start }) {
+                val start = replacement.start.toInt().coerceIn(0, editable.length)
+                val end = replacement.end.toInt().coerceIn(start, editable.length)
+                editable.replace(start, end, replacement.text)
+            }
+        } finally {
+            commandBatchDepth--
+        }
+        val start = plan.selection.start.toInt().coerceIn(0, editable.length)
+        val end = plan.selection.end.toInt().coerceIn(0, editable.length)
+        setSelection(start, end)
+        applyPendingOrderedRenumber()
+        val changed = engine?.text() ?: editable.toString()
+        lastPushedContent = changed
+        if (notifyChange) onChange?.invoke(changed)
+        return true
     }
 
     /** Debug divergence assertion (plan D1): compare the platform text hash to
@@ -424,10 +727,171 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         return (lay.height + paddingTop + paddingBottom - height).coerceAtLeast(0)
     }
 
+    override fun onTextContextMenuItem(id: Int): Boolean {
+        if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) {
+            val clipboard = context.getSystemService(ClipboardManager::class.java)
+            if (routeClipboardImage(
+                    clipboard?.primaryClip,
+                    clipboard?.primaryClipDescription,
+                )) return true
+        }
+        return super.onTextContextMenuItem(id)
+    }
+
+    private fun routeClipboardImage(clip: ClipData?, description: ClipDescription?): Boolean {
+        val uri = clip?.getItemAt(0)?.uri
+        return description?.hasMimeType("image/*") == true && uri != null &&
+            onPasteImageUri?.invoke(uri) == true
+    }
+
+    fun handleClipboardImageForTesting(clip: ClipData): Boolean =
+        routeClipboardImage(clip, clip.description)
+
+    /** TalkBack reading mode mirrors the iOS rendered-semantic tree: one
+     * viewport-bounded virtual child per visible rendered line. Once the text
+     * view itself takes focus, AppCompatEditText's ordinary editable semantics
+     * take over so cursor movement, selection, and dictation remain native. */
+    private inner class RenderedAccessibilityHelper :
+        ExploreByTouchHelper(this@NativeEditorView) {
+
+        override fun getVirtualViewAt(x: Float, y: Float): Int {
+            if (hasFocus()) return ExploreByTouchHelper.INVALID_ID
+            val line = docLineForVertical((y - paddingTop + scrollY).toInt().coerceAtLeast(0))
+            val semantics = engine?.lineAccessibility(line.coerceAtLeast(0).toUInt())
+            return if (line >= 0 && semantics?.label?.isNotBlank() == true) {
+                line
+            } else {
+                ExploreByTouchHelper.INVALID_ID
+            }
+        }
+
+        override fun getVisibleVirtualViews(virtualViewIds: MutableList<Int>) {
+            if (hasFocus()) return
+            val engine = engine ?: return
+            val lineCount = engine.lineCount().toInt()
+            if (lineCount == 0) return
+            val first = if (layout == null) 0 else docLineForVertical(scrollY).coerceAtLeast(0)
+            val last = if (layout == null) {
+                minOf(lineCount - 1, 100)
+            } else {
+                visibleBottomDocLine().coerceIn(first, lineCount - 1)
+            }
+            for (line in first..last) {
+                if (engine.lineAccessibility(line.toUInt()).label.isNotBlank()) {
+                    virtualViewIds.add(line)
+                }
+            }
+        }
+
+        override fun onPopulateNodeForHost(node: AccessibilityNodeInfoCompat) {
+            super.onPopulateNodeForHost(node)
+            if (!hasFocus()) {
+                // Do not let the host announce the raw backing Markdown before
+                // its rendered virtual children.
+                node.text = null
+                node.contentDescription = null
+                node.isFocusable = false
+                node.isScreenReaderFocusable = false
+            }
+        }
+
+        override fun onPopulateNodeForVirtualView(
+            virtualViewId: Int,
+            node: AccessibilityNodeInfoCompat,
+        ) {
+            val semantics = engine?.lineAccessibility(virtualViewId.toUInt())
+                ?: throw IllegalArgumentException("missing editor line $virtualViewId")
+            node.contentDescription = semantics.label
+            node.isFocusable = true
+            node.isVisibleToUser = true
+            node.className = when (semantics.role) {
+                AccessibilityRole.HEADING, AccessibilityRole.TEXT -> "android.widget.TextView"
+                AccessibilityRole.CHECKBOX -> "android.widget.CheckBox"
+                AccessibilityRole.IMAGE -> "android.widget.ImageView"
+                AccessibilityRole.TABLE_ROW -> "android.widget.EditText"
+            }
+            if (semantics.role == AccessibilityRole.HEADING) node.isHeading = true
+            if (semantics.role == AccessibilityRole.CHECKBOX) {
+                node.isCheckable = true
+                node.isChecked = semantics.checked == true
+            }
+            if (semantics.role != AccessibilityRole.IMAGE) {
+                node.isClickable = true
+                node.addAction(AccessibilityNodeInfoCompat.ACTION_CLICK)
+            }
+            @Suppress("DEPRECATION")
+            node.setBoundsInParent(accessibilityLineBounds(virtualViewId))
+        }
+
+        override fun onPerformActionForVirtualView(
+            virtualViewId: Int,
+            action: Int,
+            arguments: Bundle?,
+        ): Boolean {
+            if (action != AccessibilityNodeInfoCompat.ACTION_CLICK) return false
+            val engine = engine ?: return false
+            return when (engine.lineAccessibility(virtualViewId.toUInt()).role) {
+                AccessibilityRole.CHECKBOX -> applyCheckboxToggle(virtualViewId)
+                AccessibilityRole.TABLE_ROW -> {
+                    var header = virtualViewId
+                    while (header >= 0 && engine.lineDecor(header.toUInt()).blockRole != BlockRole.TABLE_FIRST) {
+                        header--
+                    }
+                    if (header < 0 || virtualViewId == header + 1) false else {
+                        val row = if (virtualViewId == header) -1 else virtualViewId - header - 2
+                        refocusTableCell(header, row, 0)
+                        true
+                    }
+                }
+                AccessibilityRole.IMAGE -> false
+                AccessibilityRole.HEADING, AccessibilityRole.TEXT -> {
+                    val starts = lineStarts(text ?: return false)
+                    if (virtualViewId !in starts.indices) return false
+                    requestFocus()
+                    setSelection(starts[virtualViewId])
+                    true
+                }
+            }
+        }
+
+        @Suppress("DEPRECATION")
+        fun nodeForTesting(line: Int): AccessibilityNodeInfoCompat =
+            AccessibilityNodeInfoCompat.obtain().also {
+                onPopulateNodeForVirtualView(line, it)
+            }
+
+        fun clickForTesting(line: Int): Boolean =
+            onPerformActionForVirtualView(
+                line, AccessibilityNodeInfoCompat.ACTION_CLICK, null,
+            )
+    }
+
+    private fun accessibilityLineBounds(docLine: Int): Rect {
+        val lay = layout
+        val editable = text
+        if (lay == null || editable == null) return Rect(0, docLine, width.coerceAtLeast(1), docLine + 1)
+        val starts = lineStarts(editable)
+        if (docLine !in starts.indices) return Rect(0, 0, 1, 1)
+        val visual = lay.getLineForOffset(starts[docLine])
+        return Rect(
+            paddingLeft,
+            paddingTop + lay.getLineTop(visual) - scrollY,
+            (width - paddingRight).coerceAtLeast(paddingLeft + 1),
+            paddingTop + lay.getLineBottom(visual) - scrollY,
+        )
+    }
+
+    fun accessibilityNodeForTesting(line: Int): AccessibilityNodeInfoCompat =
+        renderedAccessibility.nodeForTesting(line)
+
+    fun performAccessibilityClickForTesting(line: Int): Boolean =
+        renderedAccessibility.clickForTesting(line)
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 scrolling = false
+                scrollAxis = ScrollAxis.UNDECIDED
                 forwardingToSuper = false
                 tapConsumed = false
                 // Preserve a still-decaying fling's momentum so a rapid repeat
@@ -436,6 +900,9 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
                 // of two quick flings can't finish returning to a boundary.
                 carriedVelocityY = if (scroller.isFinished) 0f else scroller.currVelocity * flingDir
                 scroller.forceFinished(true)
+                tableScroller.forceFinished(true)
+                flingingTableScroll = null
+                activeTableScroll = tableRowHit(event.x, event.y)
                 bufferedDown?.recycle()
                 bufferedDown = MotionEvent.obtain(event)
                 gestureDetector.onTouchEvent(event) // onDown
@@ -485,12 +952,23 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
     }
 
     override fun computeScroll() {
-        if (!scroller.computeScrollOffset()) return
-        val max = maxScrollY()
-        val y = scroller.currY.coerceIn(0, max)
-        if (y != scrollY) scrollTo(scrollX, y)
-        if (y == 0 || y == max) scroller.forceFinished(true)
-        postInvalidateOnAnimation()
+        var animating = false
+        if (scroller.computeScrollOffset()) {
+            val max = maxScrollY()
+            val y = scroller.currY.coerceIn(0, max)
+            if (y != scrollY) scrollTo(scrollX, y)
+            if (y == 0 || y == max) scroller.forceFinished(true)
+            animating = !scroller.isFinished
+        }
+        if (tableScroller.computeScrollOffset()) {
+            flingingTableScroll?.let { hit ->
+                hit.span.scrollTo(tableScroller.currX.toFloat())
+                tableHorizontalOffsets[hit.headerLine] = hit.span.scrollOffsetForTesting
+                invalidate()
+            }
+            animating = animating || !tableScroller.isFinished
+        }
+        if (animating) postInvalidateOnAnimation()
     }
 
     private inner class ScrollGestureListener : GestureDetector.SimpleOnGestureListener() {
@@ -503,6 +981,19 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
             distanceY: Float,
         ): Boolean {
             scrolling = true
+            if (scrollAxis == ScrollAxis.UNDECIDED) {
+                scrollAxis = if (
+                    activeTableScroll?.span?.hasHorizontalOverflow == true &&
+                    kotlin.math.abs(distanceX) > kotlin.math.abs(distanceY)
+                ) ScrollAxis.HORIZONTAL_TABLE else ScrollAxis.VERTICAL
+            }
+            if (scrollAxis == ScrollAxis.HORIZONTAL_TABLE) {
+                val hit = activeTableScroll ?: return true
+                hit.span.scrollBy(distanceX)
+                tableHorizontalOffsets[hit.headerLine] = hit.span.scrollOffsetForTesting
+                invalidate()
+                return true
+            }
             carriedVelocityY = 0f // a finger drag is not a fling continuation
             scroller.forceFinished(true)
             // distanceY > 0 when the finger moved up (content scrolls down).
@@ -518,6 +1009,23 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
             velocityY: Float,
         ): Boolean {
             scrolling = true
+            if (
+                scrollAxis == ScrollAxis.HORIZONTAL_TABLE ||
+                (scrollAxis == ScrollAxis.UNDECIDED &&
+                    activeTableScroll?.span?.hasHorizontalOverflow == true &&
+                    kotlin.math.abs(velocityX) > kotlin.math.abs(velocityY))
+            ) {
+                scrollAxis = ScrollAxis.HORIZONTAL_TABLE
+                val hit = activeTableScroll ?: return true
+                flingingTableScroll = hit
+                val start = hit.span.scrollOffsetForTesting.toInt()
+                tableScroller.fling(
+                    start, 0, (-velocityX).toInt(), 0,
+                    0, hit.span.scrollRangeForTesting.toInt(), 0, 0,
+                )
+                postInvalidateOnAnimation()
+                return true
+            }
             scroller.forceFinished(true)
             // Scroller position increases with positive velocity; a finger flung
             // up (velocityY < 0) must scroll the content down, so negate. Boost
@@ -537,7 +1045,15 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
 
         override fun onSingleTapUp(e: MotionEvent): Boolean {
             carriedVelocityY = 0f // a tap ends the fling; it must not compound
+            if (editTableCellAt(e.x, e.y)) {
+                tapConsumed = true
+                return true
+            }
             if (toggleCheckboxAt(e.x, e.y)) {
+                tapConsumed = true
+                return true
+            }
+            if (activateLinkAt(e.x, e.y)) {
                 tapConsumed = true
                 return true
             }
@@ -549,6 +1065,287 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
             // selection (word select + drag handles).
             beginForwardingToSuper()
         }
+    }
+
+    // ── native table-cell editor ──
+
+    private data class TableCellHit(
+        val headerLine: Int,
+        val row: Int,
+        val column: Int,
+        val docLine: Int,
+        val span: FutoTableRowSpan,
+    )
+
+    private data class TableRowHit(
+        val headerLine: Int,
+        val docLine: Int,
+        val span: FutoTableRowSpan,
+    )
+
+    private class ActiveTableCell(
+        val popup: PopupWindow,
+        val input: AppCompatEditText,
+        val headerLine: Int,
+        val row: Int,
+        val column: Int,
+        val rowCount: Int,
+        val columnCount: Int,
+        var committedText: String,
+        var closing: Boolean = false,
+    )
+
+    private fun tableCellHit(x: Float, y: Float): TableCellHit? {
+        val rowHit = tableRowHit(x, y) ?: return null
+        val span = rowHit.span
+        if (!span.isEditableRow) return null
+        val lay = layout ?: return null
+        val editable = text ?: return null
+        val starts = lineStarts(editable)
+        val lineStart = starts[rowHit.docLine]
+        val row = if (rowHit.docLine == rowHit.headerLine) -1 else rowHit.docLine - rowHit.headerLine - 2
+        if (row < -1) return null
+        val localX = x - paddingLeft + scrollX - lay.getPrimaryHorizontal(lineStart)
+        val column = span.columnAt(localX) ?: return null
+        return TableCellHit(rowHit.headerLine, row, column, rowHit.docLine, span)
+    }
+
+    private fun tableRowHit(x: Float, y: Float): TableRowHit? {
+        val engine = engine ?: return null
+        val lay = layout ?: return null
+        val editable = text ?: return null
+        val starts = lineStarts(editable)
+        val layoutY = (y - paddingTop + scrollY).toInt().coerceAtLeast(0)
+        val visualLine = lay.getLineForVertical(layoutY)
+        val docLine = docLineForOffset(starts, lay.getLineStart(visualLine))
+        if (docLine !in starts.indices) return null
+        val lineStart = starts[docLine]
+        val lineEnd = if (docLine + 1 < starts.size) starts[docLine + 1] - 1 else editable.length
+        val span = editable.getSpans(lineStart, lineEnd, FutoTableRowSpan::class.java)
+            .singleOrNull() ?: return null
+        var headerLine = docLine
+        while (headerLine >= 0 && engine.lineDecor(headerLine.toUInt()).blockRole != BlockRole.TABLE_FIRST) {
+            headerLine--
+        }
+        return if (headerLine >= 0) TableRowHit(headerLine, docLine, span) else null
+    }
+
+    private fun editTableCellAt(x: Float, y: Float): Boolean {
+        val hit = tableCellHit(x, y) ?: return false
+        return showTableCellEditor(hit)
+    }
+
+    private fun tableCellHit(headerLine: Int, row: Int, column: Int): TableCellHit? {
+        val editable = text ?: return null
+        val lay = layout ?: return null
+        val starts = lineStarts(editable)
+        val docLine = if (row == -1) headerLine else headerLine + 2 + row
+        if (docLine !in starts.indices) return null
+        val start = starts[docLine]
+        val end = if (docLine + 1 < starts.size) starts[docLine + 1] - 1 else editable.length
+        val span = editable.getSpans(start, end, FutoTableRowSpan::class.java).singleOrNull()
+            ?: return null
+        if (column !in 0 until span.columnCount) return null
+        // Force layout lookup here so callers retry on the next frame if a
+        // whole-table replacement has not laid out its new row yet.
+        lay.getLineForOffset(start)
+        return TableCellHit(headerLine, row, column, docLine, span)
+    }
+
+    private fun showTableCellEditor(hit: TableCellHit): Boolean {
+        val engine = engine ?: return false
+        val editable = text ?: return false
+        val lay = layout ?: return false
+        val table = (engine.lineDecor(hit.headerLine.toUInt()).widgets
+            .firstOrNull { it.kind is WidgetKind.Table }?.kind as? WidgetKind.Table)?.table
+            ?: return false
+        val value = if (hit.row == -1) {
+            table.headers.getOrNull(hit.column)
+        } else {
+            table.rows.getOrNull(hit.row)?.getOrNull(hit.column)
+        } ?: return false
+
+        dismissActiveTableCell(commit = true)
+        val starts = lineStarts(editable)
+        val lineStart = starts[hit.docLine]
+        val visualLine = lay.getLineForOffset(lineStart)
+        val viewLocation = IntArray(2)
+        getLocationOnScreen(viewLocation)
+        val popupX = (
+            viewLocation[0] + paddingLeft + lay.getPrimaryHorizontal(lineStart) +
+                hit.span.columnLeft(hit.column) - scrollX
+            ).toInt()
+        val popupY = viewLocation[1] + paddingTop + lay.getLineTop(visualLine) - scrollY
+        val popupWidth = hit.span.columnWidth(hit.column).toInt()
+            .coerceAtLeast((72 * resources.displayMetrics.density).toInt())
+        val popupHeight = (lay.getLineBottom(visualLine) - lay.getLineTop(visualLine))
+            .coerceAtLeast((40 * resources.displayMetrics.density).toInt())
+
+        val input = AppCompatEditText(context).apply {
+            setSingleLine(true)
+            setText(value)
+            setTextColor(palette.text)
+            setHintTextColor(palette.marker)
+            textSize = BODY_SP
+            typeface = ResourcesCompat.getFont(context, R.font.barlow_regular)
+            setPadding(
+                (8 * resources.displayMetrics.density).toInt(), 0,
+                (8 * resources.displayMetrics.density).toInt(), 0,
+            )
+            gravity = when (hit.span.alignmentAt(hit.column)) {
+                uniffi.futo_notes_ffi.TextAlign.RIGHT -> Gravity.END or Gravity.CENTER_VERTICAL
+                uniffi.futo_notes_ffi.TextAlign.CENTER -> Gravity.CENTER
+                else -> Gravity.START or Gravity.CENTER_VERTICAL
+            }
+            imeOptions = EditorInfo.IME_ACTION_NEXT
+            contentDescription = if (hit.row == -1) {
+                "Table header, column ${hit.column + 1}"
+            } else {
+                "Table row ${hit.row + 1}, column ${hit.column + 1}"
+            }
+            background = GradientDrawable().apply {
+                color = android.content.res.ColorStateList.valueOf(
+                    if (hit.row == -1) palette.tableHeaderBg else palette.background,
+                )
+                setStroke(1, palette.tableBorder)
+            }
+        }
+        val popup = PopupWindow(input, popupWidth, popupHeight, true).apply {
+            isOutsideTouchable = true
+            inputMethodMode = PopupWindow.INPUT_METHOD_NEEDED
+            elevation = 4 * resources.displayMetrics.density
+        }
+        val active = ActiveTableCell(
+            popup, input, hit.headerLine, hit.row, hit.column,
+            table.rows.size, table.headers.size, value,
+        )
+        activeTableCell = active
+        popup.setOnDismissListener {
+            if (!active.closing) commitActiveTableCell(active)
+            if (activeTableCell === active) activeTableCell = null
+        }
+        input.setOnFocusChangeListener { _, focused ->
+            if (!focused && !active.closing) {
+                commitActiveTableCell(active)
+                active.closing = true
+                popup.dismiss()
+            }
+        }
+        input.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_NEXT || actionId == EditorInfo.IME_ACTION_DONE) {
+                returnFromTableCell(active)
+                true
+            } else false
+        }
+        input.setOnKeyListener { _, keyCode, event ->
+            if (event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0) return@setOnKeyListener false
+            when (keyCode) {
+                KeyEvent.KEYCODE_TAB -> {
+                    moveTableCell(active, if (event.isShiftPressed) -1 else 1)
+                    true
+                }
+                KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                    returnFromTableCell(active)
+                    true
+                }
+                KeyEvent.KEYCODE_ESCAPE -> {
+                    escapeTableCell(active)
+                    true
+                }
+                KeyEvent.KEYCODE_DPAD_UP -> {
+                    if (input.selectionStart == 0) moveTableCellVertically(active, -1) else false
+                }
+                KeyEvent.KEYCODE_DPAD_DOWN -> {
+                    if (input.selectionEnd == input.length()) moveTableCellVertically(active, 1) else false
+                }
+                else -> false
+            }
+        }
+        popup.showAtLocation(this, Gravity.NO_GRAVITY, popupX, popupY)
+        input.requestFocus()
+        input.selectAll()
+        (context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+            ?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
+        return true
+    }
+
+    private fun commitActiveTableCell(active: ActiveTableCell): Boolean {
+        val value = active.input.text?.toString().orEmpty()
+        if (value == active.committedText) return false
+        active.committedText = value
+        return commitTableCellForTesting(
+            active.headerLine, active.row, active.column, value,
+        )
+    }
+
+    private fun dismissActiveTableCell(commit: Boolean) {
+        val active = activeTableCell ?: return
+        active.closing = true
+        if (commit) commitActiveTableCell(active)
+        activeTableCell = null
+        active.popup.dismiss()
+    }
+
+    private fun refocusTableCell(headerLine: Int, row: Int, column: Int) {
+        post {
+            val hit = tableCellHit(headerLine, row, column)
+            if (hit != null) showTableCellEditor(hit) else post {
+                tableCellHit(headerLine, row, column)?.let(::showTableCellEditor)
+            }
+        }
+    }
+
+    private fun moveTableCell(active: ActiveTableCell, delta: Int) {
+        commitActiveTableCell(active)
+        var row = active.row
+        var column = active.column + delta
+        if (column >= active.columnCount) {
+            column = 0
+            row++
+        } else if (column < 0) {
+            column = active.columnCount - 1
+            row--
+        }
+        if (row >= active.rowCount) {
+            if (!appendTableRow(active.headerLine)) return
+            row = active.rowCount
+            column = 0
+        }
+        if (row < -1) {
+            row = -1
+            column = 0
+        }
+        dismissActiveTableCell(commit = false)
+        refocusTableCell(active.headerLine, row, column)
+    }
+
+    private fun moveTableCellVertically(active: ActiveTableCell, delta: Int): Boolean {
+        val row = (active.row + delta).coerceIn(-1, active.rowCount - 1)
+        if (row == active.row) return false
+        commitActiveTableCell(active)
+        dismissActiveTableCell(commit = false)
+        refocusTableCell(active.headerLine, row, active.column)
+        return true
+    }
+
+    private fun returnFromTableCell(active: ActiveTableCell) {
+        commitActiveTableCell(active)
+        val newRow = (active.row + 1).coerceAtLeast(0)
+        if (!insertTableRowForTesting(active.headerLine, newRow)) return
+        dismissActiveTableCell(commit = false)
+        refocusTableCell(active.headerLine, newRow, active.column)
+    }
+
+    private fun escapeTableCell(active: ActiveTableCell) {
+        commitActiveTableCell(active)
+        dismissActiveTableCell(commit = false)
+        val editable = text ?: return
+        val starts = lineStarts(editable)
+        val lastLine = (active.headerLine + 1 + active.rowCount).coerceAtMost(starts.lastIndex)
+        requestFocus()
+        setSelection(
+            if (lastLine + 1 < starts.size) starts[lastLine + 1] - 1 else editable.length,
+        )
     }
 
     // ── checkbox tap → toggle (mirror-loop safe) ──
@@ -584,16 +1381,7 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
      *  shifting offsets or the caret. Returns false if the line has no checkbox. */
     private fun applyCheckboxToggle(docLine: Int): Boolean {
         val engine = engine ?: return false
-        val editable = text ?: return false
-        val plan = engine.command(EditorCommand.ToggleCheckbox(docLine.toUInt()))
-        if (plan.replacements.isEmpty()) return false
-        // Back-to-front so earlier PRE-edit offsets stay valid as we apply.
-        for (r in plan.replacements.sortedByDescending { it.start }) {
-            val s = r.start.toInt().coerceIn(0, editable.length)
-            val e = r.end.toInt().coerceIn(s, editable.length)
-            editable.replace(s, e, r.text)
-        }
-        return true
+        return applyPlan(engine.command(EditorCommand.ToggleCheckbox(docLine.toUInt())))
     }
 
     /** Test seam for the checkbox-toggle path (instrumented tests can't inject a
@@ -624,25 +1412,102 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         // scratch (idempotent per line — a conceal↔reveal swap can't leave a
         // stale span behind). Our spans are line-local, so they never cross a
         // newline into a neighbouring line.
-        for (span in editable.getSpans(lineStart, lineEnd, FutoSpan::class.java)) {
+        val paragraphEnd = if (lineEnd < editable.length && editable[lineEnd] == '\n') {
+            lineEnd + 1
+        } else {
+            lineEnd
+        }
+        val resetEnd = paragraphEnd.coerceAtLeast((lineStart + 1).coerceAtMost(editable.length))
+        for (span in editable.getSpans(lineStart, resetEnd, FutoSpan::class.java)) {
             editable.removeSpan(span)
         }
-        if (lineEnd <= lineStart) return
+
+        render.widgets.firstNotNullOfOrNull {
+            (it.kind as? WidgetKind.CodeLangLabel)?.label
+        }?.let { codeLabelsByLine[line + 1] = it }
 
         // Table lines are whole-line grid-row widgets (E4): they own the line,
         // so short-circuit the normal styling/conceal path.
         if (applyTableLine(editable, render, lineStart, lineEnd, line)) return
+
+        var exactLineHeightPx: Int? = (
+            textSize * if (lineEnd <= lineStart) 1.7f else 1.4f
+        ).toInt()
+        for (style in render.lineStyles) {
+            when (style) {
+                is LineStyle.Heading -> {
+                    val heights = floatArrayOf(30.8f, 26.45f, 24f, 22.5f, 20.8f, 19.6f)
+                    val level = style.level.toInt().coerceIn(1, 6)
+                    exactLineHeightPx = (heights[level - 1] * textSize / BODY_SP).toInt()
+                }
+                is LineStyle.CodeBlock -> exactLineHeightPx = null
+                else -> Unit
+            }
+        }
+        if (render.widgets.any { it.kind is WidgetKind.Image }) exactLineHeightPx = null
+        if (exactLineHeightPx != null && paragraphEnd > lineStart) {
+            editable.setSpan(
+                FutoExactLineHeightSpan(exactLineHeightPx),
+                lineStart,
+                paragraphEnd,
+                Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+        }
+        if (lineEnd <= lineStart) return
 
         // Line-style base: heading size + weight over the whole line.
         for (style in render.lineStyles) {
             when (style) {
                 is LineStyle.Heading -> {
                     add(editable, FutoSizeSpan(headingScale(style.level.toInt())), lineStart, lineEnd)
-                    add(editable, FutoStyleSpan(Typeface.BOLD), lineStart, lineEnd)
+                    val face = ResourcesCompat.getFont(
+                        context,
+                        if (style.level.toInt() <= 3) R.font.barlow_bold else R.font.barlow_semibold,
+                    ) ?: Typeface.create(typeface, Typeface.BOLD)
+                    add(editable, FutoTypefaceSpan(face), lineStart, lineEnd)
+                    if (style.level.toInt() >= 5) {
+                        add(editable, FutoFgSpan(palette.marker), lineStart, lineEnd)
+                    }
                 }
-                is LineStyle.CodeBlock -> add(editable, FutoMonoSpan(), lineStart, lineEnd)
-                is LineStyle.Quote -> add(editable, FutoFgSpan(palette.quote), lineStart, lineEnd)
-                is LineStyle.List -> {}
+                is LineStyle.CodeBlock -> {
+                    add(editable, FutoMonoSpan(), lineStart, lineEnd)
+                    add(editable, FutoSizeSpan(0.88f), lineStart, lineEnd)
+                    editable.setSpan(
+                        FutoCodeBlockSpan(
+                            position = style.pos,
+                            backgroundColor = palette.codeBlockBg,
+                            markerColor = palette.marker,
+                            languageLabel = codeLabelsByLine[line],
+                            density = resources.displayMetrics.density,
+                            bodyTextSizePx = textSize,
+                        ),
+                        lineStart,
+                        lineEnd,
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                }
+                is LineStyle.Quote -> {
+                    add(editable, FutoFgSpan(palette.quote), lineStart, lineEnd)
+                    add(editable, FutoStyleSpan(Typeface.ITALIC), lineStart, lineEnd)
+                    val step = (16 * resources.displayMetrics.density).toInt()
+                    editable.setSpan(
+                        FutoQuoteSpan(style.depth.toInt(), step, palette.accent),
+                        lineStart,
+                        lineEnd,
+                        Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                }
+                is LineStyle.List -> {
+                    val indent = (style.indentLevel.toInt() * 20 * resources.displayMetrics.density).toInt()
+                    if (indent > 0) {
+                        editable.setSpan(
+                            FutoListIndentSpan(indent),
+                            lineStart,
+                            lineEnd,
+                            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                    }
+                }
             }
         }
 
@@ -653,6 +1518,32 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
             val e = (lineStart + span.end.toInt()).coerceIn(s, lineEnd)
             if (e <= s) continue
             for (kind in span.styles) applyKind(editable, kind, s, e)
+            span.attrs.firstOrNull { it.key == "data-url" }?.let {
+                add(editable, FutoLinkTargetSpan(it.value, FutoLinkKind.EXTERNAL), s, e)
+            }
+            val liveWikilink = span.styles.any {
+                it is StyleKind.Wikilink && !it.broken
+            }
+            if (liveWikilink) {
+                span.attrs.firstOrNull { it.key == "data-wikilink" }?.let {
+                    add(editable, FutoLinkTargetSpan(it.value, FutoLinkKind.WIKILINK), s, e)
+                }
+            }
+        }
+
+        // The shared Rust tokenizer supplies semantic ranges; Android owns
+        // only the Atom One light/dark palette used to paint those ranges.
+        for (token in render.syntaxSpans) {
+            val s = (lineStart + token.start.toInt()).coerceIn(lineStart, lineEnd)
+            val e = (lineStart + token.end.toInt()).coerceIn(s, lineEnd)
+            if (e > s) {
+                add(
+                    editable,
+                    FutoSyntaxSpan(token.`class`, palette.syntax(token.`class`)),
+                    s,
+                    e,
+                )
+            }
         }
 
         // Widgets (E4 + ship-gate-1): each is a ReplacementSpan over the
@@ -668,18 +1559,37 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
             when (val kind = widget.kind) {
                 is WidgetKind.Image -> loadBitmap(kind.src)?.let { add(editable, FutoImageSpan(it), s, e) }
                 is WidgetKind.Bullet ->
-                    add(editable, FutoGlyphSpan(bulletGlyph(kind.depth.toInt()), palette.text), s, e)
+                    add(editable, FutoGlyphSpan("${bulletGlyph(kind.depth.toInt())} ", palette.marker), s, e)
                 is WidgetKind.Number ->
                     add(editable, FutoGlyphSpan("${kind.n}. ", palette.text), s, e)
                 is WidgetKind.Checkbox ->
                     add(editable, FutoCheckboxSpan(kind.checked, palette.accent, palette.checkboxTick), s, e)
-                is WidgetKind.CodeLangLabel ->
-                    add(editable, FutoGlyphSpan(kind.label, palette.marker, bold = false), s, e)
+                // The language is painted into the first content row's 24dp
+                // top cap by FutoCodeBlockSpan, matching CM6's absolute label.
+                is WidgetKind.CodeLangLabel -> {}
                 is WidgetKind.Hr ->
                     add(editable, FutoHrSpan(contentWidth(), palette.tableBorder), s, e)
-                // Table handled by applyTableLine; wikilink display substitution
-                // is out of this spike's scope (brackets are concealed instead).
-                is WidgetKind.Table, is WidgetKind.WikilinkDisplay -> {}
+                is WidgetKind.WikilinkDisplay -> {
+                    add(
+                        editable,
+                        FutoWikilinkDisplaySpan(
+                            kind.display,
+                            if (kind.broken) palette.marker else palette.accent,
+                        ),
+                        s,
+                        e,
+                    )
+                    if (!kind.broken) {
+                        add(
+                            editable,
+                            FutoLinkTargetSpan(kind.target, FutoLinkKind.WIKILINK),
+                            s,
+                            e,
+                        )
+                    }
+                }
+                // Table rows are handled as whole-line widgets above.
+                is WidgetKind.Table -> {}
             }
         }
 
@@ -714,18 +1624,32 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
             BlockRole.TABLE_FIRST -> {
                 val table = render.widgets.firstNotNullOfOrNull { it.kind as? WidgetKind.Table }?.table
                     ?: return false
-                val metrics = buildTableMetrics(table)
+                val metrics = buildTableMetrics(table, line)
                 tablePlans[line + 1] = TableRowPlan(metrics, emptyList(), TableRowKind.SEPARATOR)
                 for (i in table.rows.indices) {
-                    tablePlans[line + 2 + i] = TableRowPlan(metrics, table.rows[i], TableRowKind.BODY)
+                    tablePlans[line + 2 + i] = TableRowPlan(
+                        metrics, table.rows[i], TableRowKind.BODY, bodyRowIndex = i,
+                    )
                 }
-                add(editable, FutoTableRowSpan(metrics, table.headers, TableRowKind.HEADER), lineStart, lineEnd)
+                add(
+                    editable,
+                    FutoTableRowSpan(metrics, table.headers, TableRowKind.HEADER),
+                    lineStart,
+                    lineEnd,
+                )
                 return true
             }
             BlockRole.TABLE_CONT -> {
                 val plan = tablePlans[line]
                 if (plan != null) {
-                    add(editable, FutoTableRowSpan(plan.metrics, plan.cells, plan.kind), lineStart, lineEnd)
+                    add(
+                        editable,
+                        FutoTableRowSpan(
+                            plan.metrics, plan.cells, plan.kind, plan.bodyRowIndex,
+                        ),
+                        lineStart,
+                        lineEnd,
+                    )
                     return true
                 }
                 // TableFirst wasn't in this restyle range (shouldn't happen given
@@ -739,16 +1663,18 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
 
     /** Measure a table's shared geometry once (column widths = max cell width per
      *  column across header + all body rows), capped to the content width. */
-    private fun buildTableMetrics(table: TableData): TableMetrics {
+    private fun buildTableMetrics(table: TableData, headerLine: Int): TableMetrics {
         val density = resources.displayMetrics.density
-        val padH = 10f * density
-        val padV = 6f * density
+        val padH = 14f * density
+        val padV = 10f * density
         val bodyPaint = TextPaint(paint).apply {
-            textSize = this@NativeEditorView.textSize
+            textSize = this@NativeEditorView.textSize * 0.93f
             color = palette.text
+            typeface = ResourcesCompat.getFont(context, R.font.barlow_regular)
         }
         val headerPaint = TextPaint(bodyPaint).apply {
-            typeface = Typeface.create(bodyPaint.typeface, Typeface.BOLD)
+            typeface = ResourcesCompat.getFont(context, R.font.barlow_semibold)
+                ?: Typeface.create(bodyPaint.typeface, Typeface.BOLD)
         }
         val cols = table.headers.size.coerceAtLeast(1)
         val widths = FloatArray(cols)
@@ -760,12 +1686,12 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         }
         consider(table.headers, headerPaint)
         for (r in table.rows) consider(r, bodyPaint)
-        for (i in widths.indices) widths[i] = widths[i].coerceAtLeast(24f * density)
+        for (i in widths.indices) widths[i] = widths[i].coerceAtLeast(80f * density)
         var total = widths.sum()
         val avail = (width - paddingLeft - paddingRight).toFloat()
-        if (avail > 0 && total > avail) {
-            val k = avail / total
-            for (i in widths.indices) widths[i] *= k
+        if (avail > 0 && total < avail) {
+            val extra = (avail - total) / cols
+            for (i in widths.indices) widths[i] += extra
             total = avail
         }
         val fm = bodyPaint.fontMetrics
@@ -773,14 +1699,16 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
             colWidths = widths,
             alignments = table.alignments,
             rowHeight = (fm.descent - fm.ascent) + 2 * padV,
-            separatorHeight = 2f * density,
+            separatorHeight = 1f * density,
             cellPadH = padH,
+            viewportWidth = if (avail > 0) avail else total,
             totalWidth = total,
             headerBg = palette.tableHeaderBg,
+            alternateRowBg = palette.tableAlternateBg,
             border = palette.tableBorder,
             bodyPaint = bodyPaint,
             headerPaint = headerPaint,
-        )
+        ).also { it.scrollTo(tableHorizontalOffsets[headerLine] ?: 0f) }
     }
 
     /** Decode + width-scale a vault-relative image `src`, cached by `src@width`.
@@ -827,26 +1755,44 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
         val metrics: TableMetrics,
         val cells: List<String>,
         val kind: TableRowKind,
+        val bodyRowIndex: Int = -1,
     )
 
     private fun applyKind(editable: Editable, kind: StyleKind, s: Int, e: Int) {
         when (kind) {
-            is StyleKind.HeadingText ->
-                add(editable, FutoSizeSpan(headingScale(kind.level.toInt())), s, e)
+            // Heading size is a whole-line property applied from LineStyle.
+            // Applying the matching inline semantic kind again compounds the
+            // RelativeSizeSpans and makes native headings much larger than CM6.
+            is StyleKind.HeadingText -> {}
             is StyleKind.Strong -> add(editable, FutoStyleSpan(Typeface.BOLD), s, e)
             is StyleKind.Emphasis -> add(editable, FutoStyleSpan(Typeface.ITALIC), s, e)
             is StyleKind.Strikethrough -> add(editable, FutoStrikeSpan(), s, e)
             is StyleKind.InlineCode -> {
                 add(editable, FutoMonoSpan(), s, e)
-                add(editable, FutoBgSpan(palette.inlineCodeBg), s, e)
-            }
-            is StyleKind.Wikilink ->
-                add(editable, FutoFgSpan(if (kind.broken) palette.marker else palette.accent), s, e)
-            is StyleKind.Link, is StyleKind.Autolink ->
                 add(editable, FutoFgSpan(palette.accent), s, e)
+                val density = resources.displayMetrics.density
+                add(
+                    editable,
+                    FutoInlineCodeSpan(
+                        palette.inlineCodeBg,
+                        horizontalPaddingPx = 6f * density,
+                        verticalPaddingPx = 2f * density,
+                        radiusPx = 4f * density,
+                    ),
+                    s,
+                    e,
+                )
+            }
+            is StyleKind.Wikilink -> {
+                add(editable, FutoFgSpan(if (kind.broken) palette.marker else palette.accent), s, e)
+                add(editable, FutoUnderlineSpan(), s, e)
+            }
+            is StyleKind.Link, is StyleKind.Autolink -> {
+                add(editable, FutoFgSpan(palette.accent), s, e)
+                add(editable, FutoUnderlineSpan(), s, e)
+            }
             is StyleKind.Tag -> {
                 add(editable, FutoFgSpan(palette.accent), s, e)
-                add(editable, FutoBgSpan(palette.tagBg), s, e)
             }
             // Revealed syntax markers render dimmed (concealment wins when the
             // marker is hidden, applied after this).
@@ -861,6 +1807,103 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
 
     private fun add(editable: Editable, span: CharacterStyle, s: Int, e: Int) {
         editable.setSpan(span, s, e, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+    }
+
+    private fun activateLinkAt(x: Float, y: Float): Boolean {
+        val lay = layout ?: return false
+        val layoutY = (y - paddingTop + scrollY).toInt().coerceIn(0, lay.height.coerceAtLeast(1) - 1)
+        val visualLine = lay.getLineForVertical(layoutY)
+        val offset = lay.getOffsetForHorizontal(
+            visualLine,
+            x - paddingLeft + scrollX,
+        )
+        return activateLinkAtOffset(offset)
+    }
+
+    private fun activateLinkAtOffset(offset: Int): Boolean {
+        val editable = text ?: return false
+        for (index in intArrayOf(offset, offset - 1)) {
+            if (index < 0 || index >= editable.length) continue
+            val target = editable.getSpans(index, index + 1, FutoLinkTargetSpan::class.java)
+                .firstOrNull() ?: continue
+            when (target.kind) {
+                FutoLinkKind.EXTERNAL -> onOpenUrl?.invoke(target.target)
+                FutoLinkKind.WIKILINK -> {
+                    val noteId = engine?.resolveWikilink(target.target) ?: return false
+                    onOpenNote?.invoke(noteId)
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    fun activateLinkAtOffsetForTesting(offset: Int): Boolean = activateLinkAtOffset(offset)
+
+    val completionLabelsForTesting: List<String>
+        get() = completionOptions.map { it.label }
+
+    fun commitWikilinkCompletionForTesting(index: Int): Boolean {
+        val option = completionOptions.getOrNull(index) ?: return false
+        val engine = engine ?: return false
+        completionPopup?.dismiss()
+        return applyPlan(engine.completeWikilink(option.id))
+    }
+
+    private fun refreshWikilinkCompletions() {
+        val state = engine?.wikilinkCompletions(20u)
+        completionOptions = state?.options.orEmpty()
+        if (completionOptions.isEmpty() || !isFocused || !isAttachedToWindow || isComposing()) {
+            completionPopup?.dismiss()
+            return
+        }
+        post { showCompletionPopup() }
+    }
+
+    private fun showCompletionPopup() {
+        if (completionOptions.isEmpty() || !isFocused || !isAttachedToWindow) return
+        completionPopup?.dismiss()
+        val density = resources.displayMetrics.density
+        val rows = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((4 * density).toInt(), (4 * density).toInt(), (4 * density).toInt(), (4 * density).toInt())
+        }
+        completionOptions.forEachIndexed { index, option ->
+            rows.addView(Button(context).apply {
+                isAllCaps = false
+                gravity = android.view.Gravity.START or android.view.Gravity.CENTER_VERTICAL
+                text = option.detail?.let { "${option.label}\n$it" } ?: option.label
+                contentDescription = option.detail?.let { "${option.label}, $it" } ?: option.label
+                setTextColor(palette.text)
+                setBackgroundColor(Color.TRANSPARENT)
+                setOnClickListener { commitWikilinkCompletionForTesting(index) }
+            }, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, (48 * density).toInt()))
+        }
+        val scroll = ScrollView(context).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = 8 * density
+                setColor(palette.background)
+                setStroke((1 * density).toInt().coerceAtLeast(1), palette.tableBorder)
+            }
+            addView(rows)
+        }
+        val popupWidth = minOf((300 * density).toInt(), resources.displayMetrics.widthPixels - (16 * density).toInt())
+        val popupHeight = minOf(completionOptions.size, 6) * (48 * density).toInt() + (8 * density).toInt()
+        val popup = PopupWindow(scroll, popupWidth, popupHeight, false).apply {
+            isOutsideTouchable = true
+            inputMethodMode = PopupWindow.INPUT_METHOD_NOT_NEEDED
+            elevation = 8 * density
+        }
+        val lay = layout ?: return
+        val pos = selectionStart.coerceIn(0, length())
+        val visualLine = lay.getLineForOffset(pos)
+        val screen = IntArray(2).also { getLocationOnScreen(it) }
+        val x = (screen[0] + paddingLeft + lay.getPrimaryHorizontal(pos).toInt())
+            .coerceAtMost(resources.displayMetrics.widthPixels - popupWidth - (8 * density).toInt())
+            .coerceAtLeast((8 * density).toInt())
+        val y = screen[1] + paddingTop + lay.getLineBottom(visualLine) - scrollY
+        popup.showAtLocation(rootView, android.view.Gravity.TOP or android.view.Gravity.START, x, y)
+        completionPopup = popup
     }
 
     private fun bulletGlyph(depth: Int): String =
@@ -879,12 +1922,12 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
 
     private fun headingScale(level: Int): Float =
         when (level.coerceIn(1, 6)) {
-            1 -> 1.65f
-            2 -> 1.4f
-            3 -> 1.22f
-            4 -> 1.1f
-            5 -> 1.0f
-            else -> 0.95f
+            1 -> 28f / BODY_SP
+            2 -> 23f / BODY_SP
+            3 -> 20f / BODY_SP
+            4 -> 18f / BODY_SP
+            5 -> 16f / BODY_SP
+            else -> 14f / BODY_SP
         }
 
     /** Widget geometry depends on the view width (image scale, table column
@@ -902,6 +1945,7 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
             bitmapCache.clear()
             post {
                 tablePlans.clear()
+                codeLabelsByLine.clear()
                 val prefix = styledThrough
                 styledThrough = -1
                 if (prefix >= 0) advanceStylingTo(prefix)
@@ -919,6 +1963,7 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
     }
 
     override fun onDetachedFromWindow() {
+        dismissActiveTableCell(commit = true)
         super.onDetachedFromWindow()
         if (BuildConfig.DEBUG && EditorDebugRegistry.current === this) {
             EditorDebugRegistry.current = null
@@ -1034,7 +2079,7 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
 
     private companion object {
         const val TAG = "FutoNativeEditor"
-        const val BODY_SP = 17f
+        const val BODY_SP = 18f
 
         /** Lines styled at open — comfortably more than any phone viewport of
          *  document lines, so the top-anchored open shows fully-styled content
@@ -1066,27 +2111,43 @@ class NativeEditorView(context: Context) : AppCompatEditText(context) {
 
 /** Editor palette mirroring iOS `EditorPalette` (spike-hardcoded). */
 private data class EditorPalette(
+    val dark: Boolean,
+    val background: Int,
     val text: Int,
     val accent: Int,
     val marker: Int,
     val quote: Int,
     val inlineCodeBg: Int,
-    val tagBg: Int,
+    val codeBlockBg: Int,
     val tableHeaderBg: Int,
+    val tableAlternateBg: Int,
     val tableBorder: Int,
     val checkboxTick: Int,
 ) {
+    fun syntax(token: uniffi.futo_notes_ffi.SyntaxClass): Int =
+        when (token) {
+            uniffi.futo_notes_ffi.SyntaxClass.KEYWORD -> if (dark) 0xFFC678DD.toInt() else 0xFFA626A4.toInt()
+            uniffi.futo_notes_ffi.SyntaxClass.TYPE -> if (dark) 0xFFE5C07B.toInt() else 0xFFC18401.toInt()
+            uniffi.futo_notes_ffi.SyntaxClass.FUNCTION -> if (dark) 0xFF61AFEF.toInt() else 0xFF4078F2.toInt()
+            uniffi.futo_notes_ffi.SyntaxClass.STRING -> if (dark) 0xFF98C379.toInt() else 0xFF50A14F.toInt()
+            uniffi.futo_notes_ffi.SyntaxClass.NUMBER -> if (dark) 0xFFD19A66.toInt() else 0xFF986801.toInt()
+            uniffi.futo_notes_ffi.SyntaxClass.COMMENT -> if (dark) 0xFF5C6370.toInt() else 0xFFA0A1A7.toInt()
+        }
+
     companion object {
         fun of(dark: Boolean): EditorPalette {
             val accent = if (dark) Color.rgb(0xFF, 0x7A, 0x33) else Color.rgb(0xF2, 0x6B, 0x1F)
             return EditorPalette(
+                dark = dark,
+                background = if (dark) Color.rgb(0x17, 0x17, 0x17) else Color.WHITE,
                 text = if (dark) Color.rgb(0xEC, 0xEC, 0xEC) else Color.rgb(0x1A, 0x1A, 0x1A),
                 accent = accent,
                 marker = if (dark) Color.rgb(0x8A, 0x8A, 0x8A) else Color.rgb(0x9A, 0x9A, 0x9A),
                 quote = if (dark) Color.rgb(0xA8, 0xA8, 0xA8) else Color.rgb(0x66, 0x66, 0x66),
                 inlineCodeBg = if (dark) Color.argb(0x30, 0xFF, 0xFF, 0xFF) else Color.argb(0x18, 0x00, 0x00, 0x00),
-                tagBg = Color.argb(0x26, Color.red(accent), Color.green(accent), Color.blue(accent)),
+                codeBlockBg = if (dark) Color.argb(0x12, 0xFF, 0xFF, 0xFF) else Color.argb(0x08, 0x00, 0x00, 0x00),
                 tableHeaderBg = if (dark) Color.argb(0x24, 0xFF, 0xFF, 0xFF) else Color.argb(0x14, 0x00, 0x00, 0x00),
+                tableAlternateBg = if (dark) Color.argb(0x0A, 0xFF, 0xFF, 0xFF) else Color.argb(0x05, 0x00, 0x00, 0x00),
                 tableBorder = if (dark) Color.rgb(0x55, 0x55, 0x55) else Color.rgb(0xC8, 0xC8, 0xC8),
                 // Tick drawn on the accent-filled checkbox; near-white in both
                 // themes for contrast against the orange fill.

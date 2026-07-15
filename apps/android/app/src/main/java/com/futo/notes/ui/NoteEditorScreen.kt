@@ -95,17 +95,26 @@ fun NoteEditorScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
+    val openExternalUrl: (String) -> Unit = remember(context) {
+        { raw ->
+            val normalized = if (Uri.parse(raw).scheme == null) "https://$raw" else raw
+            runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(normalized))) }
+        }
+    }
     // The shared pre-warmed editor host — needed directly (beyond the
     // EditorWebView props) for the bridge-v2 imperative calls:
     // applyExternalContent (sync adopt) and insertImage (picker round-trip).
     val host = remember { EditorHost.get(context) }
-    // DEBUG-ONLY native-editor spike (editor-decision.md E1 / P0-4). Read once
+    // DEBUG-ONLY native-editor parity switch. Read once
     // at screen composition; flipping the pref takes effect on the next open.
     val nativeEditor = remember(initialNoteId) {
         BuildConfig.DEBUG && context
             .getSharedPreferences(Prefs.FILE, android.content.Context.MODE_PRIVATE)
             .getBoolean(Prefs.NATIVE_EDITOR_ENABLED, false)
     }
+    var nativeEditorView by remember(initialNoteId) { mutableStateOf<NativeEditorView?>(null) }
+    var nativeEditorFocused by remember(initialNoteId) { mutableStateOf(false) }
+    var nativeOnListLine by remember(initialNoteId) { mutableStateOf(false) }
 
     var noteId by remember(initialNoteId) { mutableStateOf(initialNoteId) }
     var title by remember(initialNoteId) { mutableStateOf(splitId(initialNoteId).title) }
@@ -169,7 +178,8 @@ fun NoteEditorScreen(
             when {
                 content == savedContent -> {
                     if (disk != savedContent) {
-                        host.applyExternalContent(disk)
+                        if (nativeEditor) nativeEditorView?.applyExternalContent(disk)
+                        else host.applyExternalContent(disk)
                         content = disk
                         savedContent = disk
                     }
@@ -188,7 +198,8 @@ fun NoteEditorScreen(
                     store.createNote("${parts.title} (conflict $date)", parts.folder)?.let { copyId ->
                         store.write(copyId, content)
                     }
-                    host.applyExternalContent(disk)
+                    if (nativeEditor) nativeEditorView?.applyExternalContent(disk)
+                    else host.applyExternalContent(disk)
                     content = disk
                     savedContent = disk
                     Toast.makeText(context, "Conflicting edits saved to a copy", Toast.LENGTH_SHORT).show()
@@ -222,6 +233,10 @@ fun NoteEditorScreen(
     // root (IMAGE_EXTENSIONS only) → insertImage back into the editor. Shared
     // by the native toolbar's camera/image items and the bridge `pickImage`
     // message (kept for older bundles).
+    val insertImage: (String) -> Unit = { filename ->
+        if (nativeEditor) nativeEditorView?.insertImage(filename) else host.insertImage(filename)
+    }
+
     val pickImage: (String) -> Unit = { source ->
         val handle: (Uri?) -> Unit = { uri ->
             if (uri != null) {
@@ -230,7 +245,7 @@ fun NoteEditorScreen(
                         saveImageIntoVault(context.contentResolver, File(store.rootPath), uri)
                     }
                     if (name != null) {
-                        host.insertImage(name)
+                        insertImage(name)
                     } else {
                         Toast.makeText(context, "Unsupported image type", Toast.LENGTH_SHORT).show()
                     }
@@ -256,11 +271,24 @@ fun NoteEditorScreen(
                 }.getOrNull()
             }
             if (name != null) {
-                host.insertImage(name)
+                insertImage(name)
             } else {
                 Toast.makeText(context, "Couldn't paste image", Toast.LENGTH_SHORT).show()
             }
         }
+    }
+    val pasteImageUri: (Uri) -> Boolean = { uri ->
+        scope.launch {
+            val name = withContext(Dispatchers.IO) {
+                saveImageIntoVault(context.contentResolver, File(store.rootPath), uri)
+            }
+            if (name != null) {
+                insertImage(name)
+            } else {
+                Toast.makeText(context, "Couldn't paste image", Toast.LENGTH_SHORT).show()
+            }
+        }
+        true
     }
 
     // New note → focus the title so the user can name it immediately.
@@ -369,17 +397,23 @@ fun NoteEditorScreen(
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 if (nativeEditor) {
-                    // Native-editor spike: the Rust engine + AppCompatEditText
-                    // path (editor-decision.md E1). Content flows via the same
+                    // Full-native Rust engine + AppCompatEditText path. Content
+                    // flows via the same
                     // `content` state; sync-adopt updates it and the update block
                     // pushes it in (deduped inside setContent).
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
                         factory = { ctx ->
                             NativeEditorView(ctx).apply {
+                                nativeEditorView = this
                                 imageBasePath = store.rootPath
                                 applyTheme(theme == "dark")
                                 onChange = handleChange
+                                onEditorFocusChanged = { nativeEditorFocused = it }
+                                onListLineChanged = { nativeOnListLine = it }
+                                this.onOpenNote = onOpenNote
+                                onOpenUrl = openExternalUrl
+                                onPasteImageUri = pasteImageUri
                                 setContent(content)
                                 setNoteIds(store.notes.map { it.id })
                             }
@@ -388,7 +422,13 @@ fun NoteEditorScreen(
                             view.imageBasePath = store.rootPath
                             view.applyTheme(theme == "dark")
                             view.onChange = handleChange
+                            view.onEditorFocusChanged = { nativeEditorFocused = it }
+                            view.onListLineChanged = { nativeOnListLine = it }
+                            view.onOpenNote = onOpenNote
+                            view.onOpenUrl = openExternalUrl
+                            view.onPasteImageUri = pasteImageUri
                             view.setContent(content)
+                            view.setNoteIds(store.notes.map { it.id })
                         },
                     )
                 } else {
@@ -417,14 +457,21 @@ fun NoteEditorScreen(
             // unfocused), and the bar should track the keyboard exactly like
             // iOS's inputAccessoryView. Exec items dispatch into the SHARED
             // markdownToolbar.ts commands — no editing logic in Kotlin.
-            if (host.editorFocused && WindowInsets.isImeVisible) {
+            val editorFocused = if (nativeEditor) nativeEditorFocused else host.editorFocused
+            if (editorFocused && WindowInsets.isImeVisible) {
                 EditorToolbar(
-                    onListLine = host.onListLine,
+                    onListLine = if (nativeEditor) nativeOnListLine else host.onListLine,
                     perform = { item ->
                         when (val action = item.action) {
-                            ToolbarItemAction.Exec -> host.exec(item.id)
+                            ToolbarItemAction.Exec -> {
+                                if (nativeEditor) nativeEditorView?.performToolbarCommand(item.id)
+                                else host.exec(item.id)
+                            }
                             is ToolbarItemAction.PickImage -> pickImage(action.source)
-                            ToolbarItemAction.Dismiss -> host.blur()
+                            ToolbarItemAction.Dismiss -> {
+                                if (nativeEditor) nativeEditorView?.dismissKeyboard()
+                                else host.blur()
+                            }
                         }
                     },
                 )
