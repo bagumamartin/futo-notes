@@ -3,6 +3,7 @@ default:
 
 alias i := install
 alias td := tauri-dev
+alias wam := whats-a-markdown
 alias tp := tauri-prod
 alias tb := tauri-build
 alias an := android-native
@@ -37,6 +38,12 @@ lint-swift:
 
 tauri-dev:
   node scripts/tauri-dev.mjs
+
+# Experimental desktop editor: Markdown stays in the document/on disk, while
+# source markers remain hidden even under the caret. Uses the normal isolated
+# debug identity and vault guard, never the production app or notes root.
+whats-a-markdown:
+  VITE_WHATS_A_MARKDOWN=true node scripts/tauri-dev.mjs
 
 tauri-prod:
   pnpm run build

@@ -37,6 +37,14 @@ futo-notes-ffi `EditorEngine`
 - A blurred editor reveals nothing — all markers stay hidden.
 - Reveal is per-line: moving the cursor onto a line reveals its markers; moving
   off re-hides them.
+- The experimental desktop build named **What's a Markdown?** is enabled with
+  `VITE_WHATS_A_MARKDOWN=true` (or `just whats-a-markdown`). In that build,
+  focus, caret movement, and selections never reveal Markdown source markers.
+  Headings, emphasis, links, wikilinks, quotes, lists, tasks, rules, fenced
+  code, and images remain rendered while their original Markdown bytes stay in
+  the CodeMirror document and are saved unchanged. This is an isolated
+  experiment; the standard build retains the live-preview reveal behavior
+  above. → liveMarkdownTransform.ts `alwaysHideMarkdownSyntax`
 - Full-native reveal, decoration, widget, command, cursor-movement, and list
   continuation decisions come from the shared Rust engine; Swift/Kotlin only
   translate those plans into native text attributes and controls. Their

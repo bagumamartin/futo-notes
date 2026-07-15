@@ -7,7 +7,7 @@ import {
   WidgetType,
   ViewUpdate
 } from '@codemirror/view';
-import { StateEffect, type Text } from '@codemirror/state';
+import { Facet, StateEffect, type Text } from '@codemirror/state';
 import { syntaxTree, ensureSyntaxTree } from '@codemirror/language';
 import { scanTags } from '$lib/rules';
 import { shortestUniqueSuffix, resolveWikilink, WIKILINK_RE } from './wikilinks';
@@ -15,6 +15,20 @@ import { getAllNotes } from './notes.svelte';
 
 export const imageCacheUpdated = StateEffect.define<null>();
 export const liveMarkdownRefresh = StateEffect.define<null>();
+
+/**
+ * Experimental WYSIWYG mode: Markdown remains in EditorState (and therefore
+ * on disk), but source markers are never revealed by focus, selection, or the
+ * caret. Kept as a facet so multiple editor instances can choose independently
+ * without leaking experimental behavior through module-global state.
+ */
+export const alwaysHideMarkdownSyntax = Facet.define<boolean, boolean>({
+  combine: (values) => values.some(Boolean),
+});
+
+function keepsMarkdownSyntaxHidden(view: EditorView): boolean {
+  return view.state.facet(alwaysHideMarkdownSyntax);
+}
 
 // When true, non-empty selection ranges do not reveal inline markdown
 // decorators. Set during an active mouse drag so markers only reveal on
@@ -573,8 +587,10 @@ export function isInlineRevealSensitive(nodeName: string): boolean {
 // selectionWithinMarkerRange (half-open) can't drift on the gate logic.
 function effectiveRevealRanges(
   hasFocus: boolean,
-  ranges: readonly SelectionRangeLike[]
+  ranges: readonly SelectionRangeLike[],
+  alwaysHidden = false,
 ): readonly SelectionRangeLike[] | null {
+  if (alwaysHidden) return null;
   if (frozenSelectionReveal) {
     return frozenSelectionReveal.hasFocus ? frozenSelectionReveal.ranges : null;
   }
@@ -587,9 +603,10 @@ export function selectionTouchesRange(
   hasFocus: boolean,
   ranges: readonly SelectionRangeLike[],
   from: number,
-  to: number
+  to: number,
+  alwaysHidden = false,
 ): boolean {
-  const eff = effectiveRevealRanges(hasFocus, ranges);
+  const eff = effectiveRevealRanges(hasFocus, ranges, alwaysHidden);
   return eff !== null && selectionIntersectsRange(eff, from, to);
 }
 
@@ -621,9 +638,10 @@ export function selectionWithinMarkerRange(
   hasFocus: boolean,
   ranges: readonly SelectionRangeLike[],
   markerStart: number,
-  contentStart: number
+  contentStart: number,
+  alwaysHidden = false,
 ): boolean {
-  const eff = effectiveRevealRanges(hasFocus, ranges);
+  const eff = effectiveRevealRanges(hasFocus, ranges, alwaysHidden);
   return eff !== null && rangesIntersectHalfOpen(eff, markerStart, contentStart);
 }
 
@@ -646,9 +664,10 @@ export function shouldRevealMarkdownSyntax(
   hasFocus: boolean,
   ranges: readonly SelectionRangeLike[],
   from: number,
-  to: number
+  to: number,
+  alwaysHidden = false,
 ): boolean {
-  return selectionTouchesRange(hasFocus, ranges, from, to);
+  return selectionTouchesRange(hasFocus, ranges, from, to, alwaysHidden);
 }
 
 export function shouldRevealInlineMarkers(
@@ -656,7 +675,13 @@ export function shouldRevealInlineMarkers(
   from: number,
   to: number
 ): boolean {
-  return selectionTouchesRange(view.hasFocus, view.state.selection.ranges, from, to);
+  return selectionTouchesRange(
+    view.hasFocus,
+    view.state.selection.ranges,
+    from,
+    to,
+    keepsMarkdownSyntaxHidden(view),
+  );
 }
 
 export function shouldSkipBlockDecorations(
@@ -669,14 +694,16 @@ export function shouldSkipBlockDecorations(
   from: number,
   to: number,
   hasFocus: boolean,
-  ranges: readonly SelectionRangeLike[]
+  ranges: readonly SelectionRangeLike[],
+  alwaysHidden?: boolean,
 ): boolean;
 export function shouldSkipBlockDecorations(
   nodeName: string,
   fromOrLine: number,
   toOrCursorLines: number | Set<number>,
   hasFocus?: boolean,
-  ranges?: readonly SelectionRangeLike[]
+  ranges?: readonly SelectionRangeLike[],
+  alwaysHidden = false,
 ): boolean {
   if (!isBlockRevealSensitive(nodeName)) return false;
 
@@ -686,7 +713,13 @@ export function shouldSkipBlockDecorations(
     return toOrCursorLines.has(fromOrLine);
   }
 
-  return shouldRevealMarkdownSyntax(hasFocus ?? false, ranges ?? [], fromOrLine, toOrCursorLines);
+  return shouldRevealMarkdownSyntax(
+    hasFocus ?? false,
+    ranges ?? [],
+    fromOrLine,
+    toOrCursorLines,
+    alwaysHidden,
+  );
 }
 
 export function shouldSkipInlineDecorations(
@@ -907,7 +940,14 @@ class LiveMarkdownPlugin implements PluginValue {
         // predicate handles active mouse-drag suppression and works by source
         // range intersection, so forward/backward selections behave the same.
         const blockSyntaxRevealed = this.isBlockElement(nodeName) &&
-          shouldSkipBlockDecorations(nodeName, from, to, view.hasFocus, selectionRanges);
+          shouldSkipBlockDecorations(
+            nodeName,
+            from,
+            to,
+            view.hasFocus,
+            selectionRanges,
+            keepsMarkdownSyntaxHidden(view),
+          );
 
         if (blockSyntaxRevealed && !MarkdownParser.isHeading(nodeName)) {
           // For ListItem on cursor lines, still apply indent padding
@@ -1039,7 +1079,13 @@ class LiveMarkdownPlugin implements PluginValue {
     // Add header tag block line decorations to hide tag lines
     if (headerEndOffset > 0) {
       const doc = view.state.doc;
-      if (!shouldRevealMarkdownSyntax(view.hasFocus, selectionRanges, 0, headerEndOffset)) {
+      if (!shouldRevealMarkdownSyntax(
+        view.hasFocus,
+        selectionRanges,
+        0,
+        headerEndOffset,
+        keepsMarkdownSyntaxHidden(view),
+      )) {
         const blockLastLine = doc.lineAt(Math.max(0, Math.min(headerEndOffset - 1, doc.length))).number;
         for (let l = 1; l <= blockLastLine; l++) {
           const line = doc.line(l);
@@ -1087,7 +1133,13 @@ class LiveMarkdownPlugin implements PluginValue {
   }
 
   private isCursorInside(view: EditorView, from: number, to: number): boolean {
-    return selectionTouchesRange(view.hasFocus, view.state.selection.ranges, from, to);
+    return selectionTouchesRange(
+      view.hasFocus,
+      view.state.selection.ranges,
+      from,
+      to,
+      keepsMarkdownSyntaxHidden(view),
+    );
   }
 
   private processElement(
@@ -1136,7 +1188,13 @@ class LiveMarkdownPlugin implements PluginValue {
       const markerLength = markerMatch[0].length;
       const hasSpace = text[markerLength] === ' ';
       const markerEnd = from + markerLength + (hasSpace ? 1 : 0);
-      const revealMarkers = shouldRevealMarkdownSyntax(view.hasFocus, view.state.selection.ranges, from, to);
+      const revealMarkers = shouldRevealMarkdownSyntax(
+        view.hasFocus,
+        view.state.selection.ranges,
+        from,
+        to,
+        keepsMarkdownSyntaxHidden(view),
+      );
 
       if (!revealMarkers) {
         decorations.push({
@@ -1316,7 +1374,8 @@ class LiveMarkdownPlugin implements PluginValue {
         view.hasFocus,
         view.state.selection.ranges,
         from,
-        to
+        to,
+        keepsMarkdownSyntaxHidden(view),
       );
 
       for (let lineNum = startLine.number; lineNum <= endLine.number; lineNum++) {
@@ -1598,7 +1657,13 @@ class LiveMarkdownPlugin implements PluginValue {
       }
 
       if (nestLevel > 0) {
-        const revealMarker = shouldRevealMarkdownSyntax(view.hasFocus, selectionRanges, line.from, line.to);
+        const revealMarker = shouldRevealMarkdownSyntax(
+          view.hasFocus,
+          selectionRanges,
+          line.from,
+          line.to,
+          keepsMarkdownSyntaxHidden(view),
+        );
         for (const seg of segments) {
           if (seg.from === seg.to) continue;
           decorations.push({
@@ -1722,7 +1787,11 @@ class LiveMarkdownPlugin implements PluginValue {
       const fullMarkerLen = unorderedTaskMatch[0].length;
       const contentStart = from + fullMarkerLen;
       const revealed = selectionWithinMarkerRange(
-        view.hasFocus, view.state.selection.ranges, from, contentStart
+        view.hasFocus,
+        view.state.selection.ranges,
+        from,
+        contentStart,
+        keepsMarkdownSyntaxHidden(view),
       );
 
       if (revealed) {
@@ -1785,7 +1854,11 @@ class LiveMarkdownPlugin implements PluginValue {
       const fullMarkerLen = orderedTaskMatch[0].length;
       const contentStart = from + fullMarkerLen;
       const revealed = selectionWithinMarkerRange(
-        view.hasFocus, view.state.selection.ranges, from, contentStart
+        view.hasFocus,
+        view.state.selection.ranges,
+        from,
+        contentStart,
+        keepsMarkdownSyntaxHidden(view),
       );
 
       if (revealed) {
@@ -1850,7 +1923,11 @@ class LiveMarkdownPlugin implements PluginValue {
       const fullMarkerLen = bulletMatch[0].length;
       const contentStart = from + fullMarkerLen;
       const revealed = selectionWithinMarkerRange(
-        view.hasFocus, view.state.selection.ranges, from, contentStart
+        view.hasFocus,
+        view.state.selection.ranges,
+        from,
+        contentStart,
+        keepsMarkdownSyntaxHidden(view),
       );
 
       if (revealed) {
@@ -1905,7 +1982,11 @@ class LiveMarkdownPlugin implements PluginValue {
       const fullMarkerLen = orderedMatch[0].length;
       const contentStart = from + fullMarkerLen;
       const revealed = selectionWithinMarkerRange(
-        view.hasFocus, view.state.selection.ranges, from, contentStart
+        view.hasFocus,
+        view.state.selection.ranges,
+        from,
+        contentStart,
+        keepsMarkdownSyntaxHidden(view),
       );
 
       if (revealed) {
@@ -1995,7 +2076,13 @@ class LiveMarkdownPlugin implements PluginValue {
         const from = line.from + match.index;
         const to = from + match[0].length;
         const title = match[1];
-        const reveal = selectionTouchesRange(view.hasFocus, view.state.selection.ranges, from, to);
+        const reveal = selectionTouchesRange(
+          view.hasFocus,
+          view.state.selection.ranges,
+          from,
+          to,
+          keepsMarkdownSyntaxHidden(view),
+        );
 
         // Skip if inside code block or inline code
         let inCode = false;

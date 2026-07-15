@@ -22,6 +22,7 @@
   import { showGlobalToast as showToast } from '$lib/toast';
 
   const appCtx = getContext<AppContext>(APP_CONTEXT_KEY);
+  const whatsAMarkdown = import.meta.env.VITE_WHATS_A_MARKDOWN === 'true';
 
   interface Props {
     drawerOpen: boolean;
@@ -461,7 +462,13 @@
 <aside bind:this={drawerEl} class="notes-drawer" aria-hidden={!drawerOpen}>
   <div class="sidebar-header">
     <div class="sidebar-brand">
-      <button class="brand-text" onclick={handleBrandClick}>FUTO Notes{#if import.meta.env.DEV}<span class="dev-badge">DEV</span>{/if}</button>
+      <button class="brand-text" class:experiment-brand={whatsAMarkdown} onclick={handleBrandClick}>
+        {#if whatsAMarkdown}
+          what's a markdown?
+        {:else}
+          FUTO Notes{#if import.meta.env.DEV}<span class="dev-badge">DEV</span>{/if}
+        {/if}
+      </button>
     </div>
     <div class="sidebar-header-actions">
       <button

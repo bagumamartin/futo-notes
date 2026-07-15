@@ -235,6 +235,11 @@
   padding: 0;
 }
 
+.brand-text.experiment-brand {
+  font-size: 18px;
+  white-space: nowrap;
+}
+
 .dev-badge {
   font-family: var(--font-sans, system-ui, sans-serif);
   font-size: 10px;

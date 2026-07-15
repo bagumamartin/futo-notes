@@ -21,6 +21,7 @@
   import {
     liveMarkdownTransform,
     preloadImages,
+    alwaysHideMarkdownSyntax,
     clearSelectionRevealFreeze,
     freezeSelectionReveal,
     liveMarkdownRefresh,
@@ -64,6 +65,7 @@
 
   let container: HTMLDivElement;
   let view: EditorView | null = $state(null);
+  const whatsAMarkdown = import.meta.env.VITE_WHATS_A_MARKDOWN === 'true';
 
   // When true, the next $effect trigger for `content` is from our own
   // onchange callback — the editor already has this content, skip the
@@ -717,6 +719,7 @@
         ...historyKeymap,
       ]),
       ...markdownEditorLanguageExtensions(),
+      alwaysHideMarkdownSyntax.of(whatsAMarkdown),
       liveMarkdownTransform,
       autoLinkHighlight,
       interactiveTableEditor,
