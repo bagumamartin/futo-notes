@@ -245,3 +245,8 @@ until discovery's top candidate no longer clears the payoff bar.
   safety contracts now have explicit owners/mechanical locks. !87 was the only
   MR pipeline throughout. Post-merge main validation and the final open-MR
   inventory are the remaining close-out checks.
+- 2026-07-14: **Merge queue COMPLETE.** Post-!87 main pipeline 30778 is green
+  (validation, smoke, workspace Rust, Android, iOS); the long final interval
+  was the successful Cargo cache archive, not test execution. GitLab reports
+  zero open MRs. Per Justin's instruction, orchestration stops here; no
+  prevention/discovery workstream is dispatched in this run.
