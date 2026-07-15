@@ -237,3 +237,11 @@ until discovery's top candidate no longer clears the payoff bar.
   check remains mandatory in `test:rust:workspace`, which owns those system
   dependencies. Portable gate re-verified locally; one superseding !87
   pipeline is running, still with no concurrent MR pipeline.
+- 2026-07-14: **!87 MERGED (`9ecd1f52`, squash=false).** Superseding pipeline
+  30776 was fully green: validation passed before heavy fan-out; 12 applicable
+  jobs then passed (all browser shards, workspace + macOS Rust, dependency
+  guard, Android + iOS native builds, macOS desktop smoke, and cross-platform
+  sync). The shared package is deleted; image, bridge, sync-wire, and path-
+  safety contracts now have explicit owners/mechanical locks. !87 was the only
+  MR pipeline throughout. Post-merge main validation and the final open-MR
+  inventory are the remaining close-out checks.
