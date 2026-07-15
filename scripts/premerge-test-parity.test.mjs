@@ -22,7 +22,7 @@ function topLevelBlock(contents, startPattern) {
     : contents.slice(blockStart, blockStart + match[0].length + nextBlockOffset);
 }
 
-describe('pre-merge JavaScript test parity', () => {
+describe('pre-merge JavaScript test routing', () => {
   it('runs the full suite from just check', () => {
     const checkRecipe = topLevelBlock(justfile, /^check:[^\n]*$/m);
 
@@ -35,10 +35,16 @@ describe('pre-merge JavaScript test parity', () => {
     expect(packageScripts.ci).not.toContain('pnpm run test:minimal');
   });
 
-  it('runs the full suite from the GitLab test job', () => {
+  it('runs the full suite for code changes and a focused check for docs-only changes', () => {
     const testJob = topLevelBlock(gitlabPipeline, /^test:$/m);
 
+    expect(testJob).toContain('node scripts/ci-test-scope.mjs');
+    expect(testJob).toContain('node scripts/spec-gaps.mjs --check');
     expect(testJob).toContain('pnpm run test:full');
     expect(testJob).not.toContain('pnpm run test:minimal');
+  });
+
+  it('does not repeat P0 smoke coverage in the remaining Playwright suite', () => {
+    expect(packageScripts['test:e2e:rest']).toContain('P0 Crash and IME Regressions');
   });
 });

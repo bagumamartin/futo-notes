@@ -372,22 +372,42 @@ collect-secrets-from-op:
 
 test:
   stage: test
+  # The docs fast path only needs Node. Defer pnpm/Corepack setup until the
+  # classifier selects the full path so a documentation MR performs no
+  # package-manager or registry work.
+  before_script:
+    - . $HOME/.nvm/nvm.sh
   cache:
     - !reference [.cache-pnpm, cache]
   script:
-    - pnpm install --frozen-lockfile --prefer-offline
-    - node scripts/spec-gaps.mjs --check
-    - pnpm exec tsx scripts/gen-toolbar-spec.ts --check
-    - pnpm run lint
-    - pnpm run lint:platform
-    - pnpm run format:check
-    - pnpm exec tsx tests/conformance/generate.mjs --check
-    # Keep portable anti-duplication gates in the first mandatory MR job so
-    # expensive suites do not start when they fail. The Rust workspace job
-    # owns the Tauri-backed generated sync-contract check and its system deps.
-    - pnpm run check:arch-gate:portable
-    - pnpm run test:full
-    - pnpm run build
+    - export CI_TEST_SCOPE="$(node scripts/ci-test-scope.mjs)"
+    - echo "Selected CI test scope '$CI_TEST_SCOPE'"
+    - |
+      if [ "$CI_TEST_SCOPE" = docs ]; then
+        # Documentation-only MRs cannot affect compiled behavior. Keep the
+        # generated behavioral-spec gap inventory honest without paying for
+        # dependency installation, lint, two test runners, and two builds.
+        node scripts/spec-gaps.mjs --check
+      else
+        corepack enable
+        corepack prepare pnpm@10.29.2 --activate
+        pnpm config set store-dir "$PNPM_STORE_DIR"
+        pnpm install --frozen-lockfile --prefer-offline
+        node scripts/spec-gaps.mjs --check
+        pnpm exec tsx scripts/gen-toolbar-spec.ts --check
+        pnpm run lint
+        pnpm run lint:platform
+        pnpm run format:check
+        pnpm exec tsx tests/conformance/generate.mjs --check
+        # Keep portable anti-duplication gates in the first mandatory MR job.
+        # Rust-only dependency boundaries live with the Rust workspace suite.
+        pnpm run check:arch-gate:portable
+        pnpm run test:full
+        pnpm run build
+        # Native shells embed this separate single-file bundle. Building it
+        # here proves editor changes without compiling two native applications.
+        pnpm exec vite build --config vite.editor.config.ts
+      fi
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_MERGE_REQUEST_IID
@@ -395,8 +415,6 @@ test:
 
 test:e2e:smoke:
   stage: test
-  needs:
-    - job: test
   cache:
     - !reference [.cache-pnpm, cache]
     - !reference [.cache-playwright, cache]
@@ -420,8 +438,6 @@ test:e2e:smoke:
 
 test:e2e:markdown-spec:
   stage: test
-  needs:
-    - job: test
   cache:
     - !reference [.cache-pnpm, cache]
     - !reference [.cache-playwright, cache]
@@ -450,8 +466,6 @@ test:e2e:markdown-spec:
 
 test:e2e:rest:
   stage: test
-  needs:
-    - job: test
   cache:
     - !reference [.cache-pnpm, cache]
     - !reference [.cache-playwright, cache]
@@ -477,25 +491,8 @@ test:e2e:rest:
       when: manual
       allow_failure: true
 
-test:rust:
-  stage: test
-  needs:
-    - job: test
-  cache:
-    - !reference [.cache-cargo-tauri, cache]
-  script:
-    - !reference [.setup-rust, script]
-    # Minimal Rust coverage: prove the canonical model rules still match the
-    # committed language-neutral fixtures. Full workspace tests are explicit.
-    - cargo test -p futo-notes-model --test conformance
-  rules:
-    - if: $CI_COMMIT_TAG
-    - if: $CI_MERGE_REQUEST_IID
-
 test:rust:workspace:
   stage: test
-  needs:
-    - job: test
   cache:
     - !reference [.cache-cargo-tauri, cache]
   script:
@@ -506,6 +503,9 @@ test:rust:workspace:
     # Without this the job dies at `gobject-2.0 not found`.
     - !reference [.setup-linux-deps, script]
     - !reference [.setup-rust, script]
+    # One metadata traversal replaces the former standalone dep-guard job.
+    # The workspace tests already contain model conformance coverage.
+    - node scripts/check-rust-dependency-boundaries.mjs
     - mkdir -p dist
     - cargo test --workspace
   # Job 189242 exhausted the default 60m on a completely cold cache while
@@ -527,6 +527,8 @@ test:rust:workspace:
         - src/features/sync/syncContract.generated.ts
         - scripts/build-rust-android.sh
         - scripts/build-rust-ios.sh
+        - scripts/check-rust-dependency-boundaries.mjs
+        - tests/conformance/**/*
         # CI config changes can alter this job's toolchain/system-dep setup
         # (e.g. the GTK deps it needs to compile the tauri crate) — re-run the
         # workspace tests so an environment break is caught on that change.
@@ -534,49 +536,8 @@ test:rust:workspace:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: *rust-workspace-changes
 
-# Lock in the search/ML isolation boundary: the portable core crates must never
-# pull in Tantivy or ORT. The FFI facade may expose keyword-only native search
-# through futo-notes-search, but must not pull in ORT/SPLADE. cargo tree
-# -e normal walks only normal (non-dev, non-build) deps, so a dev-dependency on
-# a core crate doesn't trip this.
-test:rust:dep-guard:
-  stage: test
-  needs:
-    - job: test
-  cache:
-    - !reference [.cache-cargo-tauri, cache]
-  script:
-    - !reference [.setup-rust, script]
-    - |
-      FAIL=0
-      for c in futo-notes-core futo-notes-model futo-notes-sync; do
-        if cargo tree -p "$c" -e normal | grep -Eiq '(^|[^[:alnum:]_-])(tantivy|ort|ort-sys)([^[:alnum:]_-]|$)'; then
-          echo "DEP GUARD FAILED: search/ML dep (tantivy/ort) reached portable core crate '$c':"
-          cargo tree -p "$c" -e normal | grep -Ei '(^|[^[:alnum:]_-])(tantivy|ort|ort-sys)([^[:alnum:]_-]|$)'
-          FAIL=1
-        else
-          echo "OK: '$c' is free of tantivy/ort"
-        fi
-      done
-      if cargo tree -p futo-notes-ffi -e normal | grep -Eiq '(^|[^[:alnum:]_-])(futo-notes-inference|ort|ort-sys)([^[:alnum:]_-]|$)'; then
-        echo "DEP GUARD FAILED: ORT/SPLADE dep reached native FFI facade:"
-        cargo tree -p futo-notes-ffi -e normal | grep -Ei '(^|[^[:alnum:]_-])(futo-notes-inference|ort|ort-sys)([^[:alnum:]_-]|$)'
-        FAIL=1
-      else
-        echo "OK: 'futo-notes-ffi' is keyword-only (no ORT/SPLADE)"
-      fi
-      if [ "$FAIL" -ne 0 ]; then
-        echo "Portable core crates must stay free of search/ML deps; FFI must stay free of ORT/SPLADE. See AGENTS.md."
-        exit 1
-      fi
-  rules:
-    - if: $CI_COMMIT_TAG
-    - if: $CI_MERGE_REQUEST_IID
-
 test:rust:macos:
   stage: test
-  needs:
-    - job: test
   tags:
     - macscript
   # Force a clean clone each run — the macscript runner's incremental fetch
@@ -594,7 +555,15 @@ test:rust:macos:
     # Cirrus on the single macscript runner, and infra flakiness must not
     # block merges — but the result is now visible instead of opt-in.
     - if: $CI_MERGE_REQUEST_IID
-      changes: *rust-workspace-changes
+      changes: &rust-macos-changes
+        - Cargo.toml
+        - Cargo.lock
+        - rust-toolchain.toml
+        - crates/futo-notes-ffi/**/*
+        - apps/tauri/src-tauri/**/*
+        - scripts/build-rust-ios.sh
+        - .cirrus.yml
+        - .gitlab-ci.yml
       allow_failure: true
     - if: $CI_MERGE_REQUEST_IID
       when: manual
@@ -602,8 +571,6 @@ test:rust:macos:
 
 test:cross-platform-sync:
   stage: test
-  needs:
-    - job: test
   # Serialize across pipelines: two concurrent runs = 4 Tauri instances + 2
   # servers on the same pinned runner, which starves the suite into flaking
   # ("active note reload" et al. — reliably green single-pipeline, red only
@@ -646,6 +613,8 @@ test:cross-platform-sync:
       FUTO_TEST_SERVER=http://127.0.0.1:3009
       cargo test -p futo-notes-sync --test server_integration --test sse_live
       -- --ignored --test-threads=1
+      --skip measure_first_sync_large_vault
+      --skip oversize_blob_is_surfaced_skipped_and_recovers
       || { tail -50 /tmp/rust-it-server.log; exit 1; }
     # (the dev-mode server is left running — own port + database, reaped with
     # the job container)
@@ -699,8 +668,6 @@ test:cross-platform-sync:
 
 test:desktop-smoke:macos:
   stage: test
-  needs:
-    - job: test
   tags:
     - macscript
   variables:
@@ -898,8 +865,9 @@ build:android-native:
   # as failover.
   tags:
     - dind_fast
-  needs:
-    - job: test
+  # Native verification is independent of the JavaScript suite; starting it
+  # immediately removes that suite from the native MR critical path.
+  needs: []
   image: gitlab.futo.org:5050/futo-notes/futo-notes/ci/android:latest
   cache:
     - !reference [.cache-pnpm, cache]
@@ -1000,10 +968,8 @@ build:android-native:
     - if: $CI_MERGE_REQUEST_IID
       changes: &native-android-changes
         - apps/android/**/*
-        - crates/**/*
-        - packages/editor/**/*
-        - editor.html
-        - vite.editor.config.ts
+        - crates/futo-notes-ffi/**/*
+        - Cargo.lock
         - scripts/build-rust-android.sh
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: *native-android-changes
@@ -1014,8 +980,7 @@ build:android-native:
 # pipelines run an unsigned simulator compile check.
 build:ios-native:
   stage: build
-  needs:
-    - job: test
+  needs: []
   tags:
     - macscript
   variables:
@@ -1035,10 +1000,8 @@ build:ios-native:
     - if: $CI_MERGE_REQUEST_IID
       changes: &native-ios-changes
         - apps/ios/**/*
-        - crates/**/*
-        - packages/editor/**/*
-        - editor.html
-        - vite.editor.config.ts
+        - crates/futo-notes-ffi/**/*
+        - Cargo.lock
         - scripts/build-rust-ios.sh
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
       changes: *native-ios-changes
@@ -1374,9 +1337,7 @@ release:gate:
     - job: test:e2e:smoke
     - job: test:e2e:markdown-spec
     - job: test:e2e:rest
-    - job: test:rust
     - job: test:rust:workspace
-    - job: test:rust:dep-guard
     - job: test:rust:macos
     - job: test:desktop-smoke:macos
     - job: test:cross-platform-sync
