@@ -392,6 +392,13 @@ native-cm6-android *args:
 native-cm6-ios *args:
   node factories/native-cm6-factory/run.mjs --platform ios {{args}}
 
+# Rich-text semantic oracle for the "What's a Markdown?" experiment.
+rich-text-factory *args:
+  pnpm exec tsx factories/rich-text-factory/judge/run.ts {{args}}
+
+rich-text-check:
+  node --import tsx --test factories/rich-text-factory/judge/*.test.ts
+
 # Regenerate docs/spec/GAPS.md from the inline `> **Gap:**` notes in
 # docs/spec/*.md (which remain the source of truth).
 spec-gaps:

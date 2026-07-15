@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Rich-text factory reference</title>
+    <style>
+      :root { color-scheme: light dark; font-family: Barlow, system-ui, sans-serif; }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: #111; color: #f4f4f4; }
+      main { width: min(760px, calc(100vw - 48px)); margin: 24px auto; }
+      .oracle-label { color: #ff7a2f; font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+      #editor { margin-top: 16px; }
+      .tiptap { min-height: 320px; outline: none; font-size: 18px; line-height: 1.55; }
+      .tiptap h1 { font-size: 2em; }
+      .tiptap h2 { font-size: 1.6em; }
+      .tiptap h3 { font-size: 1.35em; }
+      .tiptap h4, .tiptap h5, .tiptap h6 { font-size: 1.1em; }
+      .tiptap a { color: #ff7a2f; text-decoration: underline; }
+      .tiptap code { color: #ff955d; background: #211a17; border-radius: 5px; padding: .1em .3em; }
+      .tiptap pre { background: #1c1c1c; border-radius: 8px; padding: 14px; overflow-x: auto; }
+      .tiptap pre code { background: none; padding: 0; }
+      .tiptap blockquote { border-left: 3px solid #ff7a2f; color: #aaa; margin-left: 0; padding-left: 18px; }
+      .tiptap img { max-width: 100%; }
+      .tiptap table { border-collapse: collapse; }
+      .tiptap th, .tiptap td { border: 1px solid #555; padding: 6px 10px; }
+      .tiptap ul[data-type="taskList"] { list-style: none; padding-left: 0; }
+      .tiptap ul[data-type="taskList"] li { display: flex; gap: 8px; }
+      .tiptap p { margin: .7em 0; }
+      hr { border: 0; border-top: 1px solid #555; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <div class="oracle-label">TipTap rich-text oracle</div>
+      <div id="editor"></div>
+    </main>
+    <script type="module" src="./reference.ts"></script>
+  </body>
+</html>
