@@ -63,6 +63,7 @@ internal fun isInAppEditorNavigation(scheme: String?): Boolean =
  */
 @Composable
 fun EditorWebView(
+    noteId: String,
     content: String,
     theme: String,
     autoFocus: Boolean,
@@ -81,6 +82,7 @@ fun EditorWebView(
     // Push the latest content/theme/notes/image-base on every (re)composition.
     // All are deduped + ready-gated inside the host, so this is cheap and won't
     // re-push our own change echoes (the editor swallows setContent echoes).
+    host.setNoteId(noteId)
     host.setTheme(theme)
     host.setContent(content)
     if (notesJson != null) host.setNotes(notesJson)
@@ -143,8 +145,10 @@ class EditorHost private constructor(appContext: Context) {
 
     private var isReady = false
     private var currentTheme: String? = null
+    private var lastPushedNoteId: String? = null
     private var lastPushedContent: String? = null
     private var desiredTheme: String = "light"
+    private var desiredNoteId: String = ""
     private var desiredContent: String = ""
     // Note universe + image base (bridge v2). The notes JSON can be large, so
     // dedupe holds only its hash, not the string.
@@ -237,6 +241,7 @@ class EditorHost private constructor(appContext: Context) {
         // Reset readiness + dedupe so the fresh editor gets a full re-push.
         isReady = false
         currentTheme = null
+        lastPushedNoteId = null
         lastPushedContent = null
         lastNotesJsonHash = null
         currentImageBaseUrl = null
@@ -275,6 +280,7 @@ class EditorHost private constructor(appContext: Context) {
                 // (NoteEditorScreen's title BasicTextField, 22dp). The `.cm-line`
                 // adds its own 6px, so the content padding is 16px. [list.md]
                 eval("document.documentElement.style.setProperty('--futo-cm-pad-inline','16px');")
+                pushNoteId(desiredNoteId)
                 pushTheme(desiredTheme)
                 pushContent(desiredContent)
                 desiredImageBaseUrl?.let { pushImageBaseUrl(it) }
@@ -359,6 +365,20 @@ class EditorHost private constructor(appContext: Context) {
         if (isReady && content != lastPushedContent) pushContent(content)
     }
 
+    fun setNoteId(noteId: String) {
+        desiredNoteId = noteId
+        if (isReady && noteId != lastPushedNoteId) pushNoteId(noteId)
+    }
+
+    /** Move crash recovery only after the note model confirms a rename/move. */
+    fun moveRecoveryDraft(previousNoteId: String, nextNoteId: String) {
+        if (!isReady || previousNoteId == nextNoteId) return
+        eval(
+            "window.FutoEditor && window.FutoEditor.moveRecoveryDraft(" +
+                "${JSONObject.quote(previousNoteId)},${JSONObject.quote(nextNoteId)});"
+        )
+    }
+
     fun setTheme(theme: String) {
         desiredTheme = theme
         if (isReady && theme != currentTheme) pushTheme(theme)
@@ -428,6 +448,11 @@ class EditorHost private constructor(appContext: Context) {
     private fun pushContent(content: String) {
         lastPushedContent = content
         eval("window.FutoEditor && window.FutoEditor.setContent(${JSONObject.quote(content)});")
+    }
+
+    private fun pushNoteId(noteId: String) {
+        lastPushedNoteId = noteId
+        eval("window.FutoEditor && window.FutoEditor.setNoteId(${JSONObject.quote(noteId)});")
     }
 
     private fun pushTheme(theme: String) {

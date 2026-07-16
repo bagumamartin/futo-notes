@@ -24,6 +24,7 @@ interface ProductTestWindow extends Window {
       setTextSelection(position: number | { from: number; to: number }): boolean;
     };
   };
+  __tiptapWaitForRecovery(): Promise<{ ok: boolean }>;
 }
 
 async function openStoredNote(page: Page, id: string, markdown: string): Promise<void> {
@@ -90,6 +91,34 @@ async function flushAndRead(page: Page, id: string): Promise<string> {
     await testWindow.__notesShellTest.flushSave();
     return testWindow.__testNotes.readNote(noteId);
   }, id);
+}
+
+async function reopenAfterBrowserReload(page: Page, id: string, source: string): Promise<void> {
+  await page.reload();
+  await page.waitForFunction(() => Boolean((window as unknown as ProductTestWindow).__testNotes));
+  await page.evaluate(
+    async ({ noteId, markdown }) => {
+      const testWindow = window as unknown as ProductTestWindow;
+      await testWindow.__testNotes.writeNote(noteId, markdown);
+      await testWindow.__testNotes.writeNote('recovery restart staging', 'Staging note.\n');
+      window.location.hash = '#/note/recovery%20restart%20staging';
+    },
+    { noteId: id, markdown: source },
+  );
+  await page.waitForFunction(
+    () =>
+      (window as unknown as ProductTestWindow).__notesShellTest.getState().originalId ===
+      'recovery restart staging',
+  );
+  await page.evaluate((noteId) => {
+    window.location.hash = `#/note/${encodeURIComponent(noteId)}`;
+  }, id);
+  await page.waitForFunction(
+    (noteId) =>
+      (window as unknown as ProductTestWindow).__notesShellTest.getState().originalId === noteId,
+    id,
+  );
+  await page.waitForSelector('[data-testid="tiptap-editor"]');
 }
 
 test.describe('TipTap desktop Markdown persistence boundary', () => {
@@ -204,6 +233,73 @@ test.describe('TipTap desktop Markdown persistence boundary', () => {
     );
   });
 
+  test('an unsafe draft survives a renderer restart', async ({ page }) => {
+    const source = 'Keep <u>underlined</u> intact.\n';
+    await openStoredNote(page, 'recovery restart', source);
+    await placeCaret(page, 'Keep', 'Keep'.length);
+    await page.keyboard.type(' changed');
+    expect(
+      await page.evaluate(() => (window as unknown as ProductTestWindow).__tiptapWaitForRecovery()),
+    ).toEqual({ ok: true, location: 'localStorage' });
+
+    await reopenAfterBrowserReload(page, 'recovery restart', source);
+
+    await expect(page.getByRole('alert')).toContainText('Recovered an unsaved rich-text draft');
+    await expect(page.locator('.tiptap')).toContainText('Keep changed');
+    expect(await flushAndRead(page, 'recovery restart')).toBe(source);
+  });
+
+  test('an unsafe draft follows a note rename before restart', async ({ page }) => {
+    const source = 'Keep <u>underlined</u> intact.\n';
+    await openStoredNote(page, 'recovery before rename', source);
+    await placeCaret(page, 'Keep', 'Keep'.length);
+    await page.keyboard.type(' changed');
+    await page.evaluate(() => (window as unknown as ProductTestWindow).__tiptapWaitForRecovery());
+
+    await page.locator('.title-input').fill('recovery after rename');
+    await page.waitForFunction(
+      () =>
+        (window as unknown as ProductTestWindow).__notesShellTest.getState().originalId ===
+        'recovery after rename',
+    );
+    expect(
+      await page.evaluate(() => (window as unknown as ProductTestWindow).__tiptapWaitForRecovery()),
+    ).toMatchObject({ ok: true });
+
+    await reopenAfterBrowserReload(page, 'recovery after rename', source);
+
+    await expect(page.getByRole('alert')).toContainText('Recovered an unsaved rich-text draft');
+    await expect(page.locator('.tiptap')).toContainText('Keep changed');
+    expect(await flushAndRead(page, 'recovery after rename')).toBe(source);
+  });
+
+  test('IndexedDB preserves an unsafe draft when localStorage quota is exhausted', async ({
+    page,
+  }) => {
+    await page.addInitScript(() => {
+      const originalSetItem = Storage.prototype.setItem;
+      Storage.prototype.setItem = function patchedSetItem(key: string, value: string): void {
+        if (key.startsWith('futo-notes:tiptap-recovery:')) {
+          throw new DOMException('The quota has been exceeded', 'QuotaExceededError');
+        }
+        originalSetItem.call(this, key, value);
+      };
+    });
+    const source = 'Keep <u>underlined</u> intact.\n';
+    await openStoredNote(page, 'recovery quota', source);
+    await placeCaret(page, 'Keep', 'Keep'.length);
+    await page.keyboard.type(' changed');
+
+    expect(
+      await page.evaluate(() => (window as unknown as ProductTestWindow).__tiptapWaitForRecovery()),
+    ).toEqual({ ok: true, location: 'indexedDB' });
+
+    await reopenAfterBrowserReload(page, 'recovery quota', source);
+    await expect(page.getByRole('alert')).toContainText('Recovered an unsaved rich-text draft');
+    await expect(page.locator('.tiptap')).toContainText('Keep changed');
+    expect(await flushAndRead(page, 'recovery quota')).toBe(source);
+  });
+
   test('editing text beside a wikilink in the same paragraph preserves its source', async ({
     page,
   }) => {
@@ -282,19 +378,22 @@ test.describe('TipTap desktop Markdown persistence boundary', () => {
   test('source mode is an exact Markdown editor and returns to rich mode', async ({ page }) => {
     const source = 'First __bold__.\r\n\r\n1) item\r\n';
     await openStoredNote(page, 'source mode', source);
+    expect(
+      await page.evaluate(() => (window as unknown as ProductTestWindow).__tiptapGetMarkdown()),
+    ).toBe(source);
 
     await page.getByRole('button', { name: 'Edit Markdown source' }).click();
     const sourceEditor = page.getByTestId('tiptap-source-editor');
     await expect(sourceEditor).toHaveValue(source.replace(/\r\n/g, '\n'));
-    await sourceEditor.fill(
-      `${source}\r\nAdded [link][ref].\r\n\r\n[ref]: https://example.com\r\n`,
-    );
+    const editedSource = `${source}\r\nAdded [link][ref].\r\n\r\n[ref]: https://example.com\r\n`;
+    await sourceEditor.fill(editedSource);
+    expect(
+      await page.evaluate(() => (window as unknown as ProductTestWindow).__tiptapGetMarkdown()),
+    ).toBe(editedSource);
     await page.getByRole('button', { name: 'Use rich editor' }).click();
 
     await expect(page.getByTestId('tiptap-editor')).toBeVisible();
-    expect(await flushAndRead(page, 'source mode')).toBe(
-      `${source}\r\nAdded [link][ref].\r\n\r\n[ref]: https://example.com\r\n`,
-    );
+    expect(await flushAndRead(page, 'source mode')).toBe(editedSource);
   });
 
   test('link, task, table, and image controls edit semantic Markdown', async ({ page }) => {

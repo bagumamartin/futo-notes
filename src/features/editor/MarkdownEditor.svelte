@@ -2,7 +2,11 @@
   import { EditorView } from '@codemirror/view';
   import { EditorState, Transaction } from '@codemirror/state';
   import { onMount } from 'svelte';
-  import { preloadImages, liveMarkdownRefresh } from './liveMarkdownTransform';
+  import {
+    preloadImages,
+    liveMarkdownRefresh,
+    setLocalImageBaseUrl,
+  } from './liveMarkdownTransform';
   import { getImageWebPath } from '$features/images/imageFiles';
   import {
     buildSetContentTransaction,
@@ -10,7 +14,7 @@
     type SetEditorContentOptions,
   } from './editorContentSync';
   import { hasFileSystem } from '$lib/platform';
-  import { toggleBold, toggleItalic, toggleStrikethrough } from './markdownToolbar';
+  import { TOOLBAR_EXEC, toggleBold, toggleItalic, toggleStrikethrough } from './markdownToolbar';
   import { EditorLinkInteractions } from './interactions/linkInteractions';
   import { EditorPointerSelection } from './interactions/pointerSelection';
   import { EditorScrollAnchoring } from './interactions/scrollAnchoring';
@@ -244,6 +248,35 @@
     });
     return view.state.doc.toString();
   }
+
+  export function exec(commandId: string): void {
+    if (!view) return;
+    const run = TOOLBAR_EXEC[commandId];
+    if (run) run(view);
+    else console.warn(`CodeMirror toolbar: unknown command id '${commandId}', ignoring`);
+  }
+
+  export function insertImage(filename: string): void {
+    if (!view) return;
+    const position = view.state.selection.main.head;
+    const insert = `![](${filename})\n`;
+    view.dispatch({
+      changes: { from: position, insert },
+      selection: { anchor: position + insert.length },
+    });
+    view.focus();
+    preloadImages(insert, undefined, () => view);
+  }
+
+  export function setImageBaseUrl(base: string): void {
+    setLocalImageBaseUrl(base);
+    preloadImages(getContent() ?? '', undefined, () => view);
+    refreshDecorations();
+  }
+
+  export function setRecoveryId(_noteId: string): void {}
+
+  export function moveRecoveryDraft(_previousNoteId: string, _nextNoteId: string): void {}
 </script>
 
 <div bind:this={container}></div>

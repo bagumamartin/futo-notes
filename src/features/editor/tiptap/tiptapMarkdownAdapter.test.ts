@@ -182,6 +182,8 @@ describe('TipTap product Markdown adapter', () => {
     assert.equal(result.ok, true);
     assert.ok(result.markdown.startsWith(`${blocks[0]}\n\n${blocks[1]}\n\n`));
     assert.ok(result.markdown.endsWith('Block 1999 changed with **source spelling**.\n'));
+    assert.equal(document.lastSerializationStats.fingerprintedBlocks, 1);
+    assert.equal(document.lastSerializationStats.serializedBlocks, 1);
   }, 15_000);
 
   it('parses pasted Markdown wikilinks as semantic inline nodes', () => {

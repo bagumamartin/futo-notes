@@ -117,7 +117,10 @@
     clearPendingFolder: () => {
       tabsStore.setPendingFolder(tabsStore.activeTabId, null);
     },
-    onNoteRenamed: tabNoteTransition.handleNoteRenamed,
+    onNoteRenamed: (previousNoteId, nextNoteId) => {
+      editor?.moveRecoveryDraft?.(previousNoteId ?? 'new', nextNoteId);
+      tabNoteTransition.handleNoteRenamed(previousNoteId, nextNoteId);
+    },
     navigate,
   });
 

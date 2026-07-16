@@ -5,6 +5,7 @@ import { getCasesDir, loadSpecCases } from '../../../../markdown-spec/loader';
 import { tiptapMarkdownExtensions } from './extensions';
 import {
   LocalizedMarkdownSession,
+  parseMarkdownWithSourceTokens,
   UnsupportedLocalizedMarkdownEditError,
 } from './localizedMarkdown';
 import { anchorMarkdownDocument } from './sourceAnchors';
@@ -36,6 +37,17 @@ describe('localized TipTap Markdown persistence', () => {
     assert.equal(codec.serialize(codec.parse(markdown)), 'First **bold**.\n\n1. ordered');
   });
 
+  it('the single-pass parser matches TipTap across the complete Markdown corpus', () => {
+    const codec = manager();
+    for (const specCase of loadSpecCases(getCasesDir())) {
+      assert.deepEqual(
+        parseMarkdownWithSourceTokens(codec, specCase.markdown).document,
+        codec.parse(specCase.markdown),
+        specCase.name,
+      );
+    }
+  });
+
   it('round-trips untouched source byte-for-byte', () => {
     const markdown = 'First __bold__.\r\n\r\n\r\n1) ordered  \r\n\r\nTrailing.\r\n';
     const codec = manager();
@@ -54,6 +66,15 @@ describe('localized TipTap Markdown persistence', () => {
       source.serialize(edited),
       'First changed.\n\nSecond __kept__ paragraph.\n\n1) third\n',
     );
+  });
+
+  it('preserves CRLF source slices while editing one block', () => {
+    const markdown = 'First plain.\r\n\r\nSecond __kept__ paragraph.\r\n';
+    const codec = manager();
+    const source = session(markdown, codec);
+    const edited = document(codec, 'First changed.\n\nSecond **kept** paragraph.');
+
+    assert.equal(source.serialize(edited), 'First changed.\r\n\r\nSecond __kept__ paragraph.\r\n');
   });
 
   it('contains Enter inside bold to the split paragraph region', () => {
@@ -158,17 +179,20 @@ describe('localized TipTap Markdown persistence', () => {
     const codec = manager();
     const cases = loadSpecCases(getCasesDir());
     let localized = 0;
+    const exactOnly: string[] = [];
 
     assert.equal(cases.length, 268);
     for (const specCase of cases) {
       const source = session(specCase.markdown, codec);
       if (source.preservationMode === 'localized') localized += 1;
+      else exactOnly.push(specCase.name);
       assert.equal(
         source.serialize(document(codec, specCase.markdown)),
         specCase.markdown,
         specCase.name,
       );
     }
+    assert.deepEqual(exactOnly, []);
     assert.equal(localized, 268);
   });
 

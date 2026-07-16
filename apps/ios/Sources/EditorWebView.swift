@@ -50,6 +50,8 @@ import os
 /// `exec(<manifest id>)` runs the SHARED markdownToolbar.ts command, so the
 /// editing behavior is identical to the web/Android toolbar by construction.
 struct EditorWebView: UIViewRepresentable {
+    /// Vault-relative note id used to scope rich-editor crash recovery.
+    let noteId: String
     /// Markdown to push into the editor once it is ready.
     let content: String
     /// "light" or "dark".
@@ -71,7 +73,7 @@ struct EditorWebView: UIViewRepresentable {
     func makeUIView(context: Context) -> EditorContainerView {
         let coord = context.coordinator
         coord.sync(
-            content: content, theme: theme, autoFocus: autoFocus,
+            noteId: noteId, content: content, theme: theme, autoFocus: autoFocus,
             onChange: onChange, onReady: onReady, onOpenNote: onOpenNote)
         let container = EditorContainerView()
         container.backgroundColor = .clear
@@ -87,7 +89,7 @@ struct EditorWebView: UIViewRepresentable {
     func updateUIView(_ uiView: EditorContainerView, context: Context) {
         let coord = context.coordinator
         coord.sync(
-            content: content, theme: theme, autoFocus: autoFocus,
+            noteId: noteId, content: content, theme: theme, autoFocus: autoFocus,
             onChange: onChange, onReady: onReady, onOpenNote: onOpenNote)
         // Only the VISIBLE editor drives the shared WebView. Gating on `window`
         // stops an off-screen editor (covered by a pushed one) from stealing the
@@ -95,7 +97,7 @@ struct EditorWebView: UIViewRepresentable {
         // live-sync `$notes` publish re-renders a stacked-but-hidden editor.
         guard uiView.window != nil else { return }
         coord.adoptIfNeeded()
-        EditorHost.shared.updateDesired(content: content, theme: theme)
+        EditorHost.shared.updateDesired(noteId: noteId, content: content, theme: theme)
     }
 
     static func dismantleUIView(_ uiView: EditorContainerView, coordinator: Coordinator) {
@@ -119,6 +121,7 @@ struct EditorWebView: UIViewRepresentable {
         private var didInitialAdopt = false
 
         private var content = ""
+        private var noteId = ""
         private var theme = "light"
         private var autoFocus = false
         private var onChange: (String) -> Void = { _ in }
@@ -126,10 +129,11 @@ struct EditorWebView: UIViewRepresentable {
         private var onOpenNote: ((String) -> Void)?
 
         func sync(
-            content: String, theme: String, autoFocus: Bool,
+            noteId: String, content: String, theme: String, autoFocus: Bool,
             onChange: @escaping (String) -> Void, onReady: (() -> Void)?,
             onOpenNote: ((String) -> Void)?
         ) {
+            self.noteId = noteId
             self.content = content
             self.theme = theme
             self.autoFocus = autoFocus
@@ -153,7 +157,7 @@ struct EditorWebView: UIViewRepresentable {
             container.addSubview(host.webView)
             // Point the host at THIS note before (re)binding so attach's re-push
             // shows this note's text, not whatever note last drove the host.
-            host.updateDesired(content: content, theme: theme)
+            host.updateDesired(noteId: noteId, content: content, theme: theme)
             // autoFocus / onReady fire only on the FIRST adopt: a re-adopt on
             // Back must not re-pop the keyboard or re-run the ready hook.
             token = host.attach(
@@ -199,7 +203,9 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     private var isReady = false
     private var currentTheme: String?
     private var desiredTheme = "light"
+    private var desiredNoteId = ""
     private var desiredContent = ""
+    private var lastPushedNoteId: String?
     /// The last content we pushed in, so we don't re-push our own echoes.
     private var lastPushedContent: String?
     /// The note universe JSON (setNotes) to (re)push when ready. The JSON string
@@ -308,7 +314,9 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         // force a fresh push by clearing the dedup marker so the new note's
         // content always lands even if the host was last showing it.
         lastPushedContent = nil
+        lastPushedNoteId = nil
         if isReady {
+            pushNoteId(desiredNoteId)
             pushTheme(desiredTheme)
             pushContent(desiredContent)
             onReady?()
@@ -327,12 +335,24 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         autoFocus = false
     }
 
-    func updateDesired(content: String, theme: String) {
+    func updateDesired(noteId: String, content: String, theme: String) {
+        desiredNoteId = noteId
         desiredContent = content
         desiredTheme = theme
         guard isReady else { return }
+        if noteId != lastPushedNoteId { pushNoteId(noteId) }
         if theme != currentTheme { pushTheme(theme) }
         if content != lastPushedContent { pushContent(content) }
+    }
+
+    /// Explicitly migrate crash recovery after the note model confirms a rename.
+    /// A normal note switch only calls setNoteId and must never steal a draft.
+    func moveRecoveryDraft(from previousNoteId: String, to nextNoteId: String) {
+        guard previousNoteId != nextNoteId, isReady else { return }
+        let js =
+            "window.FutoEditor && window.FutoEditor.moveRecoveryDraft("
+            + "\(jsLiteral(previousNoteId)),\(jsLiteral(nextNoteId)));"
+        webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
     /// Host → editor: the note universe ([{id,title,modifiedMs,tags}] JSON) for
@@ -382,6 +402,7 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                 return
             }
             isReady = true
+            pushNoteId(desiredNoteId)
             pushTheme(desiredTheme)
             // Local image filenames in ![](f) resolve through the native
             // futo-asset scheme (served from the vault root).
@@ -541,6 +562,7 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         isReady = false
         currentTheme = nil
         lastPushedContent = nil
+        lastPushedNoteId = nil
         lastPushedNotesJson = nil
         loadEditor()
     }
@@ -572,6 +594,12 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     private func pushContent(_ content: String) {
         lastPushedContent = content
         let js = "window.FutoEditor && window.FutoEditor.setContent(\(jsLiteral(content)));"
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    private func pushNoteId(_ noteId: String) {
+        lastPushedNoteId = noteId
+        let js = "window.FutoEditor && window.FutoEditor.setNoteId(\(jsLiteral(noteId)));"
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 

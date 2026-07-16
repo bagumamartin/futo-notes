@@ -3,6 +3,8 @@ import type { MarkdownManager } from '@tiptap/markdown';
 import { EditorState } from '@tiptap/pm/state';
 import {
   LocalizedMarkdownSession,
+  type LocalizedMarkdownSerializationStats,
+  parseMarkdownWithSourceTokens,
   UnsupportedLocalizedMarkdownEditError,
 } from './localizedMarkdown';
 import { anchorMarkdownDocument } from './sourceAnchors';
@@ -10,6 +12,14 @@ import { anchorMarkdownDocument } from './sourceAnchors';
 export type MarkdownSerialization =
   | { ok: true; markdown: string }
   | { ok: false; markdown: string; error: UnsupportedLocalizedMarkdownEditError };
+
+export interface TiptapMarkdownLoadStats {
+  parseMs: number;
+  createDocumentMs: number;
+  mountDocumentMs: number;
+  createSourceSidecarMs: number;
+  totalMs: number;
+}
 
 /**
  * The product boundary between TipTap's semantic editor state and the note
@@ -19,17 +29,28 @@ export type MarkdownSerialization =
 export class TiptapMarkdownAdapter {
   private session: LocalizedMarkdownSession | null = null;
   private safeMarkdown = '';
+  private loadStats: TiptapMarkdownLoadStats = {
+    parseMs: 0,
+    createDocumentMs: 0,
+    mountDocumentMs: 0,
+    createSourceSidecarMs: 0,
+    totalMs: 0,
+  };
 
   constructor(readonly editor: Editor) {}
 
   load(markdown: string, preserveSelection = false): void {
+    const startedAt = performance.now();
     const manager = this.manager();
     const previousSelection = preserveSelection
       ? { from: this.editor.state.selection.from, to: this.editor.state.selection.to }
       : null;
-    const document = this.editor.schema.nodeFromJSON(
-      anchorMarkdownDocument(manager.parse(markdown)),
-    );
+    const parseStartedAt = performance.now();
+    const sourceParse = parseMarkdownWithSourceTokens(manager, markdown);
+    const parsed = anchorMarkdownDocument(sourceParse.document);
+    const parsedAt = performance.now();
+    const document = this.editor.schema.nodeFromJSON(parsed);
+    const documentCreatedAt = performance.now();
     this.editor.view.updateState(
       EditorState.create({
         schema: this.editor.schema,
@@ -37,7 +58,24 @@ export class TiptapMarkdownAdapter {
         plugins: this.editor.state.plugins,
       }),
     );
-    this.session = new LocalizedMarkdownSession(markdown, manager, this.editor.getJSON());
+    const documentMountedAt = performance.now();
+    const baselineDocument = this.editor.getJSON();
+    this.session = new LocalizedMarkdownSession(
+      markdown,
+      manager,
+      baselineDocument,
+      this.editor.state.doc,
+      parsed,
+      sourceParse.tokens,
+    );
+    const sidecarCreatedAt = performance.now();
+    this.loadStats = {
+      parseMs: parsedAt - parseStartedAt,
+      createDocumentMs: documentCreatedAt - parsedAt,
+      mountDocumentMs: documentMountedAt - documentCreatedAt,
+      createSourceSidecarMs: sidecarCreatedAt - documentMountedAt,
+      totalMs: sidecarCreatedAt - startedAt,
+    };
     this.safeMarkdown = markdown;
 
     if (previousSelection) {
@@ -52,7 +90,7 @@ export class TiptapMarkdownAdapter {
   serialize(): MarkdownSerialization {
     if (!this.session) throw new Error('Load Markdown before serializing');
     try {
-      const markdown = this.session.serialize(this.editor.getJSON());
+      const markdown = this.session.serializeProseMirror(this.editor.state.doc);
       this.safeMarkdown = markdown;
       return { ok: true, markdown };
     } catch (error) {
@@ -86,6 +124,20 @@ export class TiptapMarkdownAdapter {
 
   get preservationMode(): 'localized' | 'exact-only' | null {
     return this.session?.preservationMode ?? null;
+  }
+
+  get lastSerializationStats(): LocalizedMarkdownSerializationStats {
+    return (
+      this.session?.lastSerializationStats ?? {
+        visitedBlocks: 0,
+        fingerprintedBlocks: 0,
+        serializedBlocks: 0,
+      }
+    );
+  }
+
+  get lastLoadStats(): TiptapMarkdownLoadStats {
+    return this.loadStats;
   }
 
   private manager(): MarkdownManager {

@@ -1,6 +1,12 @@
 import Image from '@tiptap/extension-image';
 import { getImageWebPath } from '$features/images/imageFiles';
 
+let localImageBaseUrl = '';
+
+export function setTiptapImageBaseUrl(base: string): void {
+  localImageBaseUrl = base;
+}
+
 function isExternalSource(source: string): boolean {
   return /^(?:[a-z][a-z0-9+.-]*:|\/|#)/i.test(source);
 }
@@ -25,6 +31,10 @@ export const VaultImage = Image.extend({
         const thisRequest = request;
         if (!source || isExternalSource(source)) {
           image.src = source;
+          return;
+        }
+        if (localImageBaseUrl) {
+          image.src = `${localImageBaseUrl}${encodeURIComponent(source)}`;
           return;
         }
         void getImageWebPath(source)

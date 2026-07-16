@@ -311,7 +311,10 @@ fun NoteEditorScreen(
             // background/process death (PKT-12 F1).
             val flushed = content
             if (flushed != savedContent) { store.write(noteId, flushed); savedContent = flushed }
-            noteId = store.rename(noteId, target)
+            val previousId = noteId
+            val nextId = store.rename(previousId, target)
+            host.moveRecoveryDraft(previousId, nextId)
+            noteId = nextId
         }
     }
 
@@ -489,6 +492,7 @@ fun NoteEditorScreen(
 
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 EditorWebView(
+                    noteId = noteId,
                     content = content,
                     // Quick capture: a brand-new note (autoFocus) opens with the
                     // BODY focused — keyboard on the editor, not the title field —
@@ -601,7 +605,10 @@ fun NoteEditorScreen(
                     val flushed = content
                     if (flushed != savedContent) { store.write(noteId, flushed); savedContent = flushed }
                     if (isNew) store.createFolder(folder)
-                    noteId = store.moveNote(noteId, folder)
+                    val previousId = noteId
+                    val nextId = store.moveNote(previousId, folder)
+                    host.moveRecoveryDraft(previousId, nextId)
+                    noteId = nextId
                     Toast.makeText(context, "Moved to ${folder.ifEmpty { "Root" }}", Toast.LENGTH_SHORT).show()
                 }
             },

@@ -12,7 +12,6 @@
 
 import { mount } from 'svelte';
 import '../styles/app.css';
-import MarkdownEditor from '$features/editor/MarkdownEditor.svelte';
 import EmbedToolbar from './EmbedToolbar.svelte';
 import { BRIDGE_VERSION, postToHost, type FutoEditorApi } from '@futo-notes/editor';
 import { getAllNotes } from '../features/notes/notes.svelte';
@@ -35,6 +34,11 @@ declare global {
 const post = postToHost;
 document.documentElement.dataset.theme = 'light';
 
+const EmbeddedEditor =
+  import.meta.env.VITE_TIPTAP_EDITOR === 'true'
+    ? (await import('$features/editor/TiptapMarkdownEditor.svelte')).default
+    : (await import('$features/editor/MarkdownEditor.svelte')).default;
+
 let suppressNextChange = false;
 
 const target = document.getElementById('editor');
@@ -48,7 +52,7 @@ let nativeToolbar = false;
 
 let lastPostedOnListLine: boolean | null = null;
 
-const editor = mount(MarkdownEditor, {
+const editor = mount(EmbeddedEditor, {
   target,
   props: {
     content: '',
@@ -95,7 +99,7 @@ document.body.appendChild(toolbarTarget);
 toolbar = mount(EmbedToolbar, {
   target: toolbarTarget,
   props: {
-    getView: () => editor.getView(),
+    onexec: (commandId: string) => editor.exec(commandId),
     onpickimage: (source: 'camera' | 'library') => {
       if (hasNativeHost()) {
         post({ type: 'pickImage', source });

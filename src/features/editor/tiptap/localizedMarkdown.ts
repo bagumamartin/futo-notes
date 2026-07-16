@@ -1,5 +1,6 @@
 import type { JSONContent, MarkdownToken } from '@tiptap/core';
 import type { MarkdownManager } from '@tiptap/markdown';
+import type { Node as ProseMirrorNode } from '@tiptap/pm/model';
 import { sourceAnchorOf } from './sourceAnchors';
 
 interface SourceBlock {
@@ -16,6 +17,50 @@ export class UnsupportedLocalizedMarkdownEditError extends Error {
   constructor() {
     super('This note contains Markdown syntax the rich-text editor cannot safely rewrite');
     this.name = 'UnsupportedLocalizedMarkdownEditError';
+  }
+}
+
+export interface LocalizedMarkdownSerializationStats {
+  visitedBlocks: number;
+  fingerprintedBlocks: number;
+  serializedBlocks: number;
+}
+
+interface TokenAwareMarkdownManager {
+  activeParseLexer: unknown;
+  parseTokens(tokens: MarkdownToken[], parseImplicitEmptyParagraphs: boolean): JSONContent[];
+}
+
+/**
+ * TipTap's public parse() discards the Marked token stream, but the exact
+ * source sidecar needs those same tokens. With our exactly pinned TipTap
+ * version, use the manager's parseTokens implementation once so loading a
+ * large note does not lex the entire Markdown document twice.
+ */
+export function parseMarkdownWithSourceTokens(
+  manager: MarkdownManager,
+  markdown: string,
+): { document: JSONContent; tokens: MarkdownToken[] } {
+  const internal = manager as unknown as TokenAwareMarkdownManager;
+  if (typeof internal.parseTokens !== 'function') {
+    throw new Error('The pinned TipTap Markdown manager no longer exposes parseTokens');
+  }
+
+  const marked = manager.instance;
+  const lexer = new marked.Lexer(marked.defaults);
+  const previousLexer = internal.activeParseLexer;
+  internal.activeParseLexer = lexer;
+  try {
+    const tokens = lexer.lex(markdown) as MarkdownToken[];
+    return {
+      document: {
+        type: 'doc',
+        content: internal.parseTokens(tokens, true),
+      },
+      tokens,
+    };
+  } finally {
+    internal.activeParseLexer = previousLexer;
   }
 }
 
@@ -63,6 +108,34 @@ function splitTrailingLines(raw: string): { content: string; trailing: string } 
   };
 }
 
+function consumeExactTokenRaw(
+  source: string,
+  offset: number,
+  normalizedRaw: string,
+): { raw: string; nextOffset: number } | null {
+  let sourceOffset = offset;
+  for (let rawOffset = 0; rawOffset < normalizedRaw.length; rawOffset += 1) {
+    const expected = normalizedRaw[rawOffset];
+    const current = source[sourceOffset];
+    if (
+      current === undefined &&
+      expected === '\n' &&
+      /^\n*$/.test(normalizedRaw.slice(rawOffset))
+    ) {
+      return { raw: source.slice(offset, sourceOffset), nextOffset: sourceOffset };
+    }
+    if (current === '\r') {
+      const width = source[sourceOffset + 1] === '\n' ? 2 : 1;
+      if (expected !== '\n') return null;
+      sourceOffset += width;
+    } else {
+      if (current !== expected) return null;
+      sourceOffset += 1;
+    }
+  }
+  return { raw: source.slice(offset, sourceOffset), nextOffset: sourceOffset };
+}
+
 function hasUnownedSourceSyntax(token: MarkdownToken): boolean {
   const raw = token.raw ?? '';
   return (
@@ -89,13 +162,24 @@ export class LocalizedMarkdownSession {
   private readonly blocksByAnchor: Map<string, SourceBlock>;
   private readonly canPatchBlocks: boolean;
   private readonly eol: '\n' | '\r\n';
+  private proseMirrorNodesByAnchor = new Map<string, ProseMirrorNode>();
+  private fingerprintsByAnchor = new Map<string, string>();
+  private renderedByAnchor = new Map<string, string>();
+  private stats: LocalizedMarkdownSerializationStats = {
+    visitedBlocks: 0,
+    fingerprintedBlocks: 0,
+    serializedBlocks: 0,
+  };
 
   constructor(
     private readonly original: string,
     private readonly manager: MarkdownManager,
     baselineDocument?: JSONContent,
+    baselineProseMirrorDocument?: ProseMirrorNode,
+    alreadyParsedDocument?: JSONContent,
+    sourceTokens?: MarkdownToken[],
   ) {
-    const parsedDocument = persistentDocument(manager.parse(original));
+    const parsedDocument = persistentDocument(alreadyParsedDocument ?? manager.parse(original));
     const originalDocument = persistentDocument(baselineDocument ?? parsedDocument);
     this.originalFingerprint = anchoredFingerprint(originalDocument);
     this.eol = original.includes('\r\n') ? '\r\n' : '\n';
@@ -103,10 +187,15 @@ export class LocalizedMarkdownSession {
     let leading = '';
     const blocks: SourceBlock[] = [];
     let canPatchBlocks = Boolean(baselineDocument);
-    const tokens = manager.instance.lexer(original) as MarkdownToken[];
+    const tokens = sourceTokens ?? (manager.instance.lexer(original) as MarkdownToken[]);
+    let sourceOffset = 0;
 
     for (const token of tokens) {
-      const raw = token.raw ?? '';
+      const normalizedRaw = token.raw ?? '';
+      const exact = consumeExactTokenRaw(original, sourceOffset, normalizedRaw);
+      const raw = exact?.raw ?? normalizedRaw.replace(/\r?\n/g, this.eol);
+      if (exact) sourceOffset = exact.nextOffset;
+      else canPatchBlocks = false;
       if (token.type === 'space' || token.type === 'def') {
         if (blocks.length === 0) leading += raw;
         else {
@@ -127,6 +216,7 @@ export class LocalizedMarkdownSession {
         safeToSerialize: !hasUnownedSourceSyntax(token),
       });
     }
+    if (sourceOffset !== original.length) canPatchBlocks = false;
 
     const parsedNodes = parsedDocument.content ?? [];
     const originalNodes = originalDocument.content ?? [];
@@ -152,6 +242,17 @@ export class LocalizedMarkdownSession {
     this.blocks = blocks;
     this.blocksByAnchor = new Map(blocks.map((block) => [block.anchor, block]));
     this.canPatchBlocks = canPatchBlocks;
+
+    if (baselineProseMirrorDocument) {
+      for (const node of persistentProseMirrorNodes(baselineProseMirrorDocument)) {
+        const anchor = node.attrs[SOURCE_ANCHOR_ATTRIBUTE] as string | null;
+        const block = anchor ? this.blocksByAnchor.get(anchor) : undefined;
+        if (!anchor || !block) continue;
+        this.proseMirrorNodesByAnchor.set(anchor, node);
+        this.fingerprintsByAnchor.set(anchor, block.fingerprint);
+        this.renderedByAnchor.set(anchor, block.content);
+      }
+    }
   }
 
   get preservationMode(): 'localized' | 'exact-only' {
@@ -216,10 +317,131 @@ export class LocalizedMarkdownSession {
     return output;
   }
 
+  /**
+   * Transaction-friendly serialization for the live editor. ProseMirror nodes
+   * are immutable and structurally shared, so an untouched top-level block
+   * keeps the same object identity across transactions. Only changed/new
+   * blocks need JSON conversion, fingerprinting, and Markdown serialization;
+   * unchanged blocks reuse their cached exact source slice.
+   */
+  serializeProseMirror(document: ProseMirrorNode): string {
+    if (!this.canPatchBlocks) {
+      const json = document.toJSON() as JSONContent;
+      this.stats = {
+        visitedBlocks: json.content?.length ?? 0,
+        fingerprintedBlocks: json.content?.length ?? 0,
+        serializedBlocks: 0,
+      };
+      return this.serialize(json);
+    }
+
+    const nodes = persistentProseMirrorNodes(document);
+    const nextNodes = new Map(this.proseMirrorNodesByAnchor);
+    const nextFingerprints = new Map(this.fingerprintsByAnchor);
+    const nextRendered = new Map(this.renderedByAnchor);
+    const stats: LocalizedMarkdownSerializationStats = {
+      visitedBlocks: nodes.length,
+      fingerprintedBlocks: 0,
+      serializedBlocks: 0,
+    };
+
+    let output = this.leading;
+    let previousBlock: SourceBlock | null = null;
+    const emittedDefinitions = new Set<SourceBlock>();
+
+    for (let index = 0; index < nodes.length; index += 1) {
+      const node = nodes[index];
+      const anchorValue = node.attrs[SOURCE_ANCHOR_ATTRIBUTE];
+      const anchor = typeof anchorValue === 'string' && anchorValue ? anchorValue : null;
+      const block = anchor ? this.blocksByAnchor.get(anchor) : undefined;
+
+      const followsOriginalNeighbor =
+        block && previousBlock && block.index === previousBlock.index + 1;
+      if (index > 0 && !followsOriginalNeighbor && !hasBlockSeparator(output, this.eol)) {
+        output += output.endsWith(this.eol) ? this.eol : this.eol + this.eol;
+      }
+
+      let rendered: string;
+      if (anchor && this.proseMirrorNodesByAnchor.get(anchor) === node) {
+        rendered = this.renderedByAnchor.get(anchor) ?? block?.content ?? '';
+      } else {
+        const json = node.toJSON() as JSONContent;
+        const currentFingerprint = fingerprint(json);
+        stats.fingerprintedBlocks += 1;
+
+        if (block?.safeToSerialize === false && currentFingerprint !== block.fingerprint) {
+          this.stats = stats;
+          throw new UnsupportedLocalizedMarkdownEditError();
+        }
+
+        if (block && currentFingerprint === block.fingerprint) {
+          rendered = block.content;
+        } else if (anchor && this.fingerprintsByAnchor.get(anchor) === currentFingerprint) {
+          rendered = this.renderedByAnchor.get(anchor) ?? this.serializedBlock(json);
+        } else {
+          rendered = this.serializedBlock(json);
+          stats.serializedBlocks += 1;
+        }
+
+        if (anchor) {
+          nextNodes.set(anchor, node);
+          nextFingerprints.set(anchor, currentFingerprint);
+          nextRendered.set(anchor, rendered);
+        }
+      }
+
+      output += rendered;
+      if (block) output += block.trailing;
+      if (block?.definitions.length) emittedDefinitions.add(block);
+      previousBlock = block ?? null;
+    }
+
+    const orphanedDefinitions = this.blocks
+      .filter((block) => block.definitions.length > 0 && !emittedDefinitions.has(block))
+      .flatMap((block) => block.definitions);
+    for (const definition of orphanedDefinitions) {
+      if (output && !hasBlockSeparator(output, this.eol)) {
+        output += output.endsWith(this.eol) ? this.eol : this.eol + this.eol;
+      }
+      output += definition.replace(/\r?\n/g, this.eol);
+    }
+
+    if (
+      nodes.length > 0 &&
+      previousBlock &&
+      this.blocks[this.blocks.length - 1]?.anchor === previousBlock.anchor &&
+      previousBlock.trailing &&
+      !output.endsWith(previousBlock.trailing)
+    ) {
+      output += previousBlock.trailing;
+    }
+
+    this.proseMirrorNodesByAnchor = nextNodes;
+    this.fingerprintsByAnchor = nextFingerprints;
+    this.renderedByAnchor = nextRendered;
+    this.stats = stats;
+    return output;
+  }
+
+  get lastSerializationStats(): LocalizedMarkdownSerializationStats {
+    return this.stats;
+  }
+
   private serializedBlock(node: JSONContent): string {
     return this.manager
       .serialize(node)
       .replace(/^(?:\r?\n)+|(?:\r?\n)+$/g, '')
       .replace(/\r?\n/g, this.eol);
   }
+}
+
+const SOURCE_ANCHOR_ATTRIBUTE = 'sourceAnchor';
+
+function persistentProseMirrorNodes(document: ProseMirrorNode): ProseMirrorNode[] {
+  const nodes: ProseMirrorNode[] = [];
+  document.forEach((node) => {
+    if (node.type.name === 'paragraph' && node.content.size === 0) return;
+    nodes.push(node);
+  });
+  return nodes;
 }

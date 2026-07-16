@@ -44,8 +44,11 @@
  *      native shells never let a non-editor URL load in the reused WebView.
  *      Additive — a host that doesn't handle it just drops the message (the tap
  *      is a no-op, exactly the pre-v6 behavior).
+ * - 7: note identity and recovery migration (setNoteId/moveRecoveryDraft).
+ *      The lossless rich editor scopes crash recovery to both the note id and
+ *      exact source baseline, and hosts explicitly migrate it on a real rename.
  */
-export const BRIDGE_VERSION = 6 as const;
+export const BRIDGE_VERSION = 7 as const;
 
 /** Editor color theme. */
 export type EditorTheme = 'light' | 'dark';
@@ -67,6 +70,10 @@ export interface BridgeNote {
  * bundle. Hosts call these via `evaluateJavaScript` / `evaluateJavascript`.
  */
 export interface FutoEditorApi {
+  /** Bind subsequent content/recovery work to this vault-relative note id. */
+  setNoteId(noteId: string): void;
+  /** Move an unsafe recovery draft after the host successfully renames a note. */
+  moveRecoveryDraft(previousNoteId: string, nextNoteId: string): void;
   /** Replace the entire document. A load, not a sync — selection is reset. */
   setContent(markdown: string): void;
   /** Read the current document text. */

@@ -120,6 +120,7 @@ struct NoteEditorView: View {
             }
 
             EditorWebView(
+                noteId: noteId,
                 content: content,
                 theme: theme,
                 autoFocus: autoFocus,
@@ -207,6 +208,8 @@ struct NoteEditorView: View {
                 note: currentItem,
                 currentFolder: splitId(id: noteId).folder,
                 onMoved: { newId in
+                    let previousId = noteId
+                    EditorHost.shared.moveRecoveryDraft(from: previousId, to: newId)
                     noteId = newId
                     titleField = splitId(id: newId).title
                 }
@@ -382,7 +385,9 @@ struct NoteEditorView: View {
         }
 
         let targetId = makeId(folder: parts.folder, title: sanitized)
-        let finalId = await store.rename(oldId: noteId, newId: targetId)
+        let previousId = noteId
+        let finalId = await store.rename(oldId: previousId, newId: targetId)
+        EditorHost.shared.moveRecoveryDraft(from: previousId, to: finalId)
         noteId = finalId
         titleField = splitId(id: finalId).title
     }

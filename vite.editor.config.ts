@@ -41,7 +41,11 @@ export default defineConfig({
   root: '.',
   base: './',
   build: {
-    target: 'ES2020',
+    // The editor entry uses a build-time-selected dynamic import so default
+    // native bundles exclude TipTap while opt-in bundles exclude CodeMirror.
+    // Current native floors (iOS 18 / modern Android System WebView) support
+    // top-level await; ES2022 lets Rollup inline the selected single-file chunk.
+    target: 'ES2022',
     outDir: nativeEditorOutDir,
     sourcemap: false,
     // Inline everything: a single self-contained HTML file is the goal, so

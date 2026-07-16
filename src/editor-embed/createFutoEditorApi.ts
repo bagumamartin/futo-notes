@@ -2,19 +2,22 @@ import { Transaction } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
 import type { BridgeNote, EditorTheme, FutoEditorApi } from '@futo-notes/editor';
 
-import { preloadImages, setLocalImageBaseUrl } from '$features/editor/liveMarkdownTransform';
-import { TOOLBAR_EXEC } from '$features/editor/markdownToolbar';
 import type { SetEditorContentOptions } from '$features/editor/editorContentSync';
 import { setNotesUniverse } from '$features/notes/notes.svelte';
 import type { NotePreview } from '$shared/types/note';
 
 export interface EmbeddedEditorHandle {
   blur: () => void;
+  exec: (commandId: string) => void;
   focus: () => void;
   getContent: () => string;
+  insertImage: (filename: string) => void;
   getView: () => EditorView | null;
   refreshDecorations: () => void;
   setContent: (text: string, options?: SetEditorContentOptions) => void;
+  setImageBaseUrl: (base: string) => void;
+  setRecoveryId: (noteId: string) => void;
+  moveRecoveryDraft: (previousNoteId: string, nextNoteId: string) => void;
   warmScroll: () => { grew: number; steps: number } | null;
 }
 
@@ -60,6 +63,12 @@ export function createFutoEditorApi(options: CreateFutoEditorApiOptions): FutoEd
   const { editor } = options;
 
   return {
+    setNoteId(noteId: string): void {
+      editor.setRecoveryId(noteId);
+    },
+    moveRecoveryDraft(previousNoteId: string, nextNoteId: string): void {
+      editor.moveRecoveryDraft(previousNoteId, nextNoteId);
+    },
     setContent(markdown: string): void {
       if (markdown !== editor.getContent()) options.markExternalChange();
       editor.setContent(markdown, { preserveSelection: false });
@@ -87,30 +96,13 @@ export function createFutoEditorApi(options: CreateFutoEditorApiOptions): FutoEd
       editor.setContent(markdown, EXTERNAL_UPDATE_OPTIONS);
     },
     insertImage(filename: string): void {
-      const view = editor.getView();
-      if (!view) return;
-      const position = view.state.selection.main.head;
-      const insert = `![](${filename})\n`;
-      view.dispatch({
-        changes: { from: position, insert },
-        selection: { anchor: position + insert.length },
-      });
-      view.focus();
-      preloadImages(insert, undefined, () => editor.getView());
+      editor.insertImage(filename);
     },
     setImageBaseUrl(base: string): void {
-      setLocalImageBaseUrl(base);
-      preloadImages(editor.getContent(), undefined, () => editor.getView());
-      editor.refreshDecorations();
+      editor.setImageBaseUrl(base);
     },
     exec(commandId: string): void {
-      const run = TOOLBAR_EXEC[commandId];
-      if (!run) {
-        console.warn(`FutoEditor.exec: unknown command id '${commandId}', ignoring`);
-        return;
-      }
-      const view = editor.getView();
-      if (view) run(view);
+      editor.exec(commandId);
     },
     blur(): void {
       editor.blur();

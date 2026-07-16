@@ -12,6 +12,7 @@ export interface EditorHandle {
   getSelection(): { from: number; to: number } | null;
   setSelection(from: number, to: number): void;
   insertText(text: string): string | undefined;
+  moveRecoveryDraft?(previousNoteId: string, nextNoteId: string): void;
   getEditorElement(): HTMLElement | null;
   getView(): EditorView | null;
   refreshDecorations?(): void;

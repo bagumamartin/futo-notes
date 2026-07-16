@@ -9,12 +9,12 @@ import {
 describe('futoBridge contract', () => {
   it('pins the contract version', () => {
     // Bumping this is a deliberate, breaking change — update all three hosts.
-    expect(BRIDGE_VERSION).toBe(6);
+    expect(BRIDGE_VERSION).toBe(7);
   });
 
   it('ready message carries the version', () => {
     const msg: FutoEditorOutboundMessage = { type: 'ready', version: BRIDGE_VERSION };
-    expect(msg).toEqual({ type: 'ready', version: 6 });
+    expect(msg).toEqual({ type: 'ready', version: 7 });
   });
 
   it('outbound messages are a discriminated union over `type`', () => {
@@ -44,10 +44,12 @@ describe('futoBridge contract', () => {
     ]);
   });
 
-  it('FutoEditorApi surface is the eleven host-callable methods', () => {
+  it('FutoEditorApi surface is the thirteen host-callable methods', () => {
     // A structural stand-in proves the shape compiles; the real impl lives in
     // src/editor-embed/main.ts.
     const api: FutoEditorApi = {
+      setNoteId: () => {},
+      moveRecoveryDraft: () => {},
       setContent: () => {},
       getContent: () => '',
       focus: () => {},
@@ -67,9 +69,11 @@ describe('futoBridge contract', () => {
       'focus',
       'getContent',
       'insertImage',
+      'moveRecoveryDraft',
       'setContent',
       'setImageBaseUrl',
       'setNativeToolbar',
+      'setNoteId',
       'setNotes',
       'setTheme',
     ]);

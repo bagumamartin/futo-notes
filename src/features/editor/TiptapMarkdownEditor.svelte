@@ -4,8 +4,19 @@
   import type { SetEditorContentOptions } from './editorContentSync';
   import { TiptapMarkdownAdapter } from './tiptap/tiptapMarkdownAdapter';
   import { tiptapMarkdownExtensions } from './tiptap/extensions';
-  import { clearRecoveryDraft, loadRecoveryDraft, saveRecoveryDraft } from './tiptap/recoveryDraft';
+  import {
+    clearRecoveryDraftDurably,
+    loadRecoveryDraft,
+    loadRecoveryDraftDurably,
+    moveRecoveryDraftDurably,
+    saveRecoveryDraftDurably,
+    type RecoveryWriteResult,
+    type TiptapRecoveryDraft,
+  } from './tiptap/recoveryDraft';
   import { insertMarkdownPaste } from './tiptap/paste';
+  import { runTiptapToolbarCommand } from './tiptap/toolbar';
+  import { setTiptapImageBaseUrl } from './tiptap/VaultImage';
+  import { postToHost } from '@futo-notes/editor';
   import { getFS, isTauri } from '$lib/platform';
   import {
     extFromMime,
@@ -29,6 +40,8 @@
   type DevelopmentTiptapWindow = typeof window & {
     __tiptapGetEditor?: () => Editor | null;
     __tiptapGetMarkdown?: () => string | undefined;
+    __tiptapGetLoadStats?: () => TiptapMarkdownAdapter['lastLoadStats'] | undefined;
+    __tiptapWaitForRecovery?: () => Promise<RecoveryWriteResult>;
   };
 
   let {
@@ -51,15 +64,19 @@
   let persistenceError = $state('');
   let unsafeDraft = $state(false);
   let recoveredDraft = $state(false);
+  let recoveryStorageError = $state('');
   let sourceMode = $state(false);
   let sourceText = $state('');
   let sourceBaseline = $state('');
+  let sourceLineEnding: '\n' | '\r\n' = '\n';
   let linkEditorOpen = $state(false);
   let linkUrl = $state('');
   let imageEditorOpen = $state(false);
   let imageUrl = $state('');
   let imageAlt = $state('');
   let editorRevision = $state(0);
+  let recoveryLoadGeneration = 0;
+  let pendingRecoveryWrite: Promise<RecoveryWriteResult> = Promise.resolve({ ok: true });
 
   function cursorIsOnList(current: Editor): boolean {
     const selection = current.state.selection.$from;
@@ -97,18 +114,38 @@
     if (!result.ok) {
       persistenceError = result.error.message;
       unsafeDraft = true;
-      saveRecoveryDraft(localStorage, {
+      const draft: TiptapRecoveryDraft = {
         noteId: recoveryId,
         source: result.markdown,
         document: currentAdapter.recoveryDocument,
         plainText: currentAdapter.recoveryText,
         updatedAt: Date.now(),
+      };
+      pendingRecoveryWrite = saveRecoveryDraftDurably(
+        localStorage,
+        globalThis.indexedDB,
+        draft,
+        isTauri ? getFS() : undefined,
+      ).then((writeResult) => {
+        recoveryStorageError = writeResult.ok
+          ? ''
+          : 'This recovery draft could not be stored on this device. Keep the app open and use Markdown source mode to save it.';
+        return writeResult;
       });
       return result.markdown;
     }
 
-    if (unsafeDraft) clearRecoveryDraft(localStorage, recoveryId, recoverySource);
+    if (unsafeDraft) {
+      void clearRecoveryDraftDurably(
+        localStorage,
+        globalThis.indexedDB,
+        recoveryId,
+        recoverySource,
+        isTauri ? getFS() : undefined,
+      );
+    }
     persistenceError = '';
+    recoveryStorageError = '';
     unsafeDraft = false;
     recoveredDraft = false;
     if (notify) {
@@ -186,6 +223,17 @@
     insertStoredImage(current, filename, file.name);
   }
 
+  function sendPastedImageToNativeHost(file: File): void {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') return;
+      const comma = reader.result.indexOf(',');
+      const data = comma >= 0 ? reader.result.slice(comma + 1) : reader.result;
+      postToHost({ type: 'saveImageData', data, ext: extFromMime(file.type) });
+    };
+    reader.readAsDataURL(file);
+  }
+
   function insertStoredImage(current: Editor, filename: string, alt = ''): void {
     current
       .chain()
@@ -206,6 +254,7 @@
     if (markdown === undefined) return;
     sourceText = markdown;
     sourceBaseline = markdown;
+    sourceLineEnding = markdown.includes('\r\n') ? '\r\n' : '\n';
     sourceMode = true;
     linkEditorOpen = false;
     imageEditorOpen = false;
@@ -213,7 +262,8 @@
 
   function handleSourceInput(event: Event): void {
     const value = (event.currentTarget as HTMLTextAreaElement).value;
-    sourceText = sourceBaseline.includes('\r\n') ? value.replace(/\n/g, '\r\n') : value;
+    const normalized = value.replace(/\r\n?/g, '\n');
+    sourceText = sourceLineEnding === '\r\n' ? normalized.replace(/\n/g, '\r\n') : normalized;
     loadedContent = sourceText;
     recordEmittedContent(sourceText);
     onchange?.(sourceText);
@@ -222,7 +272,13 @@
   function useSourceVersion(): void {
     const currentAdapter = adapter;
     if (!currentAdapter) return;
-    clearRecoveryDraft(localStorage, recoveryId, sourceBaseline);
+    void clearRecoveryDraftDurably(
+      localStorage,
+      globalThis.indexedDB,
+      recoveryId,
+      sourceBaseline,
+      isTauri ? getFS() : undefined,
+    );
     sourceMode = false;
     currentAdapter.load(sourceText, true);
     loadedContent = sourceText;
@@ -259,9 +315,17 @@
           const clipboard = event.clipboardData;
           const image = clipboard ? getImageFile(clipboard) : null;
           if (image) {
-            void insertPastedImage(image).catch((error) => {
-              console.error('TipTap image paste failed:', error);
-            });
+            if (nativeShell) {
+              sendPastedImageToNativeHost(image);
+            } else {
+              void insertPastedImage(image).catch((error) => {
+                console.error('TipTap image paste failed:', error);
+              });
+            }
+            return true;
+          }
+          if (clipboard && nativeShell && looksLikeImagePaste(clipboard)) {
+            postToHost({ type: 'pasteClipboardImage' });
             return true;
           }
           if (clipboard && isTauri && looksLikeImagePaste(clipboard)) {
@@ -301,6 +365,8 @@
       const developmentWindow = window as DevelopmentTiptapWindow;
       developmentWindow.__tiptapGetEditor = () => editor;
       developmentWindow.__tiptapGetMarkdown = () => getContent();
+      developmentWindow.__tiptapGetLoadStats = () => adapter?.lastLoadStats;
+      developmentWindow.__tiptapWaitForRecovery = () => pendingRecoveryWrite;
     }
 
     return () => {
@@ -308,6 +374,8 @@
         const developmentWindow = window as DevelopmentTiptapWindow;
         delete developmentWindow.__tiptapGetEditor;
         delete developmentWindow.__tiptapGetMarkdown;
+        delete developmentWindow.__tiptapGetLoadStats;
+        delete developmentWindow.__tiptapWaitForRecovery;
       }
       current.destroy();
       window.removeEventListener('beforeunload', protectUnsafeDraft);
@@ -339,19 +407,52 @@
     persistenceError = '';
     unsafeDraft = false;
     recoveredDraft = false;
+    recoveryStorageError = '';
     sourceMode = false;
+    const loadGeneration = ++recoveryLoadGeneration;
 
     const recovery = loadRecoveryDraft(localStorage, recoveryId, text);
     if (recovery) {
-      adapter.restoreRecoveryDocument(recovery.document);
-      const result = adapter.serialize();
-      if (!result.ok) {
-        persistenceError = result.error.message;
-        unsafeDraft = true;
-        recoveredDraft = true;
-      } else {
-        clearRecoveryDraft(localStorage, recoveryId, text);
+      restoreRecovery(recovery);
+      return;
+    }
+
+    void loadRecoveryDraftDurably(
+      localStorage,
+      globalThis.indexedDB,
+      recoveryId,
+      text,
+      isTauri ? getFS() : undefined,
+    ).then((durableRecovery) => {
+      if (
+        !durableRecovery ||
+        loadGeneration !== recoveryLoadGeneration ||
+        loadedContent !== text ||
+        recoveryId !== durableRecovery.noteId
+      ) {
+        return;
       }
+      restoreRecovery(durableRecovery);
+    });
+  }
+
+  function restoreRecovery(recovery: TiptapRecoveryDraft): void {
+    const currentAdapter = adapter;
+    if (!currentAdapter) return;
+    currentAdapter.restoreRecoveryDocument(recovery.document);
+    const result = currentAdapter.serialize();
+    if (!result.ok) {
+      persistenceError = result.error.message;
+      unsafeDraft = true;
+      recoveredDraft = true;
+    } else {
+      void clearRecoveryDraftDurably(
+        localStorage,
+        globalThis.indexedDB,
+        recovery.noteId,
+        recovery.source,
+        isTauri ? getFS() : undefined,
+      );
     }
   }
 
@@ -369,6 +470,57 @@
 
   export function blur(): void {
     editor?.commands.blur();
+    document.querySelector<HTMLTextAreaElement>('.tiptap-source')?.blur();
+  }
+
+  export function exec(commandId: string): void {
+    const current = editor;
+    if (current) runTiptapToolbarCommand(current, commandId, openLinkEditor);
+  }
+
+  export function insertImage(filename: string): void {
+    const current = editor;
+    if (!current) return;
+    insertStoredImage(current, filename);
+  }
+
+  export function setImageBaseUrl(base: string): void {
+    setTiptapImageBaseUrl(base);
+  }
+
+  export function setRecoveryId(noteId: string): void {
+    recoveryId = noteId;
+  }
+
+  export function moveRecoveryDraft(previousNoteId: string, nextNoteId: string): void {
+    const currentAdapter = adapter;
+    if (
+      !currentAdapter ||
+      !unsafeDraft ||
+      !previousNoteId ||
+      !nextNoteId ||
+      previousNoteId === nextNoteId
+    ) {
+      return;
+    }
+    const source = currentAdapter.safeSource;
+    pendingRecoveryWrite = pendingRecoveryWrite.then(async () => {
+      const result = await moveRecoveryDraftDurably(
+        localStorage,
+        globalThis.indexedDB,
+        previousNoteId,
+        nextNoteId,
+        source,
+        isTauri ? getFS() : undefined,
+      );
+      if (result.ok) {
+        if (recoveryId === previousNoteId) recoveryId = nextNoteId;
+      } else {
+        recoveryStorageError =
+          'This recovery draft could not follow the renamed note. Keep the app open and use Markdown source mode to save it.';
+      }
+      return result;
+    });
   }
 
   export function hasFocus(): boolean {
@@ -434,78 +586,81 @@
 </script>
 
 <div class="tiptap-editor" class:persistence-blocked={Boolean(persistenceError)}>
-  <div
-    class="tiptap-toolbar"
-    role="toolbar"
-    tabindex="0"
-    aria-label="Rich text formatting"
-    onpointerdown={(event) => {
-      if ((event.target as HTMLElement).closest('button')) event.preventDefault();
-    }}
-  >
-    {#if sourceMode}
-      <button type="button" onclick={useSourceVersion}>Use rich editor</button>
-      {#if unsafeDraft && sourceText === sourceBaseline}
-        <button type="button" onclick={returnToRecoveredRichDraft}>Return to recovered draft</button
+  {#if !nativeShell || sourceMode}
+    <div
+      class="tiptap-toolbar"
+      role="toolbar"
+      tabindex="0"
+      aria-label="Rich text formatting"
+      onpointerdown={(event) => {
+        if ((event.target as HTMLElement).closest('button')) event.preventDefault();
+      }}
+    >
+      {#if sourceMode}
+        <button type="button" onclick={useSourceVersion}>Use rich editor</button>
+        {#if unsafeDraft && sourceText === sourceBaseline}
+          <button type="button" onclick={returnToRecoveredRichDraft}
+            >Return to recovered draft</button
+          >
+        {/if}
+      {:else}
+        <button
+          type="button"
+          aria-label="Bold"
+          aria-pressed={isActive('bold')}
+          onclick={() => exec('bold')}><strong>B</strong></button
+        >
+        <button
+          type="button"
+          aria-label="Italic"
+          aria-pressed={isActive('italic')}
+          onclick={() => exec('italic')}><em>I</em></button
+        >
+        <button
+          type="button"
+          aria-label="Strikethrough"
+          aria-pressed={isActive('strike')}
+          onclick={() => exec('strikethrough')}><s>S</s></button
+        >
+        <button
+          type="button"
+          aria-label="Inline code"
+          aria-pressed={isActive('code')}
+          onclick={() => editor?.chain().focus().toggleCode().run()}>&lt;/&gt;</button
+        >
+        <button type="button" aria-label="Link" onclick={() => exec('link')}>Link</button>
+        <button
+          type="button"
+          aria-label="Task list"
+          aria-pressed={isActive('taskList')}
+          onclick={() => editor?.chain().focus().toggleTaskList().run()}>Tasks</button
+        >
+        <button
+          type="button"
+          aria-label="Insert table"
+          onclick={() =>
+            editor?.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()}
+          >Table</button
+        >
+        <button
+          type="button"
+          aria-label="Insert image from file"
+          onclick={() => void insertImageFromFile()}>Image file</button
+        >
+        <button
+          type="button"
+          aria-label="Insert image URL"
+          onclick={() => {
+            imageEditorOpen = !imageEditorOpen;
+            linkEditorOpen = false;
+          }}>Image URL</button
+        >
+        <button type="button" aria-label="Edit Markdown source" onclick={enterSourceMode}
+          >Markdown</button
         >
       {/if}
-    {:else}
-      <button
-        type="button"
-        aria-label="Bold"
-        aria-pressed={isActive('bold')}
-        onclick={() => editor?.chain().focus().toggleBold().run()}><strong>B</strong></button
-      >
-      <button
-        type="button"
-        aria-label="Italic"
-        aria-pressed={isActive('italic')}
-        onclick={() => editor?.chain().focus().toggleItalic().run()}><em>I</em></button
-      >
-      <button
-        type="button"
-        aria-label="Strikethrough"
-        aria-pressed={isActive('strike')}
-        onclick={() => editor?.chain().focus().toggleStrike().run()}><s>S</s></button
-      >
-      <button
-        type="button"
-        aria-label="Inline code"
-        aria-pressed={isActive('code')}
-        onclick={() => editor?.chain().focus().toggleCode().run()}>&lt;/&gt;</button
-      >
-      <button type="button" aria-label="Link" onclick={openLinkEditor}>Link</button>
-      <button
-        type="button"
-        aria-label="Task list"
-        aria-pressed={isActive('taskList')}
-        onclick={() => editor?.chain().focus().toggleTaskList().run()}>Tasks</button
-      >
-      <button
-        type="button"
-        aria-label="Insert table"
-        onclick={() =>
-          editor?.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()}
-        >Table</button
-      >
-      <button
-        type="button"
-        aria-label="Insert image from file"
-        onclick={() => void insertImageFromFile()}>Image file</button
-      >
-      <button
-        type="button"
-        aria-label="Insert image URL"
-        onclick={() => {
-          imageEditorOpen = !imageEditorOpen;
-          linkEditorOpen = false;
-        }}>Image URL</button
-      >
-      <button type="button" aria-label="Edit Markdown source" onclick={enterSourceMode}
-        >Markdown</button
-      >
-    {/if}
-  </div>
+    </div>
+  {/if}
 
   {#if linkEditorOpen && !sourceMode}
     <form
@@ -543,13 +698,15 @@
     </form>
   {/if}
 
-  {#if persistenceError}
+  {#if persistenceError || recoveryStorageError}
     <div class="persistence-error" role="alert">
-      {#if recoveredDraft}
-        Recovered an unsaved rich-text draft. It remains stored on this Mac until you undo it or
+      {#if recoveryStorageError}
+        {recoveryStorageError}
+      {:else if recoveredDraft}
+        Recovered an unsaved rich-text draft. It remains stored on this device until you undo it or
         choose a source version.
       {:else}
-        {persistenceError}. This draft is stored on this Mac and will be restored if you leave or
+        {persistenceError}. This draft is stored on this device and will be restored if you leave or
         close the app.
       {/if}
       <button type="button" onclick={enterSourceMode}>Edit Markdown source</button>

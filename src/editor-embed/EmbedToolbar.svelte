@@ -1,7 +1,5 @@
 <script lang="ts">
   import { TOOLBAR_GROUPS, TOOLBAR_DISMISS, type ToolbarItem } from '@futo-notes/editor';
-  import { TOOLBAR_EXEC } from '$features/editor/markdownToolbar';
-  import type { EditorView } from '@codemirror/view';
   import type { Component } from 'svelte';
   import {
     Bold,
@@ -38,12 +36,12 @@
   };
 
   interface Props {
-    getView: () => EditorView | null;
+    onexec: (commandId: string) => void;
     onpickimage: (source: 'camera' | 'library') => void;
     ondismiss: () => void;
   }
 
-  let { getView, onpickimage, ondismiss }: Props = $props();
+  let { onexec, onpickimage, ondismiss }: Props = $props();
 
   function icon(item: ToolbarItem): Component {
     const c = ICONS[item.lucide];
@@ -60,8 +58,7 @@
     } else if (action.kind === 'pickImage') {
       onpickimage(action.source);
     } else {
-      const view = getView();
-      if (view) TOOLBAR_EXEC[item.id]?.(view);
+      onexec(item.id);
     }
   }
 

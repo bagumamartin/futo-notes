@@ -101,6 +101,33 @@
        * and unlike 100dvh it isn't zeroed by Android WebView. */
       min-height: 100% !important;
     }
+
+    /* Lossless TipTap rollout: the same fixed-height WebView contract as CM6,
+     * but TipTap's ProseMirror surface is its own scroll container. The native
+     * keyboard toolbar is outside the WebView, so leave enough bottom room for
+     * the last paragraph to clear the IME. */
+    .tiptap-editor {
+      height: 100% !important;
+      overflow: hidden;
+    }
+
+    .tiptap-editor > div:has(> .tiptap) {
+      height: 100%;
+      overflow: hidden;
+    }
+
+    .tiptap-editor .tiptap {
+      height: 100%;
+      min-height: 100%;
+      overflow-y: auto;
+      box-sizing: border-box;
+      padding:
+        14px calc(var(--futo-edit-pad-x) + env(safe-area-inset-right))
+        var(--futo-edit-pad-bottom)
+        calc(var(--futo-edit-pad-x) + env(safe-area-inset-left));
+      -webkit-overflow-scrolling: touch;
+      overscroll-behavior: contain;
+    }
   </style>
 </head>
 <body>

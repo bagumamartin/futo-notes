@@ -1,29 +1,36 @@
 # Editor — Spec
 
-The shipping editor is a shared CodeMirror 6 WebView — the **same `editor.html`
+The default editor is a shared CodeMirror 6 WebView — the **same `editor.html`
 / `packages/editor` bytes on all platforms**. It renders Obsidian-style live
 preview. Fine-grained decoration/cursor cases live in `markdown-spec/cases/`;
-this file states the behaviors a human cares about. Desktop development builds
-also have the explicitly enabled TipTap experiment described below.
+this file states the behaviors a human cares about. Development builds on all
+three platforms also support the explicitly enabled TipTap experiment described
+below.
 
-## TipTap rich-text experiment _(desktop)_
+## TipTap rich-text experiment
 
-- Setting `VITE_TIPTAP_EDITOR=true` replaces only the desktop note-body editor;
-  native iOS/Android and normal builds continue using the shared CM6 editor.
-  Normal builds tree-shake the experiment; opt-in builds lazy-load its editor
-  and TipTap vendor chunks without adding them to the initial app bundle. →
-  `NoteWorkspace.svelte`, `vite.config.ts`
+- Setting `VITE_TIPTAP_EDITOR=true` replaces the desktop note-body editor and,
+  when supplied to `just ios-native` / `just android-native`, builds the same
+  TipTap editor into the native `editor.html`. Normal desktop and native builds
+  continue using CM6 and exclude TipTap; opt-in desktop builds lazy-load its
+  editor/vendor chunks, while opt-in native builds produce one self-contained
+  TipTap HTML file. The native opt-in bundle is about 1.2 MB / 514 KB gzip as of
+  2026-07-16. → `NoteWorkspace.svelte`, `editor-embed/main.ts`,
+  `vite.config.ts`, `vite.editor.config.ts`
 - TipTap owns the semantic document, selection, keyboard input, IME, history,
   lists, and tables; no cursor position is projected into a Markdown source
   offset. → `TiptapMarkdownEditor.svelte`
 - Opening, focusing, blurring, flushing, or undoing back to the loaded document
   preserves the original Markdown byte-for-byte; an edit serializes only its
   changed top-level block while unchanged blocks reuse their original source
-  slices. Stable in-memory source anchors, carried by ProseMirror transactions
+  slices, including the original LF/CRLF convention. Stable in-memory source anchors, carried by ProseMirror transactions
   but never written into Markdown or copied HTML, identify duplicate, moved,
   split, pasted, and deleted blocks without content matching. Regression-guarded
   across the 268-case Markdown corpus, a 2,000-block stress note, and duplicate
-  delete/reorder cases; verified on macOS 2026-07-16. →
+  delete/reorder cases. Live serialization uses immutable ProseMirror block
+  identity so a tail edit fingerprints and serializes only the changed block;
+  opening lexes Markdown once and shares that token stream with the exact-source
+  sidecar. Verified on macOS 2026-07-16. →
   `tiptap/sourceAnchors.ts`, `tiptap/localizedMarkdown.ts`
 - Wikilinks are semantic inline nodes. Full, collapsed, and shortcut
   reference links retain their original reference form, and reference
@@ -33,9 +40,15 @@ also have the explicitly enabled TipTap experiment described below.
   `tiptap/MarkdownLink.ts`, `tiptapMarkdownAdapter.test.ts`
 - If a changed block contains syntax the TipTap model does not safely own
   (currently HTML and footnote-like syntax), saving fails closed and the stored
-  note remains untouched. The semantic draft is persisted locally and restored
-  after note navigation or app close; a first-class source mode edits the exact
-  Markdown and provides the escape hatch back to the rich editor. →
+  note remains untouched. The semantic draft is persisted synchronously in
+  WebView storage, falls back to IndexedDB on quota exhaustion, and on Tauri is
+  also written below the app-data boundary so a full process kill cannot erase
+  it. Recovery follows explicit note renames and moves without being reassigned
+  during ordinary navigation, is scoped to the exact source baseline, and
+  restores after navigation, renderer reload, or process restart; a first-class
+  source mode edits the exact Markdown and provides the escape hatch back to the
+  rich editor. Regression-guarded for quota exhaustion, rename, cleanup, browser
+  reload, and full Tauri kill/relaunch; verified 2026-07-16. →
   `tiptap/recoveryDraft.ts`, `TiptapMarkdownEditor.svelte`
 - The rich editor toolbar owns inline link creation/removal, bold/italic/
   strike/code, task lists, table insertion and row/column actions, image-file
@@ -54,6 +67,28 @@ also have the explicitly enabled TipTap experiment described below.
   during sync, clean watcher adoption, and dirty-draft protection; verified on
   macOS 2026-07-16. → `tests/cross-platform-sync.mjs`,
   `tests/lib/tauri-test-client.mjs`
+- The native shells keep their platform keyboard toolbars: iOS uses the
+  `inputAccessoryView` toolbar and Android uses the IME-docked Compose toolbar.
+  Every formatting tap crosses bridge v7 and runs a TipTap semantic command;
+  it never types Markdown markers into the document. Native keyboard dismissal
+  blurs TipTap and removes the toolbar/IME, image picker insertion is semantic,
+  and pasted image bytes use the existing native save-image bridge. Verified on
+  an iOS simulator and Android emulator 2026-07-16. →
+  `tiptap/toolbar.ts`, `editor-embed/createFutoEditorApi.ts`,
+  `EditorWebView.swift`, `EditorWebView.kt`, `tiptap-native-embed.spec.ts`
+- The manual large-note release harness measures initial opening, a tail
+  keystroke, 64 KB Markdown paste, undo, and save at 1/5/10 MB while asserting
+  unchanged source stays exact. After single-pass parsing, Chromium measurements
+  on 2026-07-16 were: 1 MB open 0.45 s; 5 MB open 5.8 s; 10 MB open 21.1 s.
+  Tail input remained 4–24 ms, paste 69–87 ms, undo 6–27 ms, and save flush
+  below 6 ms. → `tiptap-large-note-performance.spec.ts`
+
+> **Gap:** the TipTap opt-in editor's initial Markdown parse is still too slow
+> for a default release on very large notes: the adversarial 10 MB fixture takes
+> about 21 seconds to open (5 MB about 6 seconds), even though typing and saving
+> are responsive once mounted. The rollout must remain opt-in until large-note
+> opening has a product decision (faster parser, worker/progressive load, or an
+> explicit source-mode threshold). → `tiptap-large-note-performance.spec.ts`
 
 ## Theming
 
