@@ -44,6 +44,10 @@ also have the explicitly enabled TipTap experiment described below.
   vault image and includes the desktop native-clipboard fallback when WebKit
   hides the image file. → `TiptapMarkdownEditor.svelte`,
   `tiptap/VaultImage.ts`, `imageClipboard.ts`
+- TipTap task checkboxes are 18 px square and vertically centered on the first
+  text line; paragraph margins must not push task text below its checkbox.
+  Verified in the macOS app 2026-07-16. →
+  `tiptap-desktop-roundtrip.spec.ts` “task checkboxes are full-size”
 - The opt-in editor uses the same note session, save queue, sync coordinator,
   and filesystem watcher as CM6. The two-client real Tauri sync matrix passes
   all 30 scenarios with the flag enabled, including active-note reload, edit

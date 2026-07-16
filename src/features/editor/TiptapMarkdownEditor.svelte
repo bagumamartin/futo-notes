@@ -770,9 +770,41 @@
     padding-left: 0;
   }
 
-  :global(.tiptap-editor .tiptap ul[data-type='taskList'] li) {
+  :global(.tiptap-editor .tiptap ul[data-type='taskList'] > li) {
     display: flex;
-    gap: 8px;
+    align-items: flex-start;
+    gap: 10px;
+    margin: 0.65em 0;
+  }
+
+  :global(.tiptap-editor .tiptap ul[data-type='taskList'] > li > label) {
+    display: flex;
+    flex: 0 0 auto;
+    align-items: center;
+    justify-content: center;
+    height: 1.55em;
+    user-select: none;
+  }
+
+  :global(.tiptap-editor .tiptap ul[data-type='taskList'] > li > label input[type='checkbox']) {
+    width: 18px;
+    height: 18px;
+    margin: 0;
+    accent-color: var(--color-primary);
+    cursor: pointer;
+  }
+
+  :global(.tiptap-editor .tiptap ul[data-type='taskList'] > li > div) {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  :global(.tiptap-editor .tiptap ul[data-type='taskList'] > li > div > p:first-child) {
+    margin-top: 0;
+  }
+
+  :global(.tiptap-editor .tiptap ul[data-type='taskList'] > li > div > p:last-child) {
+    margin-bottom: 0;
   }
 
   :global(.tiptap-editor .tiptap img) {

@@ -321,6 +321,32 @@ test.describe('TipTap desktop Markdown persistence boundary', () => {
     await expect(page.getByRole('toolbar', { name: 'Table actions' })).toBeVisible();
   });
 
+  test('task checkboxes are full-size and centered on the first text line', async ({ page }) => {
+    await openStoredNote(page, 'task checkbox geometry', '- [ ] do a this\n- [ ] not a that\n');
+
+    const geometry = await page
+      .locator('.tiptap li[data-checked]')
+      .first()
+      .evaluate((item) => {
+        const checkbox = item.querySelector<HTMLInputElement>('input[type="checkbox"]');
+        const paragraph = item.querySelector('p');
+        if (!checkbox || !paragraph) throw new Error('Task row is incomplete');
+        const box = checkbox.getBoundingClientRect();
+        const text = paragraph.getBoundingClientRect();
+        const lineHeight = Number.parseFloat(getComputedStyle(paragraph).lineHeight);
+        return {
+          width: box.width,
+          height: box.height,
+          checkboxCenter: box.top + box.height / 2,
+          firstLineCenter: text.top + lineHeight / 2,
+        };
+      });
+
+    expect(geometry.width).toBeGreaterThanOrEqual(18);
+    expect(geometry.height).toBeGreaterThanOrEqual(18);
+    expect(Math.abs(geometry.checkboxCenter - geometry.firstLineCenter)).toBeLessThanOrEqual(1.5);
+  });
+
   test('pasting Markdown creates semantic nodes without exposing its syntax', async ({ page }) => {
     await openStoredNote(page, 'markdown paste', 'Paste here: \n');
     await placeCaret(page, 'Paste here: ', 'Paste here: '.length);
