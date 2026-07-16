@@ -1,16 +1,19 @@
 <script lang="ts">
-  import MarkdownEditor from '$features/editor/MarkdownEditor.svelte';
+  import CodeMirrorMarkdownEditor from '$features/editor/MarkdownEditor.svelte';
+  import TiptapMarkdownEditor from '$features/editor/TiptapMarkdownEditor.svelte';
+  import type { EditorHandle } from '$features/editor/editorHandle';
   import NoteTagBar from '$features/editor/NoteTagBar.svelte';
   import ForYouPage from '$features/notes/ForYouPage.svelte';
   import type { NoteSession } from '$features/notes/noteSession.svelte';
   import type { NotePreview } from '$shared/types/note';
+  import { isDesktop } from '$lib/platform';
 
   interface Props {
     noteId: string | null;
     notes: NotePreview[];
     session: NoteSession;
     editorFocused: boolean;
-    editor?: ReturnType<typeof MarkdownEditor> | null;
+    editor?: EditorHandle | null;
     noteBody?: HTMLElement | undefined;
     titleTextarea?: HTMLTextAreaElement | undefined;
     oneditorfocuschange: (focused: boolean) => void;
@@ -33,15 +36,19 @@
     onnavigate,
   }: Props = $props();
 
+  const useTiptap =
+    import.meta.env.VITE_TIPTAP_EDITOR === 'true' && (isDesktop || import.meta.env.DEV);
+  const EditorComponent = useTiptap ? TiptapMarkdownEditor : CodeMirrorMarkdownEditor;
+
   function handleBodyClick(event: MouseEvent): void {
     if (!editor) return;
     const target = event.target as HTMLElement;
-    if (target.closest('.cm-editor')) return;
+    if (target.closest('.cm-editor, .tiptap-editor')) return;
     if (target.closest('.note-title-row, .note-tag-bar, a, button, input, textarea, select')) {
       return;
     }
 
-    const editorRect = editor.getView()?.dom.getBoundingClientRect();
+    const editorRect = editor.getEditorElement()?.getBoundingClientRect();
     if (editorRect && event.clientY > editorRect.bottom) editor.placeCaretAtEnd();
     editor.focus();
   }
@@ -76,9 +83,9 @@
         </div>
       {/if}
     </div>
-    <NoteTagBar content={session.content} getEditorView={() => editor?.getView() ?? null} {notes} />
+    <NoteTagBar content={session.content} onchange={session.debouncedSave} {notes} />
     <div class="editor-container">
-      <MarkdownEditor
+      <EditorComponent
         bind:this={editor}
         content={session.content}
         onchange={session.debouncedSave}

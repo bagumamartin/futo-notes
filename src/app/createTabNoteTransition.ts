@@ -1,8 +1,8 @@
-import type MarkdownEditor from '$features/editor/MarkdownEditor.svelte';
+import type { EditorHandle } from '$features/editor/editorHandle';
 import { tabsStore } from '$features/tabs/tabsStore.svelte';
 
 interface TabNoteTransitionOptions {
-  getEditor: () => ReturnType<typeof MarkdownEditor> | null;
+  getEditor: () => EditorHandle | null;
   getNoteBody: () => HTMLElement | undefined;
   getCurrentNoteId: () => string | null;
   loadNote: (id: string | null) => Promise<void>;

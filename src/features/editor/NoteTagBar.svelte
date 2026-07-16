@@ -1,16 +1,15 @@
 <script lang="ts">
-  import type { EditorView } from '@codemirror/view';
   import { extractHeaderTagBlock, isValidTagName, normalizeTagName } from '$lib/rules';
   import { getAllTagNames } from '$features/tags/noteTags';
   import type { NotePreview } from '$shared/types/note';
 
   interface Props {
     content: string;
-    getEditorView: () => EditorView | null;
+    onchange: (content: string) => void;
     notes: NotePreview[];
   }
 
-  let { content, getEditorView, notes }: Props = $props();
+  let { content, onchange, notes }: Props = $props();
 
   let adding = $state(false);
   let inputValue = $state('');
@@ -63,11 +62,8 @@
       return;
     }
 
-    const view = getEditorView();
-    if (!view) return;
-
     const tagText = `#${name}`;
-    const doc = view.state.doc.toString();
+    const doc = content;
     const { tags: existingTags, endOffset } = extractHeaderTagBlock(doc);
 
     let insert: string;
@@ -92,18 +88,13 @@
       pos = lastTagLineEnd;
     }
 
-    view.dispatch({
-      changes: { from: pos, to: pos, insert },
-    });
+    onchange(doc.slice(0, pos) + insert + doc.slice(pos));
 
     cancelAdding();
   }
 
   function removeTag(tag: string) {
-    const view = getEditorView();
-    if (!view) return;
-
-    const doc = view.state.doc.toString();
+    const doc = content;
     const { endOffset } = extractHeaderTagBlock(doc);
     const headerText = doc.slice(0, endOffset);
 
@@ -133,9 +124,7 @@
     );
 
     if (!hasTagsLeft) {
-      view.dispatch({
-        changes: { from: 0, to: endOffset },
-      });
+      onchange(doc.slice(endOffset));
     } else {
       let from = removeFrom;
       let to = removeTo;
@@ -145,9 +134,7 @@
       } else if (from > 0 && doc[from] === ' ') {
       }
 
-      view.dispatch({
-        changes: { from, to },
-      });
+      onchange(doc.slice(0, from) + doc.slice(to));
     }
   }
 

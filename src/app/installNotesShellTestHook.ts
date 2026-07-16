@@ -1,5 +1,3 @@
-import type { EditorView } from '@codemirror/view';
-
 import type { SyncSummary } from '$features/sync/syncServiceE2ee';
 
 interface NotesShellTestState {
@@ -20,7 +18,7 @@ interface NotesShellTestHookOptions {
   }) => Promise<void>;
   seedOpenNote: (id: string, body: string) => void;
   flushSave: () => Promise<void>;
-  getEditorView: () => EditorView | null;
+  typeInEditor: (text: string) => string | undefined;
   focusEditor: () => void;
   getState: () => NotesShellTestState;
 }
@@ -48,23 +46,10 @@ export function installNotesShellTestHook(options: NotesShellTestHookOptions): (
       queueMicrotask(options.focusEditor);
     },
     flushSave: options.flushSave,
-    typeInEditor: (text) => typeInEditor(options.getEditorView(), text),
+    typeInEditor: (text) => options.typeInEditor(text) ?? '',
     getState: options.getState,
   };
   return () => {
     delete testWindow.__notesShellTest;
   };
-}
-
-function typeInEditor(view: EditorView | null, text: string): string {
-  if (!view) throw new Error('editor view not ready');
-  view.focus();
-  const { main } = view.state.selection;
-  view.dispatch({
-    changes: { from: main.from, to: main.to, insert: text },
-    selection: { anchor: main.from + text.length },
-    scrollIntoView: true,
-    userEvent: 'input.type',
-  });
-  return view.state.doc.toString();
 }

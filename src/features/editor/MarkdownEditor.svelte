@@ -209,6 +209,10 @@
     return view;
   }
 
+  export function getEditorElement(): HTMLElement | null {
+    return view?.dom ?? null;
+  }
+
   export function warmScroll(): { grew: number; steps: number } | null {
     return scrollAnchoring?.warmNow() ?? null;
   }
@@ -227,6 +231,18 @@
     view.dispatch({
       selection: { anchor: clampedFrom, head: clampedTo },
     });
+  }
+
+  export function insertText(text: string): string | undefined {
+    if (!view) return undefined;
+    const { main } = view.state.selection;
+    view.dispatch({
+      changes: { from: main.from, to: main.to, insert: text },
+      selection: { anchor: main.from + text.length },
+      scrollIntoView: true,
+      userEvent: 'input.type',
+    });
+    return view.state.doc.toString();
   }
 </script>
 

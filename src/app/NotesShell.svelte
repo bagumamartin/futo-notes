@@ -1,6 +1,6 @@
 <script lang="ts">
   import { hasFileSystem, isDesktop, isTauri } from '$lib/platform';
-  import MarkdownEditor from '$features/editor/MarkdownEditor.svelte';
+  import type { EditorHandle } from '$features/editor/editorHandle';
   import type SettingsScreenComponent from '$features/settings/SettingsScreen.svelte';
   import type SearchPopupComponent from '$features/search/SearchPopup.svelte';
   let SettingsScreen: typeof SettingsScreenComponent | null = $state(null);
@@ -50,7 +50,7 @@
     editor?.refreshDecorations?.();
   });
 
-  let editor: ReturnType<typeof MarkdownEditor> | null = $state(null);
+  let editor: EditorHandle | null = $state(null);
   let graphPanel: ReturnType<typeof GraphSidebarPanel> | null = $state(null);
   let editorFocused = $state(false);
   let drawer: HTMLElement | undefined = $state(undefined);
@@ -242,7 +242,7 @@
   function handleNoteBodyFocusIn(event: FocusEvent): void {
     keyboard.refresh();
     const target = event.target as HTMLElement | null;
-    if (target?.closest('.cm-editor') && noteId) {
+    if (target?.closest('.cm-editor, .tiptap-editor') && noteId) {
       editorFocused = true;
     }
   }
@@ -323,7 +323,7 @@
       handleFileChange: sync.handleFileChange,
       seedOpenNote: session.seedOpenNote,
       flushSave: session.flushSave,
-      getEditorView: () => editor?.getView() ?? null,
+      typeInEditor: (text) => editor?.insertText(text),
       focusEditor: () => editor?.focus(),
       getState: () => ({
         originalId: session.originalId,

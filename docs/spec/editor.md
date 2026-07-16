@@ -1,9 +1,36 @@
 # Editor — Spec
 
-The editor is a shared CodeMirror 6 WebView — the **same `editor.html` /
-`packages/editor` bytes on all platforms**. It renders Obsidian-style live
+The shipping editor is a shared CodeMirror 6 WebView — the **same `editor.html`
+/ `packages/editor` bytes on all platforms**. It renders Obsidian-style live
 preview. Fine-grained decoration/cursor cases live in `markdown-spec/cases/`;
-this file states the behaviors a human cares about.
+this file states the behaviors a human cares about. Desktop development builds
+also have the explicitly enabled TipTap experiment described below.
+
+## TipTap rich-text experiment _(desktop)_
+
+- Setting `VITE_TIPTAP_EDITOR=true` replaces only the desktop note-body editor;
+  native iOS/Android and normal builds continue using the shared CM6 editor. →
+  `NoteWorkspace.svelte`
+- TipTap owns the semantic document, selection, keyboard input, IME, history,
+  lists, and tables; no cursor position is projected into a Markdown source
+  offset. → `TiptapMarkdownEditor.svelte`
+- Opening, focusing, blurring, flushing, or undoing back to the loaded document
+  preserves the original Markdown byte-for-byte; an edit serializes only its
+  changed top-level block while unchanged blocks reuse their original source
+  slices. Regression-guarded across the 268-case Markdown corpus and the real
+  Tauri note-store path; verified on macOS 2026-07-16. →
+  `tiptap/localizedMarkdown.ts`, `tiptap-desktop-roundtrip.spec.ts`
+- If a changed block contains syntax the TipTap model does not safely own
+  (currently including FUTO wikilinks), saving fails closed: the stored
+  Markdown remains untouched and the editor shows an inline error until the
+  unsafe edit is undone. Editing a different block preserves that syntax
+  exactly. → `TiptapMarkdownEditor.svelte`,
+  `tiptap-desktop-roundtrip.spec.ts`
+  > **Gap (desktop TipTap experiment):** editing text in the same block as a
+  > `[[wikilink]]`, or editing any document whose source map contains
+  > reference-style links or an empty link, cannot yet be saved. Expected-failure
+  > coverage names all five forms in `localizedMarkdown.test.ts` and exercises
+  > the real note boundary in `tiptap-desktop-roundtrip.spec.ts`.
 
 ## Theming
 
@@ -67,13 +94,13 @@ this file states the behaviors a human cares about.
   those markers so copy/delete carry valid markdown; the pointer-selection
   listeners are disabled whenever `nativeShell` identifies the native embed.
   Verified on Android and iOS devices 2026-07-10.
-  → MarkdownEditor.svelte (pointer-selection gate) *(native shells / desktop snap)*
+  → MarkdownEditor.svelte (pointer-selection gate) _(native shells / desktop snap)_
 
 ## Markdown elements (rendered / decorated)
 
 - Headings h1–h6, with inline emphasis / code / wikilinks inside.
 - Emphasis: bold, italic, bold-italic, strikethrough — `*` and `_` markers.
-- Code: inline (single and double backtick) and fenced (``` ``` ``` or `~~~`,
+- Code: inline (single and double backtick) and fenced (` ` ``` or `~~~`,
   with optional language).
 - Links: `[text](url)`, autolinks `<url>`, and bare GFM URLs.
 - Blockquotes including nested; the `>` marker is dimmed when the cursor is on
@@ -201,7 +228,7 @@ native shells edit tags as text in the body, which is not a gap.
   notes.svelte.ts `rewriteWikilinksForRename`
 - The relink rules also live in the shared Rust crate
   (futo-notes-model `wikilinks::{resolve_wikilink, shortest_unique_suffix,
-  rewrite_wikilinks}` + `relink_note_references`), conformance-locked
+rewrite_wikilinks}` + `relink_note_references`), conformance-locked
   bit-for-bit against wikilinks.ts (tests/conformance/wikilinks.json). The
   native shells call `NoteStore.relink(old_id, new_id)` after every rename
   and move, so a rename on a native device rewrites backlinks vault-wide
@@ -257,7 +284,7 @@ native shells edit tags as text in the body, which is not a gap.
   dead-end as the wikilink `touchend` note above). → editorUX/slashMenu.ts
   _(desktop)_
 
-## Markdown toolbar *(native shells / editor-embed fallback)*
+## Markdown toolbar _(native shells / editor-embed fallback)_
 
 The shipping toolbar surface belongs to the native shells. The Tauri desktop
 shell never switches to a mobile layout or renders a mobile toolbar based on
@@ -456,7 +483,7 @@ EditorWebView.swift, EditorWebView.kt
   note still holds the content the editor last saw, so content a live pull
   adopted since the editor's last read is never clobbered by a stale flush.
   (Check-then-atomic-write, so a narrow single-process syscall window remains —
-  accepted; not a true compare-and-swap.) *(iOS, Android)* →
+  accepted; not a true compare-and-swap.) _(iOS, Android)_ →
   `futo_notes_model::write_note_if_unchanged` via FFI `write_if_unchanged`;
   `NotesStore.flushAsync`. iOS additionally makes the flush **never drop** a dirty
   draft when the write is skipped: if the note was **deleted** under the editor it
@@ -485,7 +512,7 @@ EditorWebView.swift, EditorWebView.kt
   current the instant before a background flush reads it) and reactively via
   `.onChange` for the clear-on-save / clear-on-adopt transitions — SwiftUI
   `@State` can't be pulled from an escaping closure the way Compose snapshot state
-  can. *(iOS, Android)* → NoteEditorScreen.kt / NoteEditorView.swift →
+  can. _(iOS, Android)_ → NoteEditorScreen.kt / NoteEditorView.swift →
   `NotesStore.setDraftProvider`/`publishDraft` + `claimDraftOwnership`. Verified
   on iOS 2026-07-13 (sim: edit → immediate background before the debounce
   persisted; rename with a pending body edit preserved the edit under the new id
