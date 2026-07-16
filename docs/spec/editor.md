@@ -9,28 +9,47 @@ also have the explicitly enabled TipTap experiment described below.
 ## TipTap rich-text experiment _(desktop)_
 
 - Setting `VITE_TIPTAP_EDITOR=true` replaces only the desktop note-body editor;
-  native iOS/Android and normal builds continue using the shared CM6 editor. →
-  `NoteWorkspace.svelte`
+  native iOS/Android and normal builds continue using the shared CM6 editor.
+  Normal builds tree-shake the experiment; opt-in builds lazy-load its editor
+  and TipTap vendor chunks without adding them to the initial app bundle. →
+  `NoteWorkspace.svelte`, `vite.config.ts`
 - TipTap owns the semantic document, selection, keyboard input, IME, history,
   lists, and tables; no cursor position is projected into a Markdown source
   offset. → `TiptapMarkdownEditor.svelte`
 - Opening, focusing, blurring, flushing, or undoing back to the loaded document
   preserves the original Markdown byte-for-byte; an edit serializes only its
   changed top-level block while unchanged blocks reuse their original source
-  slices. Regression-guarded across the 268-case Markdown corpus and the real
-  Tauri note-store path; verified on macOS 2026-07-16. →
-  `tiptap/localizedMarkdown.ts`, `tiptap-desktop-roundtrip.spec.ts`
+  slices. Stable in-memory source anchors, carried by ProseMirror transactions
+  but never written into Markdown or copied HTML, identify duplicate, moved,
+  split, pasted, and deleted blocks without content matching. Regression-guarded
+  across the 268-case Markdown corpus, a 2,000-block stress note, and duplicate
+  delete/reorder cases; verified on macOS 2026-07-16. →
+  `tiptap/sourceAnchors.ts`, `tiptap/localizedMarkdown.ts`
+- Wikilinks are semantic inline nodes. Full, collapsed, and shortcut
+  reference links retain their original reference form, and reference
+  definitions retain their exact source bytes even when nearby text changes
+  or the original referring paragraph is deleted. Empty links remain semantic
+  inline nodes rather than disappearing. → `tiptap/Wikilink.ts`,
+  `tiptap/MarkdownLink.ts`, `tiptapMarkdownAdapter.test.ts`
 - If a changed block contains syntax the TipTap model does not safely own
-  (currently including FUTO wikilinks), saving fails closed: the stored
-  Markdown remains untouched and the editor shows an inline error until the
-  unsafe edit is undone. Editing a different block preserves that syntax
-  exactly. → `TiptapMarkdownEditor.svelte`,
-  `tiptap-desktop-roundtrip.spec.ts`
-  > **Gap (desktop TipTap experiment):** editing text in the same block as a
-  > `[[wikilink]]`, or editing any document whose source map contains
-  > reference-style links or an empty link, cannot yet be saved. Expected-failure
-  > coverage names all five forms in `localizedMarkdown.test.ts` and exercises
-  > the real note boundary in `tiptap-desktop-roundtrip.spec.ts`.
+  (currently HTML and footnote-like syntax), saving fails closed and the stored
+  note remains untouched. The semantic draft is persisted locally and restored
+  after note navigation or app close; a first-class source mode edits the exact
+  Markdown and provides the escape hatch back to the rich editor. →
+  `tiptap/recoveryDraft.ts`, `TiptapMarkdownEditor.svelte`
+- The rich editor toolbar owns inline link creation/removal, bold/italic/
+  strike/code, task lists, table insertion and row/column actions, image-file
+  and image-URL insertion, and source mode. Task checkboxes and table cells edit
+  in place. Markdown paste creates semantic rich nodes; image paste saves a
+  vault image and includes the desktop native-clipboard fallback when WebKit
+  hides the image file. → `TiptapMarkdownEditor.svelte`,
+  `tiptap/VaultImage.ts`, `imageClipboard.ts`
+- The opt-in editor uses the same note session, save queue, sync coordinator,
+  and filesystem watcher as CM6. The two-client real Tauri sync matrix passes
+  all 30 scenarios with the flag enabled, including active-note reload, edit
+  during sync, clean watcher adoption, and dirty-draft protection; verified on
+  macOS 2026-07-16. → `tests/cross-platform-sync.mjs`,
+  `tests/lib/tauri-test-client.mjs`
 
 ## Theming
 

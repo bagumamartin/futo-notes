@@ -1,57 +1,18 @@
 import { EditorView } from '@codemirror/view';
 import { getFS, isTauri } from '$lib/platform';
 import { registerLocalImageUrl } from './liveMarkdownTransform';
+import {
+  extFromMime,
+  getImageFile,
+  looksLikeImagePaste,
+  pasteNativeClipboardImage,
+} from './imageClipboard';
 
-const IMAGE_TYPES = [
-  'image/png',
-  'image/jpeg',
-  'image/gif',
-  'image/webp',
-  'image/svg+xml',
-  'image/bmp',
-  'image/avif',
-  'image/heic',
-];
-
-export function getImageFile(clipboardData: DataTransfer): File | null {
-  for (let i = 0; i < clipboardData.items.length; i++) {
-    const item = clipboardData.items[i];
-    if (item.kind === 'file' && IMAGE_TYPES.includes(item.type)) {
-      return item.getAsFile();
-    }
-  }
-  return null;
-}
-
-export function extFromMime(mime: string): string {
-  const map: Record<string, string> = {
-    'image/png': 'png',
-    'image/jpeg': 'jpg',
-    'image/gif': 'gif',
-    'image/webp': 'webp',
-    'image/svg+xml': 'svg',
-    'image/bmp': 'bmp',
-    'image/avif': 'avif',
-    'image/heic': 'heic',
-  };
-  return map[mime] ?? 'png';
-}
-
+export { extFromMime, getImageFile, looksLikeImagePaste } from './imageClipboard';
 type ImagePasteFS = {
   saveImageBytes: (data: ArrayBuffer, ext: string) => Promise<string>;
   getImageUrl: (filename: string) => Promise<string>;
 };
-
-export function looksLikeImagePaste(
-  clipboardData: Pick<DataTransfer, 'types' | 'items' | 'getData'>,
-): boolean {
-  const types = Array.from(clipboardData.types);
-  if (types.includes('text/plain')) return false;
-  if (clipboardData.items.length === 0) return true;
-  if (types.some((t) => t.startsWith('image/'))) return true;
-  if (types.includes('text/html')) return /<img\b/i.test(clipboardData.getData('text/html'));
-  return false;
-}
 
 async function saveAndInsert(
   view: Pick<EditorView, 'state' | 'dispatch' | 'focus'>,
@@ -89,8 +50,7 @@ export async function pasteImageIntoView(
 }
 
 async function pasteFromNativeClipboard(view: EditorView, fs: ImagePasteFS): Promise<void> {
-  const { invoke } = await import('@tauri-apps/api/core');
-  const filename = await invoke<string>('fs_paste_clipboard_image');
+  const filename = await pasteNativeClipboardImage();
   const webUrl = await fs.getImageUrl(filename);
   registerLocalImageUrl(filename, webUrl);
 

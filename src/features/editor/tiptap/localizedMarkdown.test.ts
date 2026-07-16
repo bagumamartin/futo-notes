@@ -1,21 +1,30 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'vitest';
-import StarterKit from '@tiptap/starter-kit';
-import { TableKit } from '@tiptap/extension-table';
-import TaskList from '@tiptap/extension-task-list';
-import TaskItem from '@tiptap/extension-task-item';
-import Image from '@tiptap/extension-image';
 import { MarkdownManager } from '@tiptap/markdown';
 import { getCasesDir, loadSpecCases } from '../../../../markdown-spec/loader';
+import { tiptapMarkdownExtensions } from './extensions';
 import {
   LocalizedMarkdownSession,
   UnsupportedLocalizedMarkdownEditError,
 } from './localizedMarkdown';
+import { anchorMarkdownDocument } from './sourceAnchors';
 
 function manager(): MarkdownManager {
   return new MarkdownManager({
-    extensions: [StarterKit, TaskList, TaskItem, Image, TableKit],
+    extensions: tiptapMarkdownExtensions(),
   });
+}
+
+function session(markdown: string, codec: MarkdownManager): LocalizedMarkdownSession {
+  return new LocalizedMarkdownSession(
+    markdown,
+    codec,
+    anchorMarkdownDocument(codec.parse(markdown)),
+  );
+}
+
+function document(codec: MarkdownManager, markdown: string) {
+  return anchorMarkdownDocument(codec.parse(markdown));
 }
 
 // eslint-disable-next-line max-lines-per-function -- One contract matrix keeps preservation guarantees and explicit gaps together.
@@ -30,19 +39,19 @@ describe('localized TipTap Markdown persistence', () => {
   it('round-trips untouched source byte-for-byte', () => {
     const markdown = 'First __bold__.\r\n\r\n\r\n1) ordered  \r\n\r\nTrailing.\r\n';
     const codec = manager();
-    const session = new LocalizedMarkdownSession(markdown, codec);
+    const source = session(markdown, codec);
 
-    assert.equal(session.serialize(codec.parse(markdown)), markdown);
+    assert.equal(source.serialize(document(codec, markdown)), markdown);
   });
 
   it('normalizes only the edited block', () => {
     const markdown = 'First plain.\n\nSecond __kept__ paragraph.\n\n1) third\n';
     const codec = manager();
-    const session = new LocalizedMarkdownSession(markdown, codec);
-    const edited = codec.parse('First changed.\n\nSecond **kept** paragraph.\n\n1. third');
+    const source = session(markdown, codec);
+    const edited = document(codec, 'First changed.\n\nSecond **kept** paragraph.\n\n1. third');
 
     assert.equal(
-      session.serialize(edited),
+      source.serialize(edited),
       'First changed.\n\nSecond __kept__ paragraph.\n\n1) third\n',
     );
   });
@@ -50,11 +59,16 @@ describe('localized TipTap Markdown persistence', () => {
   it('contains Enter inside bold to the split paragraph region', () => {
     const markdown = 'Before __untouched__.\n\nPlain **bold** tail\n\n7) after\n';
     const codec = manager();
-    const session = new LocalizedMarkdownSession(markdown, codec);
-    const split = codec.parse('Before **untouched**.\n\nPlain **bo**\n\n**ld** tail\n\n7. after');
+    const source = session(markdown, codec);
+    const split = document(
+      codec,
+      'Before **untouched**.\n\nPlain **bo**\n\n**ld** tail\n\n7. after',
+    );
+    split.content![2].attrs!.sourceAnchor = 'split-new';
+    split.content![3].attrs!.sourceAnchor = 'source-2';
 
     assert.equal(
-      session.serialize(split),
+      source.serialize(split),
       'Before __untouched__.\n\nPlain **bo**\n\n**ld** tail\n\n7) after\n',
     );
   });
@@ -74,8 +88,9 @@ describe('localized TipTap Markdown persistence', () => {
       '',
     ].join('\n');
     const codec = manager();
-    const session = new LocalizedMarkdownSession(markdown, codec);
-    const edited = codec.parse(
+    const source = session(markdown, codec);
+    const edited = document(
+      codec,
       [
         'Before **keep**.',
         '',
@@ -91,7 +106,7 @@ describe('localized TipTap Markdown persistence', () => {
     );
 
     assert.equal(
-      session.serialize(edited),
+      source.serialize(edited),
       [
         'Before __keep__.',
         '',
@@ -109,16 +124,19 @@ describe('localized TipTap Markdown persistence', () => {
   });
 
   it('fails closed when editing a block with syntax TipTap does not own', () => {
-    const markdown = 'Keep [[linked note]] intact.\n\nEditable paragraph.\n';
+    const markdown = 'Keep <u>underlined</u> intact.\n\nEditable paragraph.\n';
     const codec = manager();
-    const session = new LocalizedMarkdownSession(markdown, codec);
+    const source = session(markdown, codec);
 
     assert.equal(
-      session.serialize(codec.parse('Keep [[linked note]] intact.\n\nEditable changed.')),
-      'Keep [[linked note]] intact.\n\nEditable changed.\n',
+      source.serialize(document(codec, 'Keep <u>underlined</u> intact.\n\nEditable changed.')),
+      'Keep <u>underlined</u> intact.\n\nEditable changed.\n',
     );
     assert.throws(
-      () => session.serialize(codec.parse('Change [[linked note]] intact.\n\nEditable paragraph.')),
+      () =>
+        source.serialize(
+          document(codec, 'Change <u>underlined</u> intact.\n\nEditable paragraph.'),
+        ),
       UnsupportedLocalizedMarkdownEditError,
     );
   });
@@ -126,13 +144,13 @@ describe('localized TipTap Markdown persistence', () => {
   it('fails closed for a document whose block structure cannot be mapped', () => {
     const markdown = 'See [example][ref].\n\n[ref]: https://example.com\n';
     const codec = manager();
-    const session = new LocalizedMarkdownSession(markdown, codec);
+    const source = session(markdown, codec);
 
-    assert.equal(session.preservationMode, 'exact-only');
-    assert.equal(session.serialize(codec.parse(markdown)), markdown);
-    assert.throws(
-      () => session.serialize(codec.parse('Changed [example][ref].\n\n[ref]: https://example.com')),
-      UnsupportedLocalizedMarkdownEditError,
+    assert.equal(source.preservationMode, 'localized');
+    assert.equal(source.serialize(document(codec, markdown)), markdown);
+    assert.equal(
+      source.serialize(document(codec, 'Changed [example][ref].\n\n[ref]: https://example.com')),
+      'Changed [example][ref].\n\n[ref]: https://example.com\n',
     );
   });
 
@@ -143,15 +161,15 @@ describe('localized TipTap Markdown persistence', () => {
 
     assert.equal(cases.length, 268);
     for (const specCase of cases) {
-      const session = new LocalizedMarkdownSession(specCase.markdown, codec);
-      if (session.preservationMode === 'localized') localized += 1;
+      const source = session(specCase.markdown, codec);
+      if (source.preservationMode === 'localized') localized += 1;
       assert.equal(
-        session.serialize(codec.parse(specCase.markdown)),
+        source.serialize(document(codec, specCase.markdown)),
         specCase.markdown,
         specCase.name,
       );
     }
-    assert.equal(localized, 264);
+    assert.equal(localized, 268);
   });
 
   it('preserves every original corpus byte when appending a new block', () => {
@@ -159,30 +177,31 @@ describe('localized TipTap Markdown persistence', () => {
     const cases = loadSpecCases(getCasesDir());
 
     for (const specCase of cases) {
-      const session = new LocalizedMarkdownSession(specCase.markdown, codec);
-      if (session.preservationMode !== 'localized') continue;
-      const document = codec.parse(specCase.markdown);
-      document.content = [
-        ...(document.content ?? []),
+      const source = session(specCase.markdown, codec);
+      if (source.preservationMode !== 'localized') continue;
+      const current = document(codec, specCase.markdown);
+      current.content = [
+        ...(current.content ?? []),
         {
           type: 'paragraph',
+          attrs: { sourceAnchor: 'appended' },
           content: [{ type: 'text', text: 'roundtrip sentinel' }],
         },
       ];
 
-      const output = session.serialize(document);
+      const output = source.serialize(current);
       assert.ok(output.startsWith(specCase.markdown), specCase.name);
       assert.ok(output.endsWith('roundtrip sentinel'), specCase.name);
     }
   });
 
-  it.fails('preserves a wikilink while editing text in the same paragraph', () => {
+  it('preserves a wikilink while editing text in the same paragraph', () => {
     const markdown = 'Keep [[linked note]] intact.\n';
     const codec = manager();
-    const session = new LocalizedMarkdownSession(markdown, codec);
+    const source = session(markdown, codec);
 
     assert.equal(
-      session.serialize(codec.parse('Keep changed [[linked note]] intact.')),
+      source.serialize(document(codec, 'Keep changed [[linked note]] intact.')),
       'Keep changed [[linked note]] intact.\n',
     );
   });
@@ -211,11 +230,11 @@ describe('localized TipTap Markdown persistence', () => {
   ];
 
   for (const gap of referenceLinkGaps) {
-    it.fails(`preserves ${gap.name} source while editing the note`, () => {
+    it(`preserves ${gap.name} source while editing the note`, () => {
       const codec = manager();
-      const session = new LocalizedMarkdownSession(gap.source, codec);
+      const source = session(gap.source, codec);
 
-      assert.equal(session.serialize(codec.parse(gap.edited)), gap.edited);
+      assert.equal(source.serialize(document(codec, gap.edited)), gap.edited);
     });
   }
 });

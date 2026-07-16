@@ -1,6 +1,7 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import CodeMirrorMarkdownEditor from '$features/editor/MarkdownEditor.svelte';
-  import TiptapMarkdownEditor from '$features/editor/TiptapMarkdownEditor.svelte';
+  import type TiptapMarkdownEditorComponent from '$features/editor/TiptapMarkdownEditor.svelte';
   import type { EditorHandle } from '$features/editor/editorHandle';
   import NoteTagBar from '$features/editor/NoteTagBar.svelte';
   import ForYouPage from '$features/notes/ForYouPage.svelte';
@@ -38,7 +39,14 @@
 
   const useTiptap =
     import.meta.env.VITE_TIPTAP_EDITOR === 'true' && (isDesktop || import.meta.env.DEV);
-  const EditorComponent = useTiptap ? TiptapMarkdownEditor : CodeMirrorMarkdownEditor;
+  let TiptapMarkdownEditor: typeof TiptapMarkdownEditorComponent | null = $state(null);
+
+  onMount(() => {
+    if (!useTiptap) return;
+    void import('$features/editor/TiptapMarkdownEditor.svelte').then((module) => {
+      TiptapMarkdownEditor = module.default;
+    });
+  });
 
   function handleBodyClick(event: MouseEvent): void {
     if (!editor) return;
@@ -85,14 +93,30 @@
     </div>
     <NoteTagBar content={session.content} onchange={session.debouncedSave} {notes} />
     <div class="editor-container">
-      <EditorComponent
-        bind:this={editor}
-        content={session.content}
-        onchange={session.debouncedSave}
-        onfocuschange={oneditorfocuschange}
-        scrollParent={noteBody ?? null}
-        onopenlink={onopenwikilink}
-      />
+      {#if useTiptap}
+        {#if TiptapMarkdownEditor}
+          <TiptapMarkdownEditor
+            bind:this={editor}
+            content={session.content}
+            recoveryId={noteId}
+            onchange={session.debouncedSave}
+            onfocuschange={oneditorfocuschange}
+            scrollParent={noteBody ?? null}
+            onopenlink={onopenwikilink}
+          />
+        {:else}
+          <div class="editor-loading" aria-label="Loading rich text editor"></div>
+        {/if}
+      {:else}
+        <CodeMirrorMarkdownEditor
+          bind:this={editor}
+          content={session.content}
+          onchange={session.debouncedSave}
+          onfocuschange={oneditorfocuschange}
+          scrollParent={noteBody ?? null}
+          onopenlink={onopenwikilink}
+        />
+      {/if}
     </div>
   {:else}
     <ForYouPage {notes} {onnavigate} />

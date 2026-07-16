@@ -4,6 +4,7 @@ interface ProductTestWindow extends Window {
   __notesShellTest: {
     flushSave(): Promise<void>;
     getState(): { editorContent: string; originalId: string | null };
+    handleFileChange(event: { type: 'add' | 'change' | 'unlink'; filename: string }): Promise<void>;
   };
   __testNotes: {
     deleteAllContent(): Promise<void>;
@@ -20,7 +21,7 @@ interface ProductTestWindow extends Window {
     };
     commands: {
       focus(): boolean;
-      setTextSelection(position: number): boolean;
+      setTextSelection(position: number | { from: number; to: number }): boolean;
     };
   };
 }
@@ -64,6 +65,23 @@ async function placeCaret(page: Page, text: string, offset: number): Promise<voi
     },
     { text, offset },
   );
+}
+
+async function selectText(page: Page, text: string): Promise<void> {
+  await page.evaluate((selectedText) => {
+    const editor = (window as unknown as ProductTestWindow).__tiptapGetEditor();
+    let result = -1;
+    editor.state.doc.descendants((node, position) => {
+      if (!node.isText || result >= 0) return result < 0;
+      const start = (node.text ?? '').indexOf(selectedText);
+      if (start < 0) return true;
+      result = position + start;
+      return false;
+    });
+    if (result < 0) throw new Error(`Text not found: ${selectedText}`);
+    editor.commands.setTextSelection({ from: result, to: result + selectedText.length });
+    editor.commands.focus();
+  }, text);
 }
 
 async function flushAndRead(page: Page, id: string): Promise<string> {
@@ -137,24 +155,58 @@ test.describe('TipTap desktop Markdown persistence boundary', () => {
   });
 
   test('an unsafe edit fails closed and leaves the stored note untouched', async ({ page }) => {
-    const source = 'Keep [[linked note]] intact.\n\nEditable paragraph.\n';
-    await openStoredNote(page, 'wikilink blocked', source);
+    const source = 'Keep <u>underlined</u> intact.\n\nEditable paragraph.\n';
+    await openStoredNote(page, 'unsupported html blocked', source);
     await placeCaret(page, 'Keep', 'Keep'.length);
 
     await page.keyboard.type(' changed');
 
     await expect(page.getByRole('alert')).toContainText('cannot safely rewrite');
-    expect(await flushAndRead(page, 'wikilink blocked')).toBe(source);
+    expect(await flushAndRead(page, 'unsupported html blocked')).toBe(source);
+    expect(
+      await page.evaluate(
+        () =>
+          Object.keys(localStorage).filter((key) => key.startsWith('futo-notes:tiptap-recovery:'))
+            .length,
+      ),
+    ).toBe(1);
 
-    await page.keyboard.press('Meta+z');
+    await page.evaluate(async () => {
+      const testWindow = window as unknown as ProductTestWindow;
+      await testWindow.__testNotes.writeNote('recovery other', 'Other note.\n');
+      window.location.hash = '#/note/recovery%20other';
+    });
+    await page.waitForFunction(
+      () =>
+        (window as unknown as ProductTestWindow).__notesShellTest.getState().originalId ===
+        'recovery other',
+    );
+    await page.evaluate(() => {
+      window.location.hash = '#/note/unsupported%20html%20blocked';
+    });
+    await page.waitForFunction(
+      () =>
+        (window as unknown as ProductTestWindow).__notesShellTest.getState().originalId ===
+        'unsupported html blocked',
+    );
+    await expect(page.getByRole('alert')).toContainText('Recovered an unsaved rich-text draft');
+    await expect(page.locator('.tiptap')).toContainText('Keep changed');
+    expect(await flushAndRead(page, 'unsupported html blocked')).toBe(source);
+
+    await page.getByRole('button', { name: 'Edit Markdown source' }).last().click();
+    const sourceEditor = page.getByTestId('tiptap-source-editor');
+    await expect(sourceEditor).toHaveValue(source.replace(/\r\n/g, '\n'));
+    await sourceEditor.fill('Keep changed <u>underlined</u> intact.\n\nEditable paragraph.\n');
+    await page.getByRole('button', { name: 'Use rich editor' }).click();
     await expect(page.getByRole('alert')).toHaveCount(0);
-    expect(await flushAndRead(page, 'wikilink blocked')).toBe(source);
+    expect(await flushAndRead(page, 'unsupported html blocked')).toBe(
+      'Keep changed <u>underlined</u> intact.\n\nEditable paragraph.\n',
+    );
   });
 
-  test('TODO: editing text beside a wikilink in the same paragraph preserves its source', async ({
+  test('editing text beside a wikilink in the same paragraph preserves its source', async ({
     page,
   }) => {
-    test.fail(true, 'TipTap does not yet own FUTO wikilinks as semantic inline nodes');
     const source = 'Keep [[linked note]] intact.\n';
     await openStoredNote(page, 'wikilink same block gap', source);
     await placeCaret(page, 'Keep', 'Keep'.length);
@@ -167,8 +219,7 @@ test.describe('TipTap desktop Markdown persistence boundary', () => {
     );
   });
 
-  test('TODO: editing a reference-link note preserves its definitions', async ({ page }) => {
-    test.fail(true, 'Reference definitions are not yet anchored independently of TipTap blocks');
+  test('editing a reference-link note preserves its definitions', async ({ page }) => {
     const source = 'See [example][ref].\n\n[ref]: https://example.com\n';
     await openStoredNote(page, 'reference link gap', source);
     await placeCaret(page, 'See', 'See'.length);
@@ -226,5 +277,119 @@ test.describe('TipTap desktop Markdown persistence boundary', () => {
 
     await page.getByRole('button', { name: 'Remove tag #project' }).click();
     expect(await flushAndRead(page, 'tag bar edit')).toBe('Some note content.\n');
+  });
+
+  test('source mode is an exact Markdown editor and returns to rich mode', async ({ page }) => {
+    const source = 'First __bold__.\r\n\r\n1) item\r\n';
+    await openStoredNote(page, 'source mode', source);
+
+    await page.getByRole('button', { name: 'Edit Markdown source' }).click();
+    const sourceEditor = page.getByTestId('tiptap-source-editor');
+    await expect(sourceEditor).toHaveValue(source.replace(/\r\n/g, '\n'));
+    await sourceEditor.fill(
+      `${source}\r\nAdded [link][ref].\r\n\r\n[ref]: https://example.com\r\n`,
+    );
+    await page.getByRole('button', { name: 'Use rich editor' }).click();
+
+    await expect(page.getByTestId('tiptap-editor')).toBeVisible();
+    expect(await flushAndRead(page, 'source mode')).toBe(
+      `${source}\r\nAdded [link][ref].\r\n\r\n[ref]: https://example.com\r\n`,
+    );
+  });
+
+  test('link, task, table, and image controls edit semantic Markdown', async ({ page }) => {
+    await openStoredNote(page, 'rich controls', 'Link me\n\n- [ ] task\n');
+
+    await selectText(page, 'Link me');
+    await page.getByRole('button', { name: 'Link' }).click();
+    await page.getByRole('textbox', { name: 'Link URL' }).fill('https://example.com');
+    await page.getByRole('button', { name: 'Apply' }).click();
+
+    await page.locator('input[type="checkbox"]').check();
+    await page.getByRole('button', { name: 'Insert image URL' }).click();
+    await page.getByRole('textbox', { name: 'Image URL' }).fill('https://example.com/image.png');
+    await page.getByRole('textbox', { name: 'Image alt text' }).fill('Example');
+    await page.getByRole('button', { name: 'Insert', exact: true }).click();
+
+    const markdown = await flushAndRead(page, 'rich controls');
+    expect(markdown).toContain('[Link me](https://example.com)');
+    expect(markdown).toContain('- [x] task');
+    expect(markdown).toContain('![Example](https://example.com/image.png)');
+
+    await page.getByRole('button', { name: 'Insert table' }).click();
+    await expect(page.locator('.tiptap table')).toBeVisible();
+    await expect(page.getByRole('toolbar', { name: 'Table actions' })).toBeVisible();
+  });
+
+  test('pasting Markdown creates semantic nodes without exposing its syntax', async ({ page }) => {
+    await openStoredNote(page, 'markdown paste', 'Paste here: \n');
+    await placeCaret(page, 'Paste here: ', 'Paste here: '.length);
+
+    await page.locator('.tiptap').evaluate((element) => {
+      const clipboard = new DataTransfer();
+      clipboard.setData('text/plain', '[[Target note|Alias]] and **bold**');
+      element.dispatchEvent(
+        new ClipboardEvent('paste', {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: clipboard,
+        }),
+      );
+    });
+
+    await expect(page.locator('.tiptap')).toContainText('Alias and bold');
+    await expect(page.locator('.tiptap')).not.toContainText('[[');
+    expect(await flushAndRead(page, 'markdown paste')).toBe(
+      'Paste here: [[Target note|Alias]] and **bold**\n',
+    );
+  });
+
+  test('typing a wikilink turns it into a semantic node without inventing an alias', async ({
+    page,
+  }) => {
+    await openStoredNote(page, 'typed wikilink', 'Type here: \n');
+    await placeCaret(page, 'Type here: ', 'Type here: '.length);
+
+    await page.keyboard.type('[[Target note]]');
+
+    await expect(page.locator('.tiptap')).toContainText('Type here: Target note');
+    await expect(page.locator('.tiptap')).not.toContainText('[[');
+    expect(await flushAndRead(page, 'typed wikilink')).toBe('Type here: [[Target note]]\n');
+  });
+
+  test('watcher defers a pristine focused update and adopts it on blur', async ({ page }) => {
+    await openStoredNote(page, 'watcher pristine', 'Original __source__.\n');
+
+    await page.evaluate(async () => {
+      const testWindow = window as unknown as ProductTestWindow;
+      await testWindow.__testNotes.writeNote('watcher pristine', 'External __source__.\n');
+      await testWindow.__notesShellTest.handleFileChange({
+        type: 'change',
+        filename: 'watcher pristine.md',
+      });
+    });
+    await expect(page.locator('.tiptap')).toContainText('Original source.');
+
+    await page.locator('.title-input').focus();
+    await expect(page.locator('.tiptap')).toContainText('External source.');
+    expect(await flushAndRead(page, 'watcher pristine')).toBe('External __source__.\n');
+  });
+
+  test('watcher never replaces a dirty local rich-text draft', async ({ page }) => {
+    await openStoredNote(page, 'watcher dirty', 'Local __source__.\n');
+    await placeCaret(page, 'Local', 'Local'.length);
+    await page.keyboard.type(' changed');
+
+    await page.evaluate(async () => {
+      const testWindow = window as unknown as ProductTestWindow;
+      await testWindow.__testNotes.writeNote('watcher dirty', 'External replacement.\n');
+      await testWindow.__notesShellTest.handleFileChange({
+        type: 'change',
+        filename: 'watcher dirty.md',
+      });
+    });
+
+    await expect(page.locator('.tiptap')).toContainText('Local changed source.');
+    expect(await flushAndRead(page, 'watcher dirty')).toBe('Local changed **source**.\n');
   });
 });

@@ -1,6 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { waitForTestHooks } from '../tests/lib/tauri-test-client.mjs';
+import {
+  EDITOR_ROOT_SELECTOR,
+  EDITOR_SURFACE_SELECTOR,
+  waitForTestHooks,
+} from '../tests/lib/tauri-test-client.mjs';
 
 class FakeWs extends EventEmitter {
   constructor(responses) {
@@ -56,5 +60,14 @@ describe('waitForTestHooks', () => {
       }),
     ).resolves.toBeUndefined();
     expect(ws.sent).toHaveLength(2);
+  });
+});
+
+describe('cross-platform editor selectors', () => {
+  it('accepts both CodeMirror and the opt-in TipTap editor', () => {
+    expect(EDITOR_ROOT_SELECTOR).toContain('.cm-editor');
+    expect(EDITOR_ROOT_SELECTOR).toContain('[data-testid="tiptap-editor"]');
+    expect(EDITOR_SURFACE_SELECTOR).toContain('.cm-content');
+    expect(EDITOR_SURFACE_SELECTOR).toContain('.tiptap');
   });
 });

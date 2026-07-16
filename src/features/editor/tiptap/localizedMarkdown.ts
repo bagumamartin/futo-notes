@@ -1,16 +1,15 @@
 import type { JSONContent, MarkdownToken } from '@tiptap/core';
 import type { MarkdownManager } from '@tiptap/markdown';
+import { sourceAnchorOf } from './sourceAnchors';
 
 interface SourceBlock {
+  anchor: string;
+  index: number;
   content: string;
   trailing: string;
+  definitions: string[];
   fingerprint: string;
   safeToSerialize: boolean;
-}
-
-interface Match {
-  baseline: number;
-  current: number;
 }
 
 export class UnsupportedLocalizedMarkdownEditError extends Error {
@@ -20,14 +19,21 @@ export class UnsupportedLocalizedMarkdownEditError extends Error {
   }
 }
 
-function canonicalValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonicalValue);
+function canonicalValue(value: unknown, includeSourceAnchor = false): unknown {
+  if (Array.isArray(value)) {
+    return value.map((entry) => canonicalValue(entry, includeSourceAnchor));
+  }
   if (value && typeof value === 'object') {
     return Object.fromEntries(
       Object.entries(value as Record<string, unknown>)
-        .filter(([, entry]) => entry !== undefined && entry !== null)
+        .filter(
+          ([key, entry]) =>
+            (includeSourceAnchor || key !== 'sourceAnchor') &&
+            entry !== undefined &&
+            entry !== null,
+        )
         .sort(([left], [right]) => left.localeCompare(right))
-        .map(([key, entry]) => [key, canonicalValue(entry)]),
+        .map(([key, entry]) => [key, canonicalValue(entry, includeSourceAnchor)]),
     );
   }
   return value;
@@ -37,10 +43,11 @@ function fingerprint(content: JSONContent): string {
   return JSON.stringify(canonicalValue(content));
 }
 
+function anchoredFingerprint(content: JSONContent): string {
+  return JSON.stringify(canonicalValue(content, true));
+}
+
 function persistentDocument(document: JSONContent): JSONContent {
-  // Extra Markdown blank lines become empty top-level paragraphs in TipTap.
-  // They carry no Markdown semantics, so the source sidecar owns those bytes
-  // until the user turns one into actual content.
   const content = (document.content ?? []).filter(
     (node) => node.type !== 'paragraph' || (node.content?.length ?? 0) > 0,
   );
@@ -60,51 +67,26 @@ function hasUnownedSourceSyntax(token: MarkdownToken): boolean {
   const raw = token.raw ?? '';
   return (
     token.type === 'html' ||
-    /\[\[[^\]\n]+\]\]/.test(raw) ||
+    /<\/?[A-Za-z][^>]*>/.test(raw) ||
     /(^|\n)\s*\[\^[^\]\n]+\](?::|\s)/.test(raw)
   );
 }
 
-function lcsMatches(baseline: readonly string[], current: readonly string[]): Match[] {
-  const rows = baseline.length + 1;
-  const columns = current.length + 1;
-  const lengths = Array.from({ length: rows }, () => Array<number>(columns).fill(0));
-
-  for (let left = baseline.length - 1; left >= 0; left -= 1) {
-    for (let right = current.length - 1; right >= 0; right -= 1) {
-      lengths[left][right] =
-        baseline[left] === current[right]
-          ? lengths[left + 1][right + 1] + 1
-          : Math.max(lengths[left + 1][right], lengths[left][right + 1]);
-    }
-  }
-
-  const matches: Match[] = [];
-  let left = 0;
-  let right = 0;
-  while (left < baseline.length && right < current.length) {
-    if (baseline[left] === current[right]) {
-      matches.push({ baseline: left, current: right });
-      left += 1;
-      right += 1;
-    } else if (lengths[left + 1][right] >= lengths[left][right + 1]) {
-      left += 1;
-    } else {
-      right += 1;
-    }
-  }
-  return matches;
+function hasBlockSeparator(value: string, eol: '\n' | '\r\n'): boolean {
+  return value.endsWith(eol + eol);
 }
 
 /**
- * TipTap owns the semantic document and every edit. This sidecar owns only
- * Markdown persistence: unchanged top-level nodes reuse their original byte
- * slices, and changed regions alone go through TipTap's serializer.
+ * TipTap owns the semantic document and every edit. This sidecar owns exact
+ * source slices. Stable in-memory sourceAnchor attributes identify blocks
+ * through duplicate content, deletes, and reorder transactions; matching
+ * never guesses from semantic equality.
  */
 export class LocalizedMarkdownSession {
   private readonly originalFingerprint: string;
   private readonly leading: string;
   private readonly blocks: SourceBlock[];
+  private readonly blocksByAnchor: Map<string, SourceBlock>;
   private readonly canPatchBlocks: boolean;
   private readonly eol: '\n' | '\r\n';
 
@@ -115,32 +97,33 @@ export class LocalizedMarkdownSession {
   ) {
     const parsedDocument = persistentDocument(manager.parse(original));
     const originalDocument = persistentDocument(baselineDocument ?? parsedDocument);
-    this.originalFingerprint = fingerprint(originalDocument);
+    this.originalFingerprint = anchoredFingerprint(originalDocument);
     this.eol = original.includes('\r\n') ? '\r\n' : '\n';
 
     let leading = '';
     const blocks: SourceBlock[] = [];
-    let canPatchBlocks = true;
+    let canPatchBlocks = Boolean(baselineDocument);
     const tokens = manager.instance.lexer(original) as MarkdownToken[];
 
     for (const token of tokens) {
       const raw = token.raw ?? '';
-      if (token.type === 'space') {
+      if (token.type === 'space' || token.type === 'def') {
         if (blocks.length === 0) leading += raw;
-        else blocks[blocks.length - 1].trailing += raw;
+        else {
+          blocks[blocks.length - 1].trailing += raw;
+          if (token.type === 'def') blocks[blocks.length - 1].definitions.push(raw);
+        }
         continue;
       }
 
-      const parsed = manager.parse(raw).content ?? [];
-      if (parsed.length !== 1) {
-        canPatchBlocks = false;
-        continue;
-      }
       const parts = splitTrailingLines(raw);
       blocks.push({
+        anchor: '',
+        index: blocks.length,
         content: parts.content,
         trailing: parts.trailing,
-        fingerprint: fingerprint(parsed[0]),
+        definitions: [],
+        fingerprint: '',
         safeToSerialize: !hasUnownedSourceSyntax(token),
       });
     }
@@ -150,22 +133,24 @@ export class LocalizedMarkdownSession {
     if (
       blocks.length !== parsedNodes.length ||
       blocks.length !== originalNodes.length ||
-      blocks.some((block, index) => block.fingerprint !== fingerprint(parsedNodes[index])) ||
       parsedNodes.some((node, index) => node.type !== originalNodes[index].type)
     ) {
       canPatchBlocks = false;
     } else {
-      // ProseMirror schemas materialize default attributes (table cell spans,
-      // ordered-list start values, mark defaults) that TipTap's Markdown JSON
-      // omits. Anchor source slices to the actual editor document so those
-      // defaults never masquerade as user edits.
       blocks.forEach((block, index) => {
+        const anchor = sourceAnchorOf(originalNodes[index]);
+        if (!anchor) {
+          canPatchBlocks = false;
+          return;
+        }
+        block.anchor = anchor;
         block.fingerprint = fingerprint(originalNodes[index]);
       });
     }
 
     this.leading = leading;
     this.blocks = blocks;
+    this.blocksByAnchor = new Map(blocks.map((block) => [block.anchor, block]));
     this.canPatchBlocks = canPatchBlocks;
   }
 
@@ -175,58 +160,60 @@ export class LocalizedMarkdownSession {
 
   serialize(document: JSONContent): string {
     const persistent = persistentDocument(document);
-    if (fingerprint(persistent) === this.originalFingerprint) return this.original;
+    if (anchoredFingerprint(persistent) === this.originalFingerprint) return this.original;
     if (!this.canPatchBlocks) throw new UnsupportedLocalizedMarkdownEditError();
 
     const currentNodes = persistent.content ?? [];
-    const matches = lcsMatches(
-      this.blocks.map((block) => block.fingerprint),
-      currentNodes.map(fingerprint),
-    );
-
     let output = this.leading;
-    let baselineStart = 0;
-    let currentStart = 0;
-    for (let matchIndex = 0; matchIndex <= matches.length; matchIndex += 1) {
-      const match = matches[matchIndex];
-      const baselineEnd = match?.baseline ?? this.blocks.length;
-      const currentEnd = match?.current ?? currentNodes.length;
-      output += this.serializeChangedRegion(
-        this.blocks.slice(baselineStart, baselineEnd),
-        currentNodes.slice(currentStart, currentEnd),
-        Boolean(match),
-      );
+    let previousBlock: SourceBlock | null = null;
+    const emittedDefinitions = new Set<SourceBlock>();
 
-      if (match) {
-        const block = this.blocks[match.baseline];
-        output += block.content + block.trailing;
-        baselineStart = match.baseline + 1;
-        currentStart = match.current + 1;
+    for (let index = 0; index < currentNodes.length; index += 1) {
+      const node = currentNodes[index];
+      const anchor = sourceAnchorOf(node);
+      const block = anchor ? this.blocksByAnchor.get(anchor) : undefined;
+
+      const followsOriginalNeighbor =
+        block && previousBlock && block.index === previousBlock.index + 1;
+      if (index > 0 && !followsOriginalNeighbor && !hasBlockSeparator(output, this.eol)) {
+        output += output.endsWith(this.eol) ? this.eol : this.eol + this.eol;
       }
+
+      if (block?.safeToSerialize === false && fingerprint(node) !== block.fingerprint) {
+        throw new UnsupportedLocalizedMarkdownEditError();
+      }
+
+      output +=
+        block && fingerprint(node) === block.fingerprint
+          ? block.content
+          : this.serializedBlock(node);
+      if (block) output += block.trailing;
+      if (block?.definitions.length) emittedDefinitions.add(block);
+      previousBlock = block ?? null;
+    }
+
+    const orphanedDefinitions = this.blocks
+      .filter((block) => block.definitions.length > 0 && !emittedDefinitions.has(block))
+      .flatMap((block) => block.definitions);
+    for (const definition of orphanedDefinitions) {
+      if (output && !hasBlockSeparator(output, this.eol)) {
+        output += output.endsWith(this.eol) ? this.eol : this.eol + this.eol;
+      }
+      output += definition.replace(/\r?\n/g, this.eol);
+    }
+
+    // Preserve the original terminal newline convention for an edited final
+    // source block. New terminal blocks intentionally have no forced newline.
+    if (
+      currentNodes.length > 0 &&
+      previousBlock &&
+      this.blocks[this.blocks.length - 1]?.anchor === previousBlock.anchor &&
+      previousBlock.trailing &&
+      !output.endsWith(previousBlock.trailing)
+    ) {
+      output += previousBlock.trailing;
     }
     return output;
-  }
-
-  private serializeChangedRegion(
-    baseline: readonly SourceBlock[],
-    current: readonly JSONContent[],
-    hasFollowingMatch: boolean,
-  ): string {
-    if (baseline.some((block) => !block.safeToSerialize)) {
-      throw new UnsupportedLocalizedMarkdownEditError();
-    }
-    if (current.length === 0) return '';
-
-    if (baseline.length === current.length) {
-      return current
-        .map((node, index) => this.serializedBlock(node) + baseline[index].trailing)
-        .join('');
-    }
-
-    const rendered = current.map((node) => this.serializedBlock(node)).join(this.eol + this.eol);
-    const originalTrailing = baseline[baseline.length - 1]?.trailing ?? '';
-    const trailing = originalTrailing || (hasFollowingMatch ? this.eol + this.eol : '');
-    return rendered + trailing;
   }
 
   private serializedBlock(node: JSONContent): string {

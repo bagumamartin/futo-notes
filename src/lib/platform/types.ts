@@ -22,6 +22,7 @@ export interface PlatformStorage {
   deleteFile(filename: string): Promise<void>;
   saveImage(sourcePath: string): Promise<string>;
   saveImageBytes?(data: ArrayBuffer, ext: string): Promise<string>;
+  pasteClipboardImage?(): Promise<string>;
   getImageUrl(filename: string): Promise<string>;
   getAppVersion(): Promise<string>;
   getPlatformName(): string;

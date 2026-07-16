@@ -1,10 +1,11 @@
-import type { Editor } from '@tiptap/core';
+import type { Editor, JSONContent } from '@tiptap/core';
 import type { MarkdownManager } from '@tiptap/markdown';
 import { EditorState } from '@tiptap/pm/state';
 import {
   LocalizedMarkdownSession,
   UnsupportedLocalizedMarkdownEditError,
 } from './localizedMarkdown';
+import { anchorMarkdownDocument } from './sourceAnchors';
 
 export type MarkdownSerialization =
   | { ok: true; markdown: string }
@@ -26,7 +27,9 @@ export class TiptapMarkdownAdapter {
     const previousSelection = preserveSelection
       ? { from: this.editor.state.selection.from, to: this.editor.state.selection.to }
       : null;
-    const document = this.editor.schema.nodeFromJSON(manager.parse(markdown));
+    const document = this.editor.schema.nodeFromJSON(
+      anchorMarkdownDocument(manager.parse(markdown)),
+    );
     this.editor.view.updateState(
       EditorState.create({
         schema: this.editor.schema,
@@ -58,9 +61,27 @@ export class TiptapMarkdownAdapter {
     }
   }
 
-  rebase(markdown: string): void {
-    this.session = new LocalizedMarkdownSession(markdown, this.manager(), this.editor.getJSON());
-    this.safeMarkdown = markdown;
+  get safeSource(): string {
+    return this.safeMarkdown;
+  }
+
+  get recoveryDocument(): JSONContent {
+    return this.editor.getJSON();
+  }
+
+  get recoveryText(): string {
+    return this.editor.getText({ blockSeparator: '\n\n' });
+  }
+
+  restoreRecoveryDocument(document: JSONContent): void {
+    const node = this.editor.schema.nodeFromJSON(document);
+    this.editor.view.updateState(
+      EditorState.create({
+        schema: this.editor.schema,
+        doc: node,
+        plugins: this.editor.state.plugins,
+      }),
+    );
   }
 
   get preservationMode(): 'localized' | 'exact-only' | null {

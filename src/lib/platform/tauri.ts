@@ -302,6 +302,10 @@ export const tauriFS: PlatformFS = {
     return filename;
   },
 
+  async pasteClipboardImage(): Promise<string> {
+    return invoke<string>('fs_paste_clipboard_image');
+  },
+
   async getImageUrl(filename: string): Promise<string> {
     if (!isImageFilename(filename)) {
       throw new Error('not an image filename');

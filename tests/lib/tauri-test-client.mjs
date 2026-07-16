@@ -6,6 +6,9 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { executeJs, sleep } from './mcp-client.mjs';
 
+export const EDITOR_SURFACE_SELECTOR = '.cm-content, .tiptap, .tiptap-source';
+export const EDITOR_ROOT_SELECTOR = '.cm-editor, [data-testid="tiptap-editor"]';
+
 export async function waitForTestHooks(
   ws,
   name,
@@ -200,17 +203,16 @@ export class TauriTestClient {
     return executeJs(this.ws, `window.__notesShellTest.getState()`);
   }
 
-  // Blur the editor (moving DOM focus off .cm-content) and report whether it
-  // is now unfocused. CodeMirror's updateListener fires focusChanged on the
-  // blur, which drives the host's handleEditorFocusChange(false).
+  // Blur whichever opt-in editor is active. Both editors drive the same host
+  // focus-change contract.
   async blurEditor() {
     return executeJs(
       this.ws,
       `(() => {
-        const cm = document.querySelector('.cm-content');
-        if (cm instanceof HTMLElement) cm.blur();
+        const surface = document.querySelector(${JSON.stringify(EDITOR_SURFACE_SELECTOR)});
+        if (surface instanceof HTMLElement) surface.blur();
         if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
-        return document.activeElement !== cm;
+        return document.activeElement !== surface;
       })()`,
     );
   }
@@ -292,7 +294,11 @@ export class TauriTestClient {
   async waitForEditorReady(timeoutMs = 10_000) {
     return this.waitForCondition(
       `(() => {
-      return Boolean(document.querySelector('.cm-editor') && document.querySelector('.cm-content') && document.querySelector('.title-input'));
+      return Boolean(
+        document.querySelector(${JSON.stringify(EDITOR_ROOT_SELECTOR)}) &&
+        document.querySelector(${JSON.stringify(EDITOR_SURFACE_SELECTOR)}) &&
+        document.querySelector('.title-input')
+      );
     })()`,
       timeoutMs,
       'editor ready',
