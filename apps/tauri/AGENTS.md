@@ -67,19 +67,20 @@ Notes:
 just tauri-dev       # Desktop dev (Wayland-first)
 just tauri-prod      # Production-config desktop dev
 just tauri-build     # Production desktop build
-just test-rust       # Rust unit tests (creates dist/ first)
+just test-rust       # Fast gate: model-rule conformance only
+just test-rust-full  # Full Cargo workspace, including this crate (creates dist/ first)
 ```
 
 (Mobile builds are native: `just ios-native` / `just android-native` / `just deploy-ios` — see root AGENTS.md.)
 
-`test:rust` requires `dist/` to exist (Tauri build system expects it). The script creates it automatically.
+Workspace-wide Rust tests require `dist/` to exist (the Tauri build system expects it); `just test-rust-full` creates it automatically.
 
 ## Verification (Required)
 
 | What changed | Run |
 |---|---|
 | Desktop adapter logic (`apps/tauri/src-tauri/src`) | `cargo test -p futo-notes-tauri --lib` + `just test-rust-full` |
-| New `#[tauri::command]` | Add unit test for `_impl` function, then `just test-rust` |
+| New `#[tauri::command]` | Add unit test for `_impl` function, then `cargo test -p futo-notes-tauri --lib` |
 | Tauri config / capabilities | `just tauri-dev` → manual smoke test |
 
 ## Constraints

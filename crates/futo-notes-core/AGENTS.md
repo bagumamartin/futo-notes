@@ -11,20 +11,25 @@ Shared Rust crate imported across the workspace — by the Tauri app and, via th
 - **`sync.rs`**: Client-side sync payload preparation and delta application (`prepare_sync_payload_v2`, `apply_sync_delta_v2`). Computes inventory from disk, builds changed/new/deleted lists, applies server response. This is the hot path called from Tauri commands.
 - **`merge.rs`**: Three-way text merge for conflict resolution when both client and server modified the same note.
 - **`e2ee.rs`**: End-to-end-encrypted sync primitives — salt/IV/vault-key generation, PBKDF2 password-key derivation, AES-GCM encrypt/decrypt. Runtime crypto is Rust-only; there is no TS twin.
+- **`image.rs`**: THE single source of truth for the image-extension set across the Rust workspace (`futo-notes-model::image` re-exports it). Conformance fixtures hold it bit-for-bit against the TS copy in `packages/editor/src/images.ts`.
 - **`invariants.rs`**: Filesystem invariant checks — detects and repairs inconsistencies between notes on disk and sync state (orphaned files, missing hashes, stale entries).
 
 ## Testing
 
-Each module has inline `#[cfg(test)]` tests. Integration tests in `crates/futo-notes-core/tests/`. Run:
+Each module has inline `#[cfg(test)]` tests. Integration tests in `crates/futo-notes-core/tests/` (adversarial, path-safety conformance, sync cycle). Run:
 
 ```bash
-just test-rust    # or: cargo test -p futo-notes-core
+cargo test -p futo-notes-core
 ```
+
+Note: `just test-rust` runs only the `futo-notes-model` conformance suite — it does NOT test
+this crate. `just test-rust-full` covers the whole workspace.
 
 ## Verification (Required)
 
 | What changed | Run |
 |---|---|
-| File operations | `just test-rust` (Tauri tests also exercise file ops) |
-| Sync logic | `just test-rust` + `just test-cross-platform` (end-to-end sync validation) |
-| Hash computation | `just test-rust` — any hash change breaks sync protocol compatibility |
+| File operations | `cargo test -p futo-notes-core` + `just test-rust-full` (Tauri tests also exercise file ops) |
+| Sync logic | `cargo test -p futo-notes-core` + `just test-cross-platform` (end-to-end sync validation) |
+| Hash computation | `cargo test -p futo-notes-core` — **stop and ask first**: any hash change breaks sync protocol compatibility for every existing client |
+| Image-extension set | Conformance lockstep with `packages/editor/src/images.ts` — see §7.3 in docs/agents/quality-bars.md |

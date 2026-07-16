@@ -1,5 +1,7 @@
 # AGENTS.md - Factory
 
+A judge that compares FUTO Notes's CodeMirror 6 editor to Obsidian's, scenario by scenario, so we can converge on Obsidian-style live-preview behavior without writing assertions by hand.
+
 ## Status
 
 Campaign tool. This harness requires a Linux host with flatpak Obsidian.
@@ -13,7 +15,82 @@ If a parity campaign restarts: unify the three copies of `classToKinds` into
 one module consumed by both drivers, drop `--no-moves` from the justfile
 defaults, and build the planned holdout corpus.
 
-A judge that compares FUTO Notes's CodeMirror 6 editor to Obsidian's, scenario by scenario, so we can converge on Obsidian-style live-preview behavior without writing assertions by hand.
+## Running it
+
+Two modes: one-shot (boot → run → teardown) and a long-running daemon
+that keeps Obsidian + chromium up across runs. The daemon mode pays
+the ~10s boot tax once, then incremental runs are 0.5–8s instead of
+60–90s.
+
+```bash
+# One-shot — slowest, fully self-contained.
+just factory-judge                  # all no-moves scenarios, headless
+just factory-judge-headed           # same, with Obsidian + chromium visible
+just factory-judge -- --filter tag  # name substring
+just factory-judge -- --max 10      # cap count
+just factory-summary                # pretty-print last-run.json
+
+# Daemon — Obsidian + chromium stay up. Boot once, drive many runs.
+just factory-up                     # boot daemon (foreground; Ctrl-C tears down)
+just factory-run                    # run all scenarios (streams divergences live)
+just factory-run --filter cursor    # subset
+just factory-visual                 # curated visual subset only — captures screenshots
+                                    # + pixel diff + writes visual-report.html
+just factory-watch                  # re-run on save of editor source files
+just factory-down                   # tell daemon to shut down
+
+# Underneath all of the above:
+pnpm exec tsx factory/judge/run.ts                       # one-shot
+pnpm exec tsx factory/judge/run.ts daemon                # boot daemon
+pnpm exec tsx factory/judge/run.ts run [opts]            # client run
+pnpm exec tsx factory/judge/run.ts watch [opts]          # client watch
+pnpm exec tsx factory/judge/run.ts down                  # client shutdown
+
+# Common flags (all modes / both client and one-shot):
+--filter <name-substring>   # subset by scenario name
+--max <N>                   # cap count
+--no-moves                  # skip key-sequence scenarios (default in justfile)
+--no-obsidian               # futo-notes only — debug the runner itself
+--headed                    # show Obsidian + chromium windows
+--visual                    # capture screenshots + run pixel diff (slow; opt-in)
+--visual-only               # restrict to VISUAL_SCENARIO_NAMES (implies --visual)
+```
+
+Exit code (one-shot and `factory-run`): `0` if `satisfaction === 1`, `1`
+otherwise, `2` on infra error.
+
+### How the daemon works
+
+`factory-up` runs the same boot sequence as one-shot (dev server,
+Obsidian launch, chromium connect, both `__driver`s installed) but then
+binds a Unix socket at `factory/captures/daemon.sock` and waits.
+
+Clients connect, send a single newline-delimited JSON command, and read
+NDJSON progress events back:
+
+| `cmd`        | Server emits                                   |
+|--------------|------------------------------------------------|
+| `run`        | `started` → `progress` × N → `summary`         |
+| `shutdown`   | `log` ack, then closes the socket and exits    |
+
+`factory-watch` chokidars the `live-preview/` capability, `liveMarkdownTransform.ts`,
+`MarkdownEditor.svelte`, the markdown styles, and the factory's own driver/
+diff sources. On change it sends a `run` with `reload: true`, which
+makes the daemon refresh the futo-notes page first so HMR drift can't
+lie. Saves while a run is mid-flight queue exactly one re-run.
+
+### Streaming output
+
+Both `factory-judge` and `factory-run` stream one line per scenario as
+it completes:
+
+```
+[  3/60] tag-basic                                OK
+[  4/60] tag-with-emoji                           1 div  — tag 5..12 (mark) — futo-notes has, obsidian missing
+```
+
+The first divergence's `detail` shows inline so you can Ctrl-C as soon
+as you've learned what you needed.
 
 ## Why this exists
 
@@ -128,83 +205,6 @@ Things that cost real time on the 2026-06-25 list/task reveal pass. Read these b
 - **Tear the daemon down before running the Playwright web suite.** The daemon owns vite on `:5173` *and* a chromium attached to it. While it's up, `pnpm exec playwright test` can't run: own-server mode dies with "5173 is already used", and `PLAYWRIGHT_REUSE_DEV_SERVER=1` reuse makes every test hit its 30s timeout (two chromiums fighting over one HMR server). `run down` first, then run Playwright, then reboot. (Also: pipe a Playwright run through `| tail` and you lose its real exit code — `tail` exits 0 even when every test failed.)
 - **Ad-hoc headless screenshots of the app render unstyled/blank.** A bare `chromium.launch()` + `goto('localhost:5173')` screenshot comes back white even though the DOM is fully present — theme tokens/fonts don't apply like they do on the daemon's themed page. Verify via `innerText` or the aria snapshot, not the pixels; or reuse the factory's own `captureEditorScreenshot` (it injects the neutral theme). Don't waste time chasing a "blank" screenshot — check the DOM.
 - **Registry restore is now crash-safe — but a boot-time kill still needs one more run to heal.** `prepareObsidianRegistry` sanitizes the factory vault out of the backup and refuses to overwrite an existing `obsidian.json.factory-bak`, so a run killed mid-flight no longer poisons the next run's backup (this previously stranded the user's Obsidian on the factory vault, with all real vaults closed). Cleanup still only runs on graceful exit / SIGINT / SIGTERM *after* boot — if you `kill -9` during the ~10s boot, `obsidian.json` stays pointed at the factory vault until the **next** factory command self-heals it (or restore by hand: drop the `fac701ffac701ff0` entry, reopen the real vault, delete `obsidian.json.factory-bak` + `fac701ffac701ff0.json`).
-
-## Running it
-
-Two modes: one-shot (boot → run → teardown) and a long-running daemon
-that keeps Obsidian + chromium up across runs. The daemon mode pays
-the ~10s boot tax once, then incremental runs are 0.5–8s instead of
-60–90s.
-
-```bash
-# One-shot — slowest, fully self-contained.
-just factory-judge                  # all no-moves scenarios, headless
-just factory-judge-headed           # same, with Obsidian + chromium visible
-just factory-judge -- --filter tag  # name substring
-just factory-judge -- --max 10      # cap count
-just factory-summary                # pretty-print last-run.json
-
-# Daemon — Obsidian + chromium stay up. Boot once, drive many runs.
-just factory-up                     # boot daemon (foreground; Ctrl-C tears down)
-just factory-run                    # run all scenarios (streams divergences live)
-just factory-run --filter cursor    # subset
-just factory-visual                 # curated visual subset only — captures screenshots
-                                    # + pixel diff + writes visual-report.html
-just factory-watch                  # re-run on save of editor source files
-just factory-down                   # tell daemon to shut down
-
-# Underneath all of the above:
-pnpm exec tsx factory/judge/run.ts                       # one-shot
-pnpm exec tsx factory/judge/run.ts daemon                # boot daemon
-pnpm exec tsx factory/judge/run.ts run [opts]            # client run
-pnpm exec tsx factory/judge/run.ts watch [opts]          # client watch
-pnpm exec tsx factory/judge/run.ts down                  # client shutdown
-
-# Common flags (all modes / both client and one-shot):
---filter <name-substring>   # subset by scenario name
---max <N>                   # cap count
---no-moves                  # skip key-sequence scenarios (default in justfile)
---no-obsidian               # futo-notes only — debug the runner itself
---headed                    # show Obsidian + chromium windows
---visual                    # capture screenshots + run pixel diff (slow; opt-in)
---visual-only               # restrict to VISUAL_SCENARIO_NAMES (implies --visual)
-```
-
-Exit code (one-shot and `factory-run`): `0` if `satisfaction === 1`, `1`
-otherwise, `2` on infra error.
-
-### How the daemon works
-
-`factory-up` runs the same boot sequence as one-shot (dev server,
-Obsidian launch, chromium connect, both `__driver`s installed) but then
-binds a Unix socket at `factory/captures/daemon.sock` and waits.
-
-Clients connect, send a single newline-delimited JSON command, and read
-NDJSON progress events back:
-
-| `cmd`        | Server emits                                   |
-|--------------|------------------------------------------------|
-| `run`        | `started` → `progress` × N → `summary`         |
-| `shutdown`   | `log` ack, then closes the socket and exits    |
-
-`factory-watch` chokidars the `live-preview/` capability, `liveMarkdownTransform.ts`,
-`MarkdownEditor.svelte`, the markdown styles, and the factory's own driver/
-diff sources. On change it sends a `run` with `reload: true`, which
-makes the daemon refresh the futo-notes page first so HMR drift can't
-lie. Saves while a run is mid-flight queue exactly one re-run.
-
-### Streaming output
-
-Both `factory-judge` and `factory-run` stream one line per scenario as
-it completes:
-
-```
-[  3/60] tag-basic                                OK
-[  4/60] tag-with-emoji                           1 div  — tag 5..12 (mark) — futo-notes has, obsidian missing
-```
-
-The first divergence's `detail` shows inline so you can Ctrl-C as soon
-as you've learned what you needed.
 
 ## Reading a report
 

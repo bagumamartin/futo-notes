@@ -33,7 +33,7 @@ From the monorepo root, prefer `just build`, `just tauri-dev`, `just test-unit`,
 
 ## Tauri MCP Shortcuts
 
-Use `webview-execute-js` against the live app and call:
+Use `webview_execute_js` against the live app and call:
 
 - `await window.__testSync.connect('http://127.0.0.1:3100', 'testing123')` on desktop
 - `await window.__testSync.status()`
@@ -51,7 +51,7 @@ Use `webview-execute-js` against the live app and call:
 
 | What changed | Run |
 |---|---|
-| Components / UI | `just build` → `pnpm run test -- <spec>` |
+| Components / UI | `just build` → `pnpm run test:e2e:smoke` minimum; `pnpm exec playwright test tests/<spec>.spec.ts` when a spec covers the area |
 | lib/ logic | `just build` → `just test-unit` |
 | CSS / Tailwind | `just build` → visual spot-check via screenshot |
 | Editor behavior | Above + manual test in `just tauri-dev` (CM6 quirks don't always show in Playwright) |
