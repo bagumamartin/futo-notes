@@ -57,9 +57,12 @@ compatibility requirements and must not be reintroduced.
 ## Watcher and atomicity
 
 - Every store mutation is serialized.
-- Before the first filesystem syscall, the store reports the complete planned
-  `FileChange` set through `BeforeWrite`; desktop registers those paths in the
-  one-shot watcher suppressor.
+- For each non-create logical commit unit, the store reports one complete
+  planned `FileChange` set through `BeforeWrite` before mutating any reported
+  logical path; read-only planning and hidden atomic staging may precede the
+  callback. Collision-allocating note creation retains no callback, and reset
+  reports visible Markdown removals while deleting every vault entry. Desktop
+  registers reported paths in the one-shot watcher suppressor.
 - Atomic Markdown writes use a flushed, short-named temporary file in the same
   directory followed by rename. Case/normalization-only renames use a hidden
   temp hop and restore the source if the second hop fails.

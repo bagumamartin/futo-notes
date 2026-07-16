@@ -7,7 +7,7 @@ use futo_notes_model::{make_preview, make_rich_preview, note_tags, split_id};
 use rayon::prelude::*;
 use walkdir::{DirEntry, WalkDir};
 
-use crate::{NoteMetadata, Snapshot, VaultFile};
+use crate::contract::{NoteMetadata, Snapshot, VaultFile};
 
 pub(crate) fn snapshot(root: &Path) -> Snapshot {
     let (paths, folders) = walk(root);
@@ -126,5 +126,29 @@ fn register_ancestors(folder: &str, folders: &mut BTreeSet<String>) {
         }
         current.push_str(component);
         folders.insert(current.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::test_support::TestRoot;
+
+    use super::*;
+
+    #[test]
+    fn visible_markdown_scan_preserves_nested_folders() {
+        let root = TestRoot::new("projection");
+        fs::create_dir_all(root.path().join("Empty/Nested")).unwrap();
+        fs::create_dir_all(root.path().join("Notes")).unwrap();
+        fs::write(root.path().join("Notes/Plan.md"), "#tag\nbody").unwrap();
+        fs::write(root.path().join(".hidden.md"), "hidden").unwrap();
+        fs::write(root.path().join("foreign.txt"), "foreign").unwrap();
+
+        let snapshot = snapshot(root.path());
+
+        assert_eq!(snapshot.notes.len(), 1);
+        assert_eq!(snapshot.notes[0].id, "Notes/Plan");
+        assert_eq!(snapshot.notes[0].tags, ["tag"]);
+        assert_eq!(snapshot.folders, ["Empty", "Empty/Nested", "Notes"]);
     }
 }

@@ -33,7 +33,12 @@ TypeScript handles reactive note projection state, preferences, and sync coordin
 
 - **Atomic writes**: `LocalNoteStore` uses `futo_notes_core::files::write_atomic_text()` (flushed same-directory temp + rename). TypeScript does not write Markdown.
 - **Path safety**: pushed DOWN into the crates — `futo_notes_core::files::safe_note_path` and `futo-notes-model`'s folder primitives. Desktop code resolves the vault only through `vault_location.rs`; compatibility commands may not hand-build paths. TypeScript has `pathSafety.ts` for paths it forms before a command call.
-- **Filesystem watcher**: `filesystem_watcher.rs` watches the vault for external edits and emits `fs:change`. The store's `BeforeWrite` projection registers every affected path before the first filesystem syscall. Suppression is one-shot, so it cannot hide a later external edit inside the five-second expiry window.
+- **Filesystem watcher**: `filesystem_watcher.rs` watches the vault for external edits and emits
+  `fs:change`. For each non-create logical commit unit, the store's `BeforeWrite` projection
+  registers the complete affected-path plan before mutation of any reported logical path;
+  read-only planning and hidden atomic staging may precede it. Collision-allocating creates retain
+  no callback, and reset reports visible Markdown removals only. Suppression is one-shot, so it
+  cannot hide a later external edit inside the five-second expiry window.
 - **Platform configs**: `#[cfg(target_os = "...")]` and `#[cfg(debug_assertions)]` for platform/build-specific behavior.
 
 ## Dev Ports

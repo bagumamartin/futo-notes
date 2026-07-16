@@ -9,7 +9,7 @@ pub(crate) fn unique_note_id(
     exclude: Option<&str>,
 ) -> Result<String, String> {
     ensure_safe_note_id(wanted)?;
-    let occupied = crate::vault::note_paths(root)
+    let occupied = crate::vault_projection::note_paths(root)
         .into_iter()
         .map(|(id, _)| id)
         .filter(|id| Some(id.as_str()) != exclude)
@@ -31,11 +31,7 @@ pub(crate) fn unique_against(wanted: &str, occupied: &HashSet<String>) -> String
     unreachable!()
 }
 
-/// Whether `candidate` is `wanted` itself or one of the numeric collision
-/// suffixes `unique_against` mints (`<wanted>-2`, `<wanted>-3`, ...). Kept
-/// beside `unique_against` so the `-<n>` suffix format lives in one place — used
-/// to recognise a note a park of `wanted` could have produced WITHOUT matching a
-/// merely similarly-named note ("<wanted> draft"), which `starts_with` did.
+/// Restricts recovery idempotency to names the collision allocator can mint.
 pub(crate) fn is_unique_variant(wanted: &str, candidate: &str) -> bool {
     candidate == wanted
         || candidate
@@ -70,4 +66,30 @@ pub(crate) fn folder_path(root: &Path, folder: &str) -> Result<PathBuf, String> 
 
 pub(crate) fn note_path(root: &Path, id: &str) -> Result<PathBuf, String> {
     safe_note_path(root, id)
+}
+
+pub(crate) fn note_filename(id: &str) -> String {
+    format!("{id}.md")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocation_uses_cross_platform_collision_keys() {
+        let occupied = HashSet::from(["Note".to_owned(), "Note-2".to_owned()]);
+
+        assert_eq!(unique_against("note", &occupied), "note-3");
+    }
+
+    #[test]
+    fn recovery_variant_matching_excludes_similar_user_names() {
+        assert!(is_unique_variant("Note (recovered)", "Note (recovered)"));
+        assert!(is_unique_variant("Note (recovered)", "Note (recovered)-2"));
+        assert!(!is_unique_variant(
+            "Note (recovered)",
+            "Note (recovered) draft"
+        ));
+    }
 }

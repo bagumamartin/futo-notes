@@ -239,9 +239,12 @@ file (auth headers, try/parse/catch, validation), check whether a shared helper 
 ### Code — Rust
 - Tauri local-note commands are projections over the one `LocalNoteStore` in `AppState`; do not
   recreate filesystem/search workflow logic in an adapter.
-- `LocalNoteStore` serializes each note workflow and invokes its `BeforeWrite` hook for every
-  affected filename **before** the first filesystem syscall. Desktop maps that hook to typed
-  one-shot watcher suppression.
+- `LocalNoteStore` serializes each note workflow. For each non-create logical commit unit, it
+  invokes `BeforeWrite` once with the complete affected `FileChange` set before mutating any
+  reported logical path; read-only planning and hidden atomic staging may precede the callback.
+  Collision-allocating note creation (create/save-new/seed/recovery) retains its no-callback
+  contract, and reset reports visible Markdown removals while deleting every vault entry. Desktop
+  maps the callback to typed one-shot watcher suppression.
 - Tempdirs in tests are hand-rolled (`temp_dir().join(format!(...))` + `AtomicU32` counter + pid)
   — no `tempfile` crate. Env-var tests serialize on a `static Mutex`.
 - FFI errors are `#[derive(uniffi::Error, thiserror::Error)]` enums. The FFI builds use the dev

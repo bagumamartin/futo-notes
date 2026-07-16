@@ -236,7 +236,8 @@ confirmation, not surfaced as a per-folder count. → NoteListView.swift
   field stays disabled but quiet. On a case-insensitive sibling match the dialog
   shows "A folder with this name already exists", with the name cleaned via the
   shared Rust `sanitizeTitle`. A hard guard in `createFolder` also blocks the
-  idempotent `create_dir_all` from silently merging into an existing folder. →
+  idempotent `create_dir_all` from silently merging into an existing folder;
+  the shared Store boundary returns exact error `folder already exists`. →
   folderOperations.ts, NewFolderDialog.kt, NoteListView.swift
 - A folder can be renamed; the rename updates every note path beneath it and
   rewrites wikilinks pointing at those notes. On **Tauri** rename is in the

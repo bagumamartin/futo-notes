@@ -123,7 +123,7 @@
           "pattern": "right\\.modificationTime\\s*-\\s*left\\.modificationTime\\s*\\|\\|\\s*left\\.id\\.localeCompare\\(right\\.id\\)"
         },
         {
-          "location": "crates/futo-notes-store/src/vault.rs",
+          "location": "crates/futo-notes-store/src/vault_projection.rs",
           "pattern": "right\\s*\\.modified_ms\\s*\\.cmp\\(&left\\.modified_ms\\)"
         },
         {

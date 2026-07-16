@@ -83,7 +83,7 @@ outputs are structured (JSON). They live in a hidden folder:
 
 Repo facts that shape this:
 
-- the note scan already skips dot-entries (`crates/futo-notes-store/src/vault.rs`,
+- the note scan already skips dot-entries (`crates/futo-notes-store/src/vault_projection.rs`,
   the `walk`/`visible` filter),
   so `.generated/` is invisible to every client's note list **today, for free**.
 - The sync orchestrator skips hidden dirs **and** only syncs `.md`
