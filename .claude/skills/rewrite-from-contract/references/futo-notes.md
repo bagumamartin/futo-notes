@@ -64,7 +64,7 @@ before judging native shells (M9). Whole umbrella before merge: `just check`.
 
 - **Conformance-locked pairs (§12)**: note rules exist in TS (`packages/editor`) AND Rust.
   A rewrite of either side must keep `tests/conformance/*` green bit-for-bit or change both
-  sides + regenerate fixtures (§7.3). The fixtures ARE part of the contract.
+  sides + regenerate fixtures (§7.3 in docs/agents/quality-bars.md). The fixtures ARE part of the contract.
 - **Drift registry** (`just check-drift` via arch-gate): registered multi-copy concepts
   (path safety, notes-root split, image extensions, sort order, bridge handling) — a rewrite
   that touches one copy touches all, and the registry must stay consistent.
