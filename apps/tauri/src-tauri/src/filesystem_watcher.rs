@@ -1,10 +1,10 @@
 //! Vault filesystem watcher and self-write event suppression.
 //!
 //! Commands mutate the vault optimistically from the frontend. Before a Rust
-//! mutation touches disk it registers the affected relative paths here; the
-//! corresponding `notify` echo is consumed exactly once.
+//! mutation touches disk it registers the affected changes here; each matching
+//! `notify` echo consumes one token.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -22,49 +22,149 @@ const RENAME_PAIR_TIMEOUT_MS: i64 = 500;
 
 #[derive(Clone, Default)]
 pub(crate) struct WatcherSuppression {
-    entries: Arc<Mutex<HashMap<String, i64>>>,
+    entries: Arc<Mutex<HashMap<SuppressionKey, VecDeque<i64>>>>,
 }
 
 impl WatcherSuppression {
-    pub(crate) fn register(&self, relative_path: &str) {
+    pub(crate) fn register(&self, change: &futo_notes_store::FileChange) {
         if let Ok(mut entries) = self.entries.lock() {
             let now = futo_notes_core::files::now_ms();
-            entries.insert(relative_path.to_owned(), now + SUPPRESSION_WINDOW_MS);
-            entries.retain(|_, expiry| *expiry > now);
+            let expiry = now + SUPPRESSION_WINDOW_MS;
+            match change {
+                futo_notes_store::FileChange::Changed(path) => {
+                    register_key(&mut entries, SuppressionKey::Changed(path.clone()), expiry)
+                }
+                futo_notes_store::FileChange::Removed(path) => {
+                    register_key(&mut entries, SuppressionKey::Removed(path.clone()), expiry)
+                }
+                futo_notes_store::FileChange::Renamed { from, to } => {
+                    register_key(
+                        &mut entries,
+                        SuppressionKey::RenameFrom(from.clone()),
+                        expiry,
+                    );
+                    register_key(&mut entries, SuppressionKey::RenameTo(to.clone()), expiry);
+                }
+            }
+            retain_unexpired(&mut entries, now);
         }
     }
 
-    fn consume(&self, relative_path: &str) -> bool {
-        let Ok(mut entries) = self.entries.lock() else {
-            return false;
-        };
-        let now = futo_notes_core::files::now_ms();
-        entries.retain(|_, expiry| *expiry > now);
-        entries.remove(relative_path).is_some()
+    pub(crate) fn register_path(&self, relative_path: &str) {
+        if let Ok(mut entries) = self.entries.lock() {
+            let now = futo_notes_core::files::now_ms();
+            register_key(
+                &mut entries,
+                SuppressionKey::Any(relative_path.to_owned()),
+                now + SUPPRESSION_WINDOW_MS,
+            );
+            retain_unexpired(&mut entries, now);
+        }
     }
 
-    fn consume_rename(&self, from: &str, to: &str) -> bool {
+    fn consume(&self, change: &futo_notes_store::FileChange) -> bool {
         let Ok(mut entries) = self.entries.lock() else {
             return false;
         };
         let now = futo_notes_core::files::now_ms();
-        entries.retain(|_, expiry| *expiry > now);
-        if entries.contains_key(from) && entries.contains_key(to) {
-            entries.remove(from);
-            entries.remove(to);
-            true
-        } else {
-            false
+        retain_unexpired(&mut entries, now);
+        match change {
+            futo_notes_store::FileChange::Changed(path) => consume_first(
+                &mut entries,
+                [
+                    SuppressionKey::Changed(path.clone()),
+                    SuppressionKey::RenameTo(path.clone()),
+                    SuppressionKey::Any(path.clone()),
+                ],
+            ),
+            futo_notes_store::FileChange::Removed(path) => consume_first(
+                &mut entries,
+                [
+                    SuppressionKey::Removed(path.clone()),
+                    SuppressionKey::RenameFrom(path.clone()),
+                    SuppressionKey::Any(path.clone()),
+                ],
+            ),
+            futo_notes_store::FileChange::Renamed { from, to } => {
+                consume_pair(
+                    &mut entries,
+                    SuppressionKey::RenameFrom(from.clone()),
+                    SuppressionKey::RenameTo(to.clone()),
+                ) || consume_pair(
+                    &mut entries,
+                    SuppressionKey::Any(from.clone()),
+                    SuppressionKey::Any(to.clone()),
+                )
+            }
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn contains(&self, relative_path: &str) -> bool {
-        self.entries
-            .lock()
-            .map(|entries| entries.contains_key(relative_path))
-            .unwrap_or(false)
+    pub(crate) fn consume_registered(&self, change: &futo_notes_store::FileChange) -> bool {
+        self.consume(change)
     }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SuppressionKey {
+    Changed(String),
+    Removed(String),
+    RenameFrom(String),
+    RenameTo(String),
+    Any(String),
+}
+
+fn register_key(
+    entries: &mut HashMap<SuppressionKey, VecDeque<i64>>,
+    key: SuppressionKey,
+    expiry: i64,
+) {
+    entries.entry(key).or_default().push_back(expiry);
+}
+
+fn retain_unexpired(entries: &mut HashMap<SuppressionKey, VecDeque<i64>>, now: i64) {
+    entries.retain(|_, expiries| {
+        expiries.retain(|expiry| *expiry > now);
+        !expiries.is_empty()
+    });
+}
+
+fn consume_key(entries: &mut HashMap<SuppressionKey, VecDeque<i64>>, key: &SuppressionKey) -> bool {
+    let Some(expiries) = entries.get_mut(key) else {
+        return false;
+    };
+    expiries.pop_front();
+    if expiries.is_empty() {
+        entries.remove(key);
+    }
+    true
+}
+
+fn consume_first<const N: usize>(
+    entries: &mut HashMap<SuppressionKey, VecDeque<i64>>,
+    keys: [SuppressionKey; N],
+) -> bool {
+    keys.iter().any(|key| consume_key(entries, key))
+}
+
+fn consume_pair(
+    entries: &mut HashMap<SuppressionKey, VecDeque<i64>>,
+    from: SuppressionKey,
+    to: SuppressionKey,
+) -> bool {
+    let available = if from == to {
+        entries
+            .get(&from)
+            .is_some_and(|expiries| expiries.len() >= 2)
+    } else {
+        entries.contains_key(&from) && entries.contains_key(&to)
+    };
+    if !available {
+        return false;
+    }
+    consume_key(entries, &from);
+    consume_key(entries, &to);
+    true
 }
 
 #[derive(Default)]
@@ -146,13 +246,13 @@ impl EventSink {
         if !lower.ends_with(".md") && !lower.ends_with(".txt") {
             return;
         }
-        if self.suppression.consume(relative_path) {
-            return;
-        }
         let change = match kind {
             "unlink" => futo_notes_store::FileChange::Removed(relative_path.to_owned()),
             _ => futo_notes_store::FileChange::Changed(relative_path.to_owned()),
         };
+        if self.suppression.consume(&change) {
+            return;
+        }
         self.app.state::<AppState>().notes.observe(change);
         let _ = self.app.emit(
             "fs:change",
@@ -161,16 +261,14 @@ impl EventSink {
     }
 
     fn rename(&self, from: &str, to: &str) {
-        if self.suppression.consume_rename(from, to) {
+        let change = futo_notes_store::FileChange::Renamed {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        };
+        if self.suppression.consume(&change) {
             return;
         }
-        self.app
-            .state::<AppState>()
-            .notes
-            .observe(futo_notes_store::FileChange::Renamed {
-                from: from.to_owned(),
-                to: to.to_owned(),
-            });
+        self.app.state::<AppState>().notes.observe(change);
         let _ = self.app.emit(
             "fs:change",
             serde_json::json!({ "type": "rename", "filename": to, "from": from }),
@@ -363,41 +461,62 @@ mod tests {
     }
 
     #[test]
-    fn suppression_is_one_shot() {
+    fn duplicate_suppressions_are_counted_and_consumed_once_each() {
         let suppression = WatcherSuppression::default();
-        suppression.register("note.md");
-        assert!(suppression.consume("note.md"));
-        assert!(!suppression.consume("note.md"));
+        let change = futo_notes_store::FileChange::Changed("note.md".to_owned());
+        suppression.register(&change);
+        suppression.register(&change);
+        assert!(suppression.consume(&change));
+        assert!(suppression.consume(&change));
+        assert!(!suppression.consume(&change));
     }
 
     #[test]
     fn expired_suppression_is_not_consumed() {
         let suppression = WatcherSuppression::default();
-        suppression
-            .entries
-            .lock()
-            .unwrap()
-            .insert("note.md".to_owned(), 0);
-        assert!(!suppression.consume("note.md"));
-        assert!(!suppression.contains("note.md"));
+        let change = futo_notes_store::FileChange::Changed("note.md".to_owned());
+        suppression.entries.lock().unwrap().insert(
+            SuppressionKey::Changed("note.md".to_owned()),
+            VecDeque::from([0]),
+        );
+        assert!(!suppression.consume(&change));
+        assert!(suppression.entries.lock().unwrap().is_empty());
     }
 
     #[test]
     fn rename_consumes_both_paths_atomically() {
         let suppression = WatcherSuppression::default();
-        suppression.register("old.md");
-        suppression.register("new.md");
-        assert!(suppression.consume_rename("old.md", "new.md"));
-        assert!(!suppression.consume("old.md"));
-        assert!(!suppression.consume("new.md"));
+        let rename = futo_notes_store::FileChange::Renamed {
+            from: "old.md".to_owned(),
+            to: "new.md".to_owned(),
+        };
+        suppression.register(&rename);
+        assert!(suppression.consume(&rename));
+        assert!(!suppression.consume(&rename));
     }
 
     #[test]
     fn partial_rename_registration_consumes_neither_path() {
         let suppression = WatcherSuppression::default();
-        suppression.register("old.md");
-        assert!(!suppression.consume_rename("old.md", "new.md"));
-        assert!(suppression.contains("old.md"));
+        suppression.register_path("old.md");
+        let rename = futo_notes_store::FileChange::Renamed {
+            from: "old.md".to_owned(),
+            to: "new.md".to_owned(),
+        };
+        assert!(!suppression.consume(&rename));
+        assert!(suppression.consume(&futo_notes_store::FileChange::Removed("old.md".to_owned())));
+    }
+
+    #[test]
+    fn unpaired_rename_events_consume_the_typed_rename() {
+        let suppression = WatcherSuppression::default();
+        suppression.register(&futo_notes_store::FileChange::Renamed {
+            from: "old.md".to_owned(),
+            to: "new.md".to_owned(),
+        });
+        assert!(suppression.consume(&futo_notes_store::FileChange::Removed("old.md".to_owned())));
+        assert!(suppression.consume(&futo_notes_store::FileChange::Changed("new.md".to_owned())));
+        assert!(!suppression.consume(&futo_notes_store::FileChange::Changed("new.md".to_owned())));
     }
 
     #[test]

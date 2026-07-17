@@ -23,7 +23,7 @@ pub(super) async fn run_manual(app: &AppHandle, state: &AppState) -> Result<Sync
         );
     };
     let suppression = state.watcher.suppression();
-    let pre_write = move |filename: &str| suppression.register(filename);
+    let pre_write = move |filename: &str| suppression.register_path(filename);
     let summary = state.sync.sync(&root, &progress, &pre_write).await?;
     Ok(SyncSummary::from(&summary))
 }
@@ -32,7 +32,7 @@ pub(super) async fn start_live(app: &AppHandle, state: &AppState) -> Result<(), 
     let root = crate::vault_location::root(app)?;
     let suppression = state.watcher.suppression();
     let pre_write: Arc<futo_notes_sync::PreWrite> =
-        Arc::new(move |filename: &str| suppression.register(filename));
+        Arc::new(move |filename: &str| suppression.register_path(filename));
     let listener: Arc<dyn SyncSessionListener> = Arc::new(TauriSyncListener { app: app.clone() });
     state.sync.start_live(root, listener, pre_write).await?;
     Ok(())

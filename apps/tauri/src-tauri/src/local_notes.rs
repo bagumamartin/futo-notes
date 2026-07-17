@@ -18,13 +18,7 @@ struct DesktopBeforeWrite(WatcherSuppression);
 impl BeforeWrite for DesktopBeforeWrite {
     fn before_write(&self, changes: &[FileChange]) {
         for change in changes {
-            match change {
-                FileChange::Changed(path) | FileChange::Removed(path) => self.0.register(path),
-                FileChange::Renamed { from, to } => {
-                    self.0.register(from);
-                    self.0.register(to);
-                }
-            }
+            self.0.register(change);
         }
     }
 }
@@ -275,13 +269,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn desktop_projection_registers_both_sides_of_a_rename() {
+    fn desktop_projection_suppresses_the_complete_save_sequence_once() {
         let suppression = WatcherSuppression::default();
-        DesktopBeforeWrite(suppression.clone()).before_write(&[FileChange::Renamed {
+        let changed_old = FileChange::Changed("old.md".into());
+        let renamed = FileChange::Renamed {
             from: "old.md".into(),
             to: "new.md".into(),
-        }]);
-        assert!(suppression.contains("old.md"));
-        assert!(suppression.contains("new.md"));
+        };
+        let changed_new = FileChange::Changed("new.md".into());
+        DesktopBeforeWrite(suppression.clone()).before_write(&[
+            changed_old.clone(),
+            renamed.clone(),
+            changed_new.clone(),
+        ]);
+
+        assert!(suppression.consume_registered(&changed_old));
+        assert!(suppression.consume_registered(&renamed));
+        assert!(suppression.consume_registered(&changed_new));
+        assert!(!suppression.consume_registered(&changed_new));
     }
 }
