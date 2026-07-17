@@ -306,3 +306,15 @@ until discovery's top candidate no longer clears the payoff bar.
   protocol harness) and 1b (Android JVM tests → CI) dispatched to
   implementation agents in isolated worktrees; branches to be reviewed before
   push + one-at-a-time MR pipelines per standing rules.
+- 2026-07-17 (later): **Runs 1a/1b/1c all delivered.** !101 decision record
+  MERGED; !102 (31-test futoBridge harness, new CI job green on its own MR),
+  !103 (Android JVM tests on the tag path + junit + zero-tests guard), !104
+  (FutoNotesNativeTests: server-url fixture lock closing the §12 Swift hole,
+  bridge call-surface guard, 9 tests green on futo-qa-4) — each Codex-reviewed,
+  all findings fixed same-day. iOS CI test task deferred per M13 (needs an
+  MR-exercised Cirrus sibling job — queued follow-up alongside L1-5 Kotlin
+  full-fixture read). **Flake watch:** `delete vs edit` cross-platform scenario
+  failed once on !102's pipeline (26/27; sibling !103 pipeline green on the
+  same base; scenario already had one determinism fix, 3a0fdd21) — SECOND
+  flake episode for this scenario, so per the flake rule the next occurrence
+  must be root-caused, not retried.
