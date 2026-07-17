@@ -29,8 +29,12 @@ filter note IDs directly rather than borrowing the full-text engine.
 
 ## Guard
 
-- `notes.test.ts` asserts startup never reads or writes
-  `.search-index-v1.json`.
-- `searchEngineNotify.test.ts` asserts an authoritative empty Rust result does
-  not fall through to another search implementation.
+- The startup no-index assertion (`.search-index-v1.json` is never read or
+  written) and the no-fallback assertion (an authoritative empty Rust result
+  never falls through to another search implementation) were originally carried
+  by `src/lib/notes.test.ts` and `src/features/search/searchEngineNotify.test.ts`.
+  Both were retired with the duplicate MiniSearch index — the first migrated
+  into the browser/native boundary acceptance suite, the second became obsolete
+  once no second search implementation remained to fall through to. See the
+  disposition ledger in `docs/learnings/local-note-engine-rewrite.md`.
 - `docs/spec/search.md` records Rust/Tantivy as the sole full-text owner.
