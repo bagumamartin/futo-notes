@@ -106,8 +106,57 @@ Bounded, ~a day, all on the Linux host:
 Run the skill's discovery mode: ranked candidates with evidence + sharp cut
 line, no implementation, orchestrator + Justin pick. Known candidates to score:
 apps/tauri command layer (post-!82 residue), appState/preferences/config,
-scripts/ (28+ node scripts), factory/ harness. Constraint: editor surface
-(CM6/markdown-spec territory) FROZEN until the native-editor decision.
+scripts/ (28+ node scripts), factory/ harness. Constraint updated 2026-07-17:
+the native-editor decision is DEFERRED (CM6 stays shipping on all platforms —
+editor-decision.md §6 addendum on main); CM6 *semantics* (markdown-spec
+territory) stay frozen as the kept core, and the editor *scaffolding* is now
+in scope — queue below.
+
+### Editor scaffolding queue (adopted 2026-07-17, Justin's direction)
+
+Scoping evidence (2026-07-17 mapping session): the kept CM6 core is the
+best-contracted code in the repo (268 markdown-spec cases + conformance
+fixtures + ~124 Playwright tests) and post-!79 has no giant owner; the
+scaffolding is largely prose-contracted — src/editor-embed (506 LOC routing
+every native seam behavior) has ZERO tests, Android JVM seam tests are wired
+into no pipeline (M14-class), iOS has no test target, and the two native
+editor screens hand-mirror the session state machine (~15 named data-loss
+fixes as call-site ordering invariants; live divergence: Android background
+flush silently drops SkippedChanged drafts where iOS parks a conflict copy).
+
+1. **Run 1a — embed/bridge protocol harness** (contract-creation, no prod
+   changes): fake-host Playwright suite against the built editor.html locking
+   the futoBridge v6 protocol (ready/version handshake, change-echo
+   suppression, exec map, openNote/openUrl, image round-trips, setNotes
+   resolution, setTheme/setNativeToolbar) + CI job. IN FLIGHT.
+2. **Run 1b — Android JVM seam tests into CI** (testDebugUnitTest appears in
+   no pipeline). IN FLIGHT.
+3. **Run 1c — iOS test target** (Mac-gated; = Workstream C item 3;
+   prerequisite for any Swift-shell rewrite).
+4. **Run 2 — mobile editor-session rewrite** (the real rewrite; mobile twin
+   of !80): one Rust-owned session workflow (adopt/3-way-conflict/flush/rename
+   ordering) in futo-notes-store/FFI; NoteEditorView.swift /
+   NoteEditorScreen.kt become thin projections. Kills the SkippedChanged
+   divergence as a shared rule. Renderer-agnostic — pays off even if the
+   native transition later resumes. Expect the full !82-style review ladder
+   (flush/rename atomicity). Gated on Runs 1a–1c.
+5. **Run 3 — embed+bridge consolidation**: generate the host→editor direction
+   (11 FutoEditor.* calls are free-floating evaluateJavaScript strings),
+   unify version-mismatch semantics (iOS hard-fails blank vs Android
+   warn-continue), fold echo suppression into the contract, dedupe the 4×
+   image-insertion. Pruning decision pending Justin: EmbedToolbar/browser
+   fallback (~194 LOC) is unreachable in every shipping config but spec-
+   recorded as a deliberate fallback — dropping it needs explicit approval.
+6. **Run 4 — web-core hygiene** (/simplify-grade, NOT a rewrite): module-level
+   singletons (image caches, reveal flags, keyboard $state), duplicate echo
+   filter (MarkdownEditor doc-length heuristic vs noteSession echo filter),
+   dev fixtures (391 LOC) out of production modules.
+
+Out of scope by decision: WKWebView/WebView host internals (private-API
+swizzles, keyboard timing retries, reparenting) — least contractable, churn
+settled since May, and first deleted if the native transition resumes.
+Revisit only if CM6-forever becomes permanent (then the E6 bridge focus/IME
+protocol program is the vehicle).
 
 Loop: discovery → rewrite (worktree, ledger, external gate) → Codex review →
 device QA where shells are touched → merge → re-measure ratchets → repeat,
@@ -250,3 +299,10 @@ until discovery's top candidate no longer clears the payoff bar.
   was the successful Cargo cache archive, not test execution. GitLab reports
   zero open MRs. Per Justin's instruction, orchestration stops here; no
   prevention/discovery workstream is dispatched in this run.
+- 2026-07-17: **Editor direction set (Justin): CM6 stays for now** — native
+  transition deferred (editor-decision.md §6 addendum on main). Editor-surface
+  freeze lifted for SCAFFOLDING; semantics stay frozen as the kept core.
+  Editor scaffolding queue added under Workstream D. Runs 1a (embed/bridge
+  protocol harness) and 1b (Android JVM tests → CI) dispatched to
+  implementation agents in isolated worktrees; branches to be reviewed before
+  push + one-at-a-time MR pipelines per standing rules.
