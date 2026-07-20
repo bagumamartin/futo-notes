@@ -478,7 +478,10 @@ class ImageWidget extends WidgetType {
 }
 
 class BulletWidget extends WidgetType {
-  constructor(private indent: number = 0) {
+  constructor(
+    private indent: number = 0,
+    private sourceSpaceVisible: boolean = true,
+  ) {
     super();
   }
 
@@ -487,11 +490,11 @@ class BulletWidget extends WidgetType {
     span.className = 'cm-md-bullet';
     const glyphs = ['•', '◦', '▪'];
     span.textContent = glyphs[this.indent % 3];
-    // Small padding-right (not 8px — the literal space char in the doc
-    // is no longer replaced; see processListItem). Together they keep
-    // the visible gap close to the pre-fix value while leaving Android
-    // Chrome a real text node to position its caret in.
-    span.style.cssText = `padding-right: 4px; color: #666;`;
+    // Standard live preview keeps the literal source space for Android's
+    // native caret placement. The always-hidden rich editor replaces the
+    // complete marker and supplies the whole visual gap here so that source
+    // whitespace never becomes an invisible, editable caret stop.
+    span.style.cssText = `padding-right: ${this.sourceSpaceVisible ? 4 : 8}px; color: #666;`;
     return span;
   }
 
@@ -500,7 +503,9 @@ class BulletWidget extends WidgetType {
   }
 
   eq(other: any): boolean {
-    return other instanceof BulletWidget && other.indent === this.indent;
+    return other instanceof BulletWidget &&
+      other.indent === this.indent &&
+      other.sourceSpaceVisible === this.sourceSpaceVisible;
   }
 }
 
@@ -793,6 +798,7 @@ class MarkdownParser {
 // Main Plugin
 class LiveMarkdownPlugin implements PluginValue {
   decorations: DecorationSet = Decoration.none;
+  atomicRanges: DecorationSet = Decoration.none;
   lastTreeLength: number = 0;
   lastCursorLine: number = -1;
   lastCursorPos: number = -1;
@@ -831,6 +837,7 @@ class LiveMarkdownPlugin implements PluginValue {
       this.compositionSuspended = true;
       if (update.docChanged) {
         this.decorations = this.decorations.map(update.changes);
+        this.atomicRanges = this.atomicRanges.map(update.changes);
       }
       return;
     }
@@ -908,6 +915,7 @@ class LiveMarkdownPlugin implements PluginValue {
 
   private buildDecorations(view: EditorView): DecorationSet {
     if (view.composing || view.compositionStarted) {
+      this.atomicRanges = Decoration.none;
       return Decoration.none;
     }
 
@@ -1036,6 +1044,7 @@ class LiveMarkdownPlugin implements PluginValue {
 
     // Build decoration ranges
     const ranges: any[] = [];
+    const atomicRanges: any[] = [];
     for (const d of decorations) {
       try {
         if (d.value.startSide !== undefined || d.value.endSide !== undefined) {
@@ -1045,7 +1054,9 @@ class LiveMarkdownPlugin implements PluginValue {
           // Replace decoration without widget: removes the range from the DOM
           // entirely so CM6 coordinate mapping matches the visible text.
           if (d.from !== d.to) {
-            ranges.push(Decoration.replace({}).range(d.from, d.to));
+            const range = Decoration.replace({}).range(d.from, d.to);
+            ranges.push(range);
+            atomicRanges.push(range);
           }
         } else if (d.value.class !== undefined && d.value.widget === undefined) {
           // Mark decoration - skip if empty (from === to). Clip the
@@ -1068,7 +1079,9 @@ class LiveMarkdownPlugin implements PluginValue {
           ranges.push(Decoration.widget(widgetSpec).range(d.from));
         } else if (d.value.widget !== undefined && d.from !== d.to) {
           // Replace decoration (hide text with widget)
-          ranges.push(Decoration.replace({ widget: d.value.widget }).range(d.from, d.to));
+          const range = Decoration.replace({ widget: d.value.widget }).range(d.from, d.to);
+          ranges.push(range);
+          atomicRanges.push(range);
         }
       } catch (e) {
         // Skip invalid decorations
@@ -1094,6 +1107,12 @@ class LiveMarkdownPlugin implements PluginValue {
       }
     }
 
+    // Standard live preview deliberately allows the caret to enter a rendered
+    // marker so that its Markdown source can reveal. Only the always-hidden
+    // rich-text experiment treats replacement decorations as atomic.
+    this.atomicRanges = keepsMarkdownSyntaxHidden(view)
+      ? Decoration.set(atomicRanges, true)
+      : Decoration.none;
     return Decoration.set(ranges, true);
   }
 
@@ -1669,7 +1688,9 @@ class LiveMarkdownPlugin implements PluginValue {
           decorations.push({
             from: seg.from,
             to: seg.to,
-            value: { class: revealMarker ? `cm-md-quote-marker cm-md-quote-marker-${seg.level}` : `cm-md-quote-marker-hidden cm-md-quote-marker-${seg.level}` }
+            value: keepsMarkdownSyntaxHidden(view) && !revealMarker
+              ? { replace: true }
+              : { class: revealMarker ? `cm-md-quote-marker cm-md-quote-marker-${seg.level}` : `cm-md-quote-marker-hidden cm-md-quote-marker-${seg.level}` }
           });
         }
         // Match Obsidian: emit a mark decoration over the quote text body
@@ -1922,6 +1943,7 @@ class LiveMarkdownPlugin implements PluginValue {
     if (bulletMatch) {
       const fullMarkerLen = bulletMatch[0].length;
       const contentStart = from + fullMarkerLen;
+      const alwaysHidden = keepsMarkdownSyntaxHidden(view);
       const revealed = selectionWithinMarkerRange(
         view.hasFocus,
         view.state.selection.ranges,
@@ -1940,17 +1962,15 @@ class LiveMarkdownPlugin implements PluginValue {
           value: { class: 'cm-md-inline-marker' }
         });
       } else {
-        // Replace ONLY the marker character with the bullet widget; leave
-        // the trailing whitespace in the document. Without that real text
-        // node, Android Chrome can't position its DOM selection between
-        // the widget and the bullet text — the caret anchors at the line's
-        // left edge regardless of CM6's actual selection state. (See
-        // bug-f80730c4 from 2026-05-01.)
+        // Standard live preview replaces only the marker character and keeps
+        // the trailing source space for Android caret placement. The
+        // always-hidden rich editor replaces the whole marker so the user can
+        // never select or stop on invisible syntax.
         decorations.push({
           from,
-          to: from + 1,
+          to: alwaysHidden ? contentStart : from + 1,
           value: {
-            widget: new BulletWidget(indentLevel),
+            widget: new BulletWidget(indentLevel, !alwaysHidden),
             // Decoration.replace + widget is a point widget; no `side`
             // override — CM6 places it where the replaced range was.
           }
@@ -2263,6 +2283,11 @@ class LiveMarkdownPlugin implements PluginValue {
   }
 }
 
-export const liveMarkdownTransform = ViewPlugin.fromClass(LiveMarkdownPlugin, {
+const liveMarkdownPlugin = ViewPlugin.fromClass(LiveMarkdownPlugin, {
   decorations: (v) => v.decorations
 });
+
+export const liveMarkdownTransform = [
+  liveMarkdownPlugin,
+  EditorView.atomicRanges.of((view) => view.plugin(liveMarkdownPlugin)?.atomicRanges ?? Decoration.none),
+];

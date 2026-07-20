@@ -1,6 +1,14 @@
-import { cursorLineDown, cursorLineUp } from '@codemirror/commands';
+import {
+  cursorCharLeft,
+  cursorCharRight,
+  cursorLineDown,
+  cursorLineUp,
+  selectCharLeft,
+  selectCharRight,
+} from '@codemirror/commands';
 import { EditorSelection, Prec } from '@codemirror/state';
 import { keymap, type EditorView } from '@codemirror/view';
+import { alwaysHideMarkdownSyntax } from './liveMarkdownTransform';
 
 interface CursorCoords {
   lineNumber: number;
@@ -111,7 +119,149 @@ function moveByVisualLine(view: EditorView, direction: 'up' | 'down'): boolean {
   return true;
 }
 
+function visibleOffsetAt(view: EditorView, position: number): number | null {
+  try {
+    const dom = view.domAtPos(position);
+    const range = document.createRange();
+    range.selectNodeContents(view.contentDOM);
+    range.setEnd(dom.node, dom.offset);
+    return range.toString().length;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * In the always-hidden experiment, Markdown delimiters are atomic source
+ * ranges but still create two source positions at one rendered caret
+ * location. Tiptap has only the rendered position, so one ArrowLeft/Right
+ * always advances one visible character. Keep invoking CM's bidi-aware
+ * character motion until the rendered caret actually moves.
+ */
+function moveByVisibleCharacter(
+  view: EditorView,
+  direction: 'left' | 'right',
+  extend = false,
+): boolean {
+  if (!view.state.facet(alwaysHideMarkdownSyntax)) return false;
+  if (!extend && !view.state.selection.main.empty) return false;
+
+  const move = extend
+    ? (direction === 'left' ? selectCharLeft : selectCharRight)
+    : (direction === 'left' ? cursorCharLeft : cursorCharRight);
+  const startedEmpty = view.state.selection.main.empty;
+  const beforeOffset = visibleOffsetAt(view, view.state.selection.main.head);
+  let previousPosition = view.state.selection.main.head;
+  if (!move(view)) return false;
+
+  for (let attempts = 0; attempts < view.state.doc.length; attempts += 1) {
+    const position = view.state.selection.main.head;
+    if (position === previousPosition) break;
+    const afterOffset = visibleOffsetAt(view, position);
+    if (beforeOffset === null || afterOffset === null || beforeOffset !== afterOffset) break;
+
+    // A rich-text selection cannot include invisible delimiters. When a
+    // Shift+Arrow gesture starts at a formatting edge, rebase its anchor on
+    // the far side of the hidden atomic range before selecting the first
+    // visible character. Replacing that selection then preserves Markdown.
+    if (extend && startedEmpty) {
+      view.dispatch({ selection: EditorSelection.cursor(position) });
+    }
+    previousPosition = position;
+    if (!move(view)) break;
+  }
+  return true;
+}
+
+function moveRichTextVertically(
+  view: EditorView,
+  direction: 'up' | 'down',
+  extend = false,
+): boolean {
+  if (!view.state.facet(alwaysHideMarkdownSyntax)) return false;
+  const range = view.state.selection.main;
+  if (!extend && !range.empty) return false;
+  const before = view.coordsAtPos(range.head);
+  if (!before) return false;
+
+  const currentLine = view.state.doc.lineAt(range.head);
+  const lines = [currentLine];
+  let lineNumber = currentLine.number + (direction === 'up' ? -1 : 1);
+  while (lineNumber >= 1 && lineNumber <= view.state.doc.lines) {
+    const line = view.state.doc.line(lineNumber);
+    // Blank Markdown lines encode block spacing, not editable TipTap rows.
+    if (line.text.length > 0) {
+      lines.push(line);
+      break;
+    }
+    lineNumber += direction === 'up' ? -1 : 1;
+  }
+
+  let targetTop: number | null = null;
+  let targetBottom: number | null = null;
+  for (const line of lines) {
+    for (let position = line.from; position <= line.to; position += 1) {
+      const coords = view.coordsAtPos(position);
+      if (!coords) continue;
+      const isCandidate = direction === 'up'
+        ? coords.top < before.top - 0.5
+        : coords.top > before.top + 0.5;
+      if (!isCandidate) continue;
+      if (
+        targetTop === null ||
+        (direction === 'up' ? coords.top > targetTop : coords.top < targetTop)
+      ) {
+        targetTop = coords.top;
+        targetBottom = coords.bottom;
+      }
+    }
+  }
+  if (targetTop === null || targetBottom === null) return false;
+
+  const target = view.posAtCoords({
+    x: before.left,
+    y: targetTop + (targetBottom - targetTop) / 2,
+  });
+  if (target === null) return false;
+  view.dispatch({
+    selection: extend
+      ? EditorSelection.range(range.anchor, target)
+      : EditorSelection.cursor(target),
+    scrollIntoView: true,
+  });
+  return true;
+}
+
 export const cursorMotionKeymap = Prec.highest(keymap.of([
-  { key: 'ArrowUp', run: (view) => moveAcrossEmptyLine(view, 'up') || moveByVisualLine(view, 'up') },
-  { key: 'ArrowDown', run: (view) => moveAcrossEmptyLine(view, 'down') || moveByVisualLine(view, 'down') },
+  {
+    // Chromium follows the macOS convention where Home scrolls rather than
+    // moving a contenteditable caret. TipTap therefore leaves the selection
+    // untouched; CM's cross-platform default moves it to line start.
+    key: 'Home',
+    run: (view) => (
+      view.state.facet(alwaysHideMarkdownSyntax) &&
+      typeof navigator !== 'undefined' &&
+      /Mac/.test(navigator.platform)
+    ),
+  },
+  {
+    key: 'ArrowLeft',
+    run: (view) => moveByVisibleCharacter(view, 'left'),
+    shift: (view) => moveByVisibleCharacter(view, 'left', true),
+  },
+  {
+    key: 'ArrowRight',
+    run: (view) => moveByVisibleCharacter(view, 'right'),
+    shift: (view) => moveByVisibleCharacter(view, 'right', true),
+  },
+  {
+    key: 'ArrowUp',
+    run: (view) => moveRichTextVertically(view, 'up') || moveAcrossEmptyLine(view, 'up') || moveByVisualLine(view, 'up'),
+    shift: (view) => moveRichTextVertically(view, 'up', true),
+  },
+  {
+    key: 'ArrowDown',
+    run: (view) => moveRichTextVertically(view, 'down') || moveAcrossEmptyLine(view, 'down') || moveByVisualLine(view, 'down'),
+    shift: (view) => moveRichTextVertically(view, 'down', true),
+  },
 ]));

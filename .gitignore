@@ -104,3 +104,7 @@ __pycache__/
 
 # VC++ redistributable, fetched at Windows build time by ci/win-build.ps1
 apps/tauri/src-tauri/redist/
+
+# Local git worktrees (embedded repos) and the pnpm content-addressable store
+.worktrees/
+.pnpm-store/

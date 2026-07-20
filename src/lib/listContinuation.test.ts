@@ -8,6 +8,8 @@ import {
   listContinuationKeymap,
   orderedListRenumber,
 } from './listContinuation';
+import { alwaysHideMarkdownSyntax } from './liveMarkdownTransform';
+import { richTextInput } from './richTextInput';
 
 const views: EditorView[] = [];
 
@@ -16,11 +18,15 @@ afterEach(() => {
   views.length = 0;
 });
 
-function setup(doc: string, anchor: number): EditorView {
+function setup(doc: string, anchor: number, richText = false): EditorView {
   const view = new EditorView({
     doc,
     selection: { anchor },
-    extensions: [markdown(), listContinuationKeymap],
+    extensions: [
+      markdown(),
+      richText ? alwaysHideMarkdownSyntax.of(true) : [],
+      listContinuationKeymap,
+    ],
     parent: document.body,
   });
   views.push(view);
@@ -229,6 +235,84 @@ describe('prose indent on Enter', () => {
     pressEnter(v);
     expect(v.state.doc.toString()).toBe('\t  hello\n\t');
     expect(v.state.selection.main.head).toBe('\t  hello\n\t'.length);
+  });
+});
+
+describe("What's a Markdown? rich block splitting", () => {
+  it('closes and reopens bold around the new paragraph boundary', () => {
+    const doc = 'Plain **bold** tail';
+    const v = setup(doc, 10, true);
+    pressEnter(v);
+
+    expect(v.state.doc.toString()).toBe('Plain **bo**\n\n**ld** tail');
+    expect(v.state.selection.main.head).toBe('Plain **bo**\n\n**'.length);
+  });
+
+  it('closes and reopens a link with the same destination', () => {
+    const doc = 'Visit [home](https://example.com) today';
+    const v = setup(doc, 9, true);
+    pressEnter(v);
+
+    expect(v.state.doc.toString()).toBe(
+      'Visit [ho](https://example.com)\n\n[me](https://example.com) today',
+    );
+  });
+
+  it('keeps both halves of a heading styled as headings', () => {
+    const doc = '# Helloworld';
+    const v = setup(doc, 7, true);
+    pressEnter(v);
+
+    expect(v.state.doc.toString()).toBe('# Hello\n\n# world');
+    expect(v.state.selection.main.head).toBe('# Hello\n\n# '.length);
+  });
+
+  it('creates an empty paragraph before a heading split at its start', () => {
+    const doc = '# Heading';
+    const v = setup(doc, 2, true);
+    pressEnter(v);
+
+    expect(v.state.doc.toString()).toBe('\n\n# Heading');
+    expect(v.state.selection.main.head).toBe(0);
+  });
+
+  it('does not remove the heading marker when backspacing at document start', () => {
+    const doc = '# Heading';
+    const v = new EditorView({
+      doc,
+      selection: { anchor: 2 },
+      extensions: [
+        markdown(),
+        alwaysHideMarkdownSyntax.of(true),
+        listContinuationKeymap,
+        richTextInput,
+      ],
+      parent: document.body,
+    });
+    views.push(v);
+    pressBackspace(v);
+
+    // listContinuation itself deliberately leaves this gesture to the rich
+    // deletion keymap; the browser-level factory locks the complete behavior.
+    expect(v.state.doc.toString()).toBe(doc);
+  });
+
+  it('joins a heading backward into the preceding paragraph', () => {
+    const doc = 'Intro\n\n# Heading';
+    const v = setup(doc, doc.indexOf('Heading'), true);
+    pressBackspace(v);
+
+    expect(v.state.doc.toString()).toBe('IntroHeading');
+    expect(v.state.selection.main.head).toBe('Intro'.length);
+  });
+
+  it('splits a blockquote into two quoted paragraphs', () => {
+    const doc = '> Helloworld';
+    const v = setup(doc, doc.indexOf('world'), true);
+    pressEnter(v);
+
+    expect(v.state.doc.toString()).toBe('> Hello\n>\n> world');
+    expect(v.state.selection.main.head).toBe('> Hello\n>\n> '.length);
   });
 });
 

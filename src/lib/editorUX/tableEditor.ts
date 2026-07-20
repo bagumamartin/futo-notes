@@ -4,7 +4,12 @@ import { StateField, RangeSet, StateEffect } from '@codemirror/state';
 import type { EditorState } from '@codemirror/state';
 import { syntaxTree } from '@codemirror/language';
 import { parseMarkdownTable } from '$lib/tableWidget';
-import { isMarkdownSelectionRevealSuppressed, liveMarkdownRefresh, selectionTouchesRange } from '$lib/liveMarkdownTransform';
+import {
+  alwaysHideMarkdownSyntax,
+  isMarkdownSelectionRevealSuppressed,
+  liveMarkdownRefresh,
+  selectionTouchesRange,
+} from '$lib/liveMarkdownTransform';
 import type { ParsedTable } from '$lib/tableWidget';
 import {
   addColumn,
@@ -715,6 +720,7 @@ function buildTableDecorations(state: EditorState, hasFocus: boolean): Decoratio
   const decos: Array<{ from: number; to: number; deco: Decoration }> = [];
   const tree = syntaxTree(state);
   const doc = state.doc;
+  const alwaysHidden = state.facet(alwaysHideMarkdownSyntax);
 
   tree.iterate({
     enter: (node) => {
@@ -724,7 +730,7 @@ function buildTableDecorations(state: EditorState, hasFocus: boolean): Decoratio
 
       // Keep the source visible when the cursor is inside it — otherwise the
       // live-markdown decorations lose ground to the replacement widget.
-      if (selectionRevealsRange(state, from, to, hasFocus)) return;
+      if (selectionRevealsRange(state, from, to, hasFocus, alwaysHidden)) return;
 
       const text = doc.sliceString(from, to);
       const widget = new TableEditorWidget(text, from, to);
@@ -737,8 +743,14 @@ function buildTableDecorations(state: EditorState, hasFocus: boolean): Decoratio
   return RangeSet.of(decos.map((d) => d.deco.range(d.from, d.to)));
 }
 
-function selectionRevealsRange(state: EditorState, from: number, to: number, hasFocus: boolean): boolean {
-  return selectionTouchesRange(hasFocus, state.selection.ranges, from, to);
+function selectionRevealsRange(
+  state: EditorState,
+  from: number,
+  to: number,
+  hasFocus: boolean,
+  alwaysHidden: boolean,
+): boolean {
+  return selectionTouchesRange(hasFocus, state.selection.ranges, from, to, alwaysHidden);
 }
 
 const tableEditorField = StateField.define<TableFieldValue>({

@@ -1,5 +1,11 @@
 import type { DriverState, ElementKind } from '../../obsidian-factory/driver/protocol';
-import type { RichTextSemantic, RichTextSemanticKind, RichTextState } from '../protocol';
+import type {
+  RichTextInteractionState,
+  RichTextGeometryObservation,
+  RichTextSemantic,
+  RichTextSemanticKind,
+  RichTextState,
+} from '../protocol';
 
 export type RichTextDivergenceKind =
   | 'plain-text-drift'
@@ -8,6 +14,28 @@ export type RichTextDivergenceKind =
 
 export interface RichTextDivergence {
   kind: RichTextDivergenceKind;
+  detail: string;
+}
+
+export type RichTextInteractionDivergenceKind =
+  | 'interaction-visible-text-drift'
+  | 'interaction-selection-drift'
+  | 'interaction-semantic-drift'
+  | 'markdown-source-drift';
+
+export interface RichTextInteractionDivergence {
+  kind: RichTextInteractionDivergenceKind;
+  detail: string;
+}
+
+export type RichTextGeometryDivergenceKind =
+  | 'geometry-click-selection-drift'
+  | 'geometry-click-row-drift'
+  | 'geometry-drag-selection-drift'
+  | 'geometry-drag-text-drift';
+
+export interface RichTextGeometryDivergence {
+  kind: RichTextGeometryDivergenceKind;
   detail: string;
 }
 
@@ -63,7 +91,7 @@ function semanticKey(semantic: RichTextSemantic): string {
   return `${semantic.kind}:${normalizeText(semantic.text)}`;
 }
 
-function futoSemantics(state: DriverState): Set<string> {
+export function futoSemanticKeys(state: DriverState): Set<string> {
   const semantics = new Set<string>();
   for (const decoration of state.decorations) {
     const kind = mapFutoKind(decoration.kind, state, decoration.from.pos);
@@ -76,7 +104,7 @@ function futoSemantics(state: DriverState): Set<string> {
   return semantics;
 }
 
-function richSemantics(state: RichTextState): Set<string> {
+export function richSemanticKeys(state: RichTextState): Set<string> {
   return new Set(state.semantics.map(semanticKey));
 }
 
@@ -93,8 +121,8 @@ export function diffRichTextStates(
     });
   }
 
-  const futo = futoSemantics(futoNotes);
-  const rich = richSemantics(richText);
+  const futo = futoSemanticKeys(futoNotes);
+  const rich = richSemanticKeys(richText);
   for (const key of [...futo].sort()) {
     if (!rich.has(key)) {
       divergences.push({ kind: 'semantic-only-in-futo-notes', detail: key });
@@ -104,6 +132,126 @@ export function diffRichTextStates(
     if (!futo.has(key)) {
       divergences.push({ kind: 'semantic-only-in-rich-text', detail: key });
     }
+  }
+  return divergences;
+}
+
+function normalizedVisibleText(text: string): string {
+  return text.replace(/\u00a0/g, ' ').replace(/[ \t]+\n/g, '\n').trimEnd();
+}
+
+export function diffRichTextInteractionStates(
+  futoNotes: RichTextInteractionState,
+  richText: RichTextInteractionState,
+  expectedMarkdown: string,
+): RichTextInteractionDivergence[] {
+  const divergences: RichTextInteractionDivergence[] = [];
+  if (normalizedVisibleText(futoNotes.visibleText) !== normalizedVisibleText(richText.visibleText)) {
+    divergences.push({
+      kind: 'interaction-visible-text-drift',
+      detail: 'visible text differs after the same editing gesture',
+    });
+  }
+  if (
+    futoNotes.visibleSelection.anchor !== richText.visibleSelection.anchor ||
+    futoNotes.visibleSelection.head !== richText.visibleSelection.head
+  ) {
+    divergences.push({
+      kind: 'interaction-selection-drift',
+      detail: `visible selection futo=${futoNotes.visibleSelection.anchor}:${futoNotes.visibleSelection.head} tiptap=${richText.visibleSelection.anchor}:${richText.visibleSelection.head}`,
+    });
+  }
+  // A blockquote is emitted once per source line by the CM decoration layer
+  // and once per container by TipTap. Visible text + expected Markdown lock
+  // its content, so interaction semantics compare the container presence.
+  const interactionSemanticKey = (key: string) => key.startsWith('blockquote:') ? 'blockquote' : key;
+  const futoSemantics = [...new Set(futoNotes.semanticKeys.map(interactionSemanticKey))].sort();
+  const richSemantics = [...new Set(richText.semanticKeys.map(interactionSemanticKey))].sort();
+  if (
+    futoSemantics.length !== richSemantics.length ||
+    futoSemantics.some((key, index) => key !== richSemantics[index])
+  ) {
+    divergences.push({
+      kind: 'interaction-semantic-drift',
+      detail: `semantic state futo=${JSON.stringify(futoSemantics)} tiptap=${JSON.stringify(richSemantics)}`,
+    });
+  }
+  if (futoNotes.markdown !== expectedMarkdown) {
+    divergences.push({
+      kind: 'markdown-source-drift',
+      detail: `expected ${JSON.stringify(expectedMarkdown)} but received ${JSON.stringify(futoNotes.markdown)}`,
+    });
+  }
+  return divergences;
+}
+
+export function diffRichTextGeometryObservations(
+  futoNotes: RichTextGeometryObservation,
+  richText: RichTextGeometryObservation,
+): RichTextGeometryDivergence[] {
+  const divergences: RichTextGeometryDivergence[] = [];
+  const futoDelta = {
+    anchor: futoNotes.actualSelection.anchor - futoNotes.expectedSelection.anchor,
+    head: futoNotes.actualSelection.head - futoNotes.expectedSelection.head,
+  };
+  const richDelta = {
+    anchor: richText.actualSelection.anchor - richText.expectedSelection.anchor,
+    head: richText.actualSelection.head - richText.expectedSelection.head,
+  };
+  const futoHitsTarget = futoDelta.anchor === 0 && futoDelta.head === 0;
+  if (!futoHitsTarget && (
+    futoDelta.anchor !== richDelta.anchor ||
+    futoDelta.head !== richDelta.head
+  )) {
+    divergences.push({
+      kind: futoNotes.kind === 'click'
+        ? 'geometry-click-selection-drift'
+        : 'geometry-drag-selection-drift',
+      detail:
+        `visible selection futo=${futoNotes.actualSelection.anchor}:${futoNotes.actualSelection.head} ` +
+        `tiptap=${richText.actualSelection.anchor}:${richText.actualSelection.head} ` +
+        `target=${futoNotes.expectedSelection.anchor}:${futoNotes.expectedSelection.head} ` +
+        `delta futo=${futoDelta.anchor}:${futoDelta.head} tiptap=${richDelta.anchor}:${richDelta.head}`,
+    });
+  }
+
+  if (futoNotes.kind === 'click' && futoNotes.targetPoints[0] && futoNotes.actualPoints[0]) {
+    const futoRowDelta = futoNotes.actualPoints[0].documentY - futoNotes.targetPoints[0].documentY;
+    const richRowDelta = richText.targetPoints[0] && richText.actualPoints[0]
+      ? richText.actualPoints[0].documentY - richText.targetPoints[0].documentY
+      : 0;
+    const rowTolerance = Math.max(4, futoNotes.targetPoints[0].height * 0.5);
+    if (!futoHitsTarget && Math.abs(futoRowDelta - richRowDelta) > rowTolerance) {
+      divergences.push({
+        kind: 'geometry-click-row-drift',
+        detail:
+          `caret row delta futo=${futoRowDelta.toFixed(1)}px ` +
+          `tiptap=${richRowDelta.toFixed(1)}px (tolerance ${rowTolerance.toFixed(1)}px)`,
+      });
+    }
+  }
+
+  const expectedFrom = Math.min(
+    futoNotes.expectedSelection.anchor,
+    futoNotes.expectedSelection.head,
+  );
+  const expectedTo = Math.max(
+    futoNotes.expectedSelection.anchor,
+    futoNotes.expectedSelection.head,
+  );
+  const expectedText = futoNotes.visibleText.slice(expectedFrom, expectedTo);
+  if (
+    futoNotes.kind === 'drag' &&
+    !futoHitsTarget &&
+    futoNotes.selectedText !== expectedText &&
+    futoNotes.selectedText !== richText.selectedText
+  ) {
+    divergences.push({
+      kind: 'geometry-drag-text-drift',
+      detail:
+        `selected text futo=${JSON.stringify(futoNotes.selectedText)} ` +
+        `tiptap=${JSON.stringify(richText.selectedText)}`,
+    });
   }
   return divergences;
 }

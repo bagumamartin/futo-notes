@@ -76,35 +76,120 @@ function extractSemantics(document: JSONContent): RichTextSemantic[] {
   return semantics;
 }
 
+function visibleSelection(root: HTMLElement): { anchor: number; head: number } {
+  const selection = window.getSelection();
+  if (!selection?.anchorNode || !selection.focusNode) return { anchor: 0, head: 0 };
+
+  const offsetTo = (node: Node, offset: number): number => {
+    if (!root.contains(node) && node !== root) return 0;
+    const range = document.createRange();
+    range.selectNodeContents(root);
+    range.setEnd(node, offset);
+    return range.toString().length;
+  };
+
+  return {
+    anchor: offsetTo(selection.anchorNode, selection.anchorOffset),
+    head: offsetTo(selection.focusNode, selection.focusOffset),
+  };
+}
+
+function textNodeContaining(root: HTMLElement, text: string): { node: Text; start: number } | null {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode();
+  while (node) {
+    const value = node.nodeValue ?? '';
+    const start = value.indexOf(text);
+    if (start >= 0) return { node: node as Text, start };
+    node = walker.nextNode();
+  }
+  return null;
+}
+
 const target = document.querySelector('#editor');
 if (!(target instanceof HTMLElement)) throw new Error('Missing #editor mount point');
 
-const editor = new Editor({
-  element: target,
-  extensions: [
-    StarterKit.configure({ link: { openOnClick: false } }),
-    TaskList,
-    TaskItem.configure({ nested: true }),
-    Image,
-    TableKit,
-    Markdown,
-  ],
-  content: '',
-});
+function createEditor(markdown = ''): Editor {
+  return new Editor({
+    element: target,
+    extensions: [
+      StarterKit.configure({ link: { openOnClick: false } }),
+      TaskList,
+      TaskItem.configure({ nested: true }),
+      Image,
+      TableKit,
+      Markdown,
+    ],
+    content: markdown,
+    contentType: 'markdown',
+  });
+}
+
+let editor = createEditor();
 
 window.__richTextDriver = {
   async setMarkdown(markdown) {
-    editor.commands.setContent(markdown, {
-      contentType: 'markdown',
-      emitUpdate: false,
-    });
+    // Every scenario needs a fresh history stack. `setContent` itself leaves
+    // prior undo state reachable, which made Meta+Z in one scenario revert a
+    // formatting transaction from the previous scenario.
+    editor.destroy();
+    target.replaceChildren();
+    editor = createEditor(markdown);
     editor.commands.setTextSelection(1);
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+  },
+  async placeCaretInText(text, offset) {
+    const match = textNodeContaining(editor.view.dom, text);
+    if (!match) throw new Error(`Rendered text not found: ${text}`);
+    if (offset < 0 || offset > text.length) throw new Error(`Invalid caret offset ${offset} for ${text}`);
+    const position = editor.view.posAtDOM(match.node, match.start + offset);
+    editor.commands.setTextSelection(position);
+    editor.commands.focus();
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+  },
+  async placeCaretInBlock(kind, index, edge) {
+    const selectors = {
+      paragraph: ':scope > p',
+      'list-item': 'li > p',
+      blockquote: 'blockquote p',
+      heading: 'h1, h2, h3, h4, h5, h6',
+    } as const;
+    const blocks = editor.view.dom.querySelectorAll(selectors[kind]);
+    const block = blocks.item(index);
+    if (!(block instanceof HTMLElement)) throw new Error(`Rendered ${kind} block ${index} not found`);
+    const domOffset = edge === 'start' ? 0 : block.childNodes.length;
+    const position = editor.view.posAtDOM(block, domOffset);
+    editor.commands.setTextSelection(position);
+    editor.commands.focus();
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+  },
+  async selectBetween(anchorText, anchorOffset, headText, headOffset) {
+    const anchorMatch = textNodeContaining(editor.view.dom, anchorText);
+    const headMatch = textNodeContaining(editor.view.dom, headText);
+    if (!anchorMatch) throw new Error(`Rendered text not found: ${anchorText}`);
+    if (!headMatch) throw new Error(`Rendered text not found: ${headText}`);
+    if (
+      anchorOffset < 0 || anchorOffset > anchorText.length ||
+      headOffset < 0 || headOffset > headText.length
+    ) {
+      throw new Error(`Invalid selection ${anchorOffset}:${headOffset}`);
+    }
+    const from = editor.view.posAtDOM(anchorMatch.node, anchorMatch.start + anchorOffset);
+    const to = editor.view.posAtDOM(headMatch.node, headMatch.start + headOffset);
+    editor.commands.setTextSelection({ from: Math.min(from, to), to: Math.max(from, to) });
+    editor.commands.focus();
     await new Promise((resolve) => requestAnimationFrame(resolve));
   },
   async state(): Promise<RichTextState> {
     return {
       markdown: editor.getMarkdown(),
       plainText: editor.getText({ blockSeparator: '\n' }),
+      // Interaction text is semantic DOM text. Block spacing belongs to the
+      // geometry oracle; innerText invents browser-specific extra newlines for
+      // empty block elements and made equivalent paragraph layouts compare as
+      // different content.
+      visibleText: editor.view.dom.textContent ?? '',
+      visibleSelection: visibleSelection(editor.view.dom),
       html: editor.getHTML(),
       selection: {
         from: editor.state.selection.from,

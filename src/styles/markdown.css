@@ -348,6 +348,129 @@
   pointer-events: none !important;
 }
 
+/* What's a Markdown? uses the rich-text factory's TipTap reading rhythm.
+   These are content-scoped so standard live preview keeps its compact FUTO
+   typography and source-reveal geometry. */
+.cm-content.cm-whats-a-markdown {
+  font-size: 18px !important;
+  line-height: 1.55 !important;
+}
+
+.cm-content.cm-whats-a-markdown > .cm-line {
+  line-height: 1.55 !important;
+}
+
+.cm-content.cm-whats-a-markdown .cm-md-h1,
+.cm-content.cm-whats-a-markdown .cm-md-h2,
+.cm-content.cm-whats-a-markdown .cm-md-h3,
+.cm-content.cm-whats-a-markdown .cm-md-h4,
+.cm-content.cm-whats-a-markdown .cm-md-h5,
+.cm-content.cm-whats-a-markdown .cm-md-h6 {
+  font-family: var(--font-sans) !important;
+  font-weight: 700 !important;
+  color: var(--color-text) !important;
+}
+
+.cm-content.cm-whats-a-markdown .cm-md-h1,
+.cm-content.cm-whats-a-markdown .cm-md-h1-line { font-size: 36px !important; line-height: 1.55 !important; }
+.cm-content.cm-whats-a-markdown .cm-md-h2,
+.cm-content.cm-whats-a-markdown .cm-md-h2-line { font-size: 28.8px !important; line-height: 1.55 !important; }
+.cm-content.cm-whats-a-markdown .cm-md-h3,
+.cm-content.cm-whats-a-markdown .cm-md-h3-line { font-size: 24.3px !important; line-height: 1.55 !important; }
+.cm-content.cm-whats-a-markdown .cm-md-h4,
+.cm-content.cm-whats-a-markdown .cm-md-h4-line,
+.cm-content.cm-whats-a-markdown .cm-md-h5,
+.cm-content.cm-whats-a-markdown .cm-md-h5-line,
+.cm-content.cm-whats-a-markdown .cm-md-h6,
+.cm-content.cm-whats-a-markdown .cm-md-h6-line { font-size: 19.8px !important; line-height: 1.55 !important; }
+
+.cm-content.cm-whats-a-markdown .cm-md-h1-line { padding-block: .67em !important; }
+.cm-content.cm-whats-a-markdown .cm-md-h2-line { padding-block: .83em !important; }
+.cm-content.cm-whats-a-markdown .cm-md-h3-line { padding-block: 1em !important; }
+.cm-content.cm-whats-a-markdown .cm-md-h4-line { padding-block: 1.33em !important; }
+.cm-content.cm-whats-a-markdown .cm-md-h5-line { padding-block: 1.67em !important; }
+.cm-content.cm-whats-a-markdown .cm-md-h6-line { padding-block: 2.33em !important; }
+
+/* TipTap's editable surface removes the outer margin from its first block.
+   CM line padding does not collapse through .cm-content, so reset that edge
+   explicitly or a document beginning with a heading sits one margin too low. */
+.cm-content.cm-whats-a-markdown > .cm-line:first-child.cm-md-h1-line,
+.cm-content.cm-whats-a-markdown > .cm-line:first-child.cm-md-h2-line,
+.cm-content.cm-whats-a-markdown > .cm-line:first-child.cm-md-h3-line,
+.cm-content.cm-whats-a-markdown > .cm-line:first-child.cm-md-h4-line,
+.cm-content.cm-whats-a-markdown > .cm-line:first-child.cm-md-h5-line,
+.cm-content.cm-whats-a-markdown > .cm-line:first-child.cm-md-h6-line {
+  padding-top: 0 !important;
+}
+
+.cm-content.cm-whats-a-markdown .cm-line.cm-md-quote {
+  border-left-width: 3px !important;
+  padding-left: 18px !important;
+  color: var(--color-muted) !important;
+  font-style: normal !important;
+}
+
+/* TipTap blockquotes contain paragraphs, whose .7em vertical margin creates
+   breathing room inside the quote rail. Model that on the first/last CM line. */
+.cm-content.cm-whats-a-markdown .cm-line.cm-md-quote-first,
+.cm-content.cm-whats-a-markdown .cm-line.cm-md-quote-single {
+  padding-top: .7em !important;
+}
+
+.cm-content.cm-whats-a-markdown .cm-line.cm-md-quote-last,
+.cm-content.cm-whats-a-markdown .cm-line.cm-md-quote-single {
+  padding-bottom: .7em !important;
+}
+
+.cm-content.cm-whats-a-markdown .cm-line.cm-md-list-line {
+  padding-left: 26px !important;
+  padding-block: .35em !important;
+  color: var(--color-text) !important;
+}
+
+/* Markdown carries a real blank row before a block list while TipTap carries
+   only block spacing. Shorten that actual row instead of pulling the list up
+   with a negative margin: CodeMirror measures this line-height, so painted and
+   hit-test geometry stay in the same coordinate system. */
+.cm-content.cm-whats-a-markdown > .cm-line:has(> br:only-child):has(+ .cm-line.cm-md-list-line) {
+  line-height: 1.22 !important;
+}
+
+.cm-content.cm-whats-a-markdown .cm-md-bullet,
+.cm-content.cm-whats-a-markdown .cm-md-number {
+  color: var(--color-text) !important;
+}
+
+.cm-content.cm-whats-a-markdown .cm-md-bullet {
+  position: relative;
+  left: -4px;
+  font-size: 1.25em;
+  line-height: 0;
+}
+
+.cm-content.cm-whats-a-markdown .cm-line.cm-md-code-block {
+  padding-inline: 14px !important;
+  background: #1c1c1c !important;
+  color: var(--color-primary-hover) !important;
+  border-radius: 8px !important;
+  font-size: 1em !important;
+  line-height: 1.55 !important;
+}
+
+.cm-content.cm-whats-a-markdown .cm-line.cm-md-code-block-single {
+  padding-block: 14px !important;
+}
+
+.cm-content.cm-whats-a-markdown .cm-md-code {
+  font-size: 1em !important;
+  padding: .1em .3em !important;
+  border-radius: 5px !important;
+}
+
+.cm-content.cm-whats-a-markdown .cm-md-code-lang-label {
+  display: none !important;
+}
+
 /* List item line */
 .cm-line.cm-md-list-line {
   /* A positive first-line-only text-indent is set inline per item

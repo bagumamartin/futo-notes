@@ -45,6 +45,64 @@ futo-notes-ffi `EditorEngine`
   the CodeMirror document and are saved unchanged. This is an isolated
   experiment; the standard build retains the live-preview reveal behavior
   above. → liveMarkdownTransform.ts `alwaysHideMarkdownSyntax`
+- In **What's a Markdown?**, left/right arrows and Shift-selections advance by
+  visible characters across hidden formatting boundaries—there are no
+  delimiter-only caret stops—and replacing a boundary selection preserves the
+  original Markdown wrappers. → cursorMotion.ts, `interaction-*-bold-edge`
+  rich-text factory scenarios
+- In **What's a Markdown?**, the bold, italic, and strikethrough keyboard
+  shortcuts keep a collapsed-caret formatting choice as editor state without
+  inserting empty Markdown delimiters. Delimiters are created atomically only
+  when text is typed; moving the caret or toggling the shortcut twice clears
+  the pending choice, matching TipTap. → richTextInput.ts,
+  `interaction-command-*-at-caret-*` rich-text factory scenarios
+- In **What's a Markdown?**, Backspace/Delete, typed replacement, paste, cut,
+  and IME composition operate on visible graphemes across bold, italic,
+  strike, inline-code, nested-mark, and link boundaries without exposing,
+  deleting, or stranding their hidden Markdown delimiters. Whole-mark typed
+  replacement retains the active mark; whole-mark plain-text paste replaces it
+  with unmarked text, matching TipTap. → richTextInput.ts,
+  `interaction-*-whole-*`, `interaction-*-composition-*`
+- In **What's a Markdown?**, the clipboard is rich-text-facing: copied inline
+  marks, links, headings, paragraphs, and lists provide semantic HTML plus
+  syntax-free plain text, and trusted rich HTML paste is converted back into
+  safe Markdown. Internal copy/paste therefore preserves document structure
+  without placing source markers on the clipboard. → richTextInput.ts,
+  richTextClipboard.ts, `interaction-copy-paste-preserves-*`
+- In **What's a Markdown?**, Enter in source-safe prose splits the text into two
+  rich-text paragraphs represented by a blank source line, and Backspace at the
+  beginning of the second paragraph joins them by removing the whole boundary;
+  lists, quotes, code, and inline constructs keep their specialized editing
+  behavior. → listContinuation.ts, `interaction-*-plain-paragraph*`
+- In **What's a Markdown?**, Enter inside an inline mark or link closes and
+  reopens that construct around the new paragraph; headings split or create a
+  following paragraph like TipTap; blockquotes create a second quoted
+  paragraph; and list Enter/Backspace can split, join, lift, or exit items and
+  empty items without exposing a source prefix. → listContinuation.ts,
+  `interaction-enter-*`, `interaction-backspace-*`
+- In **What's a Markdown?**, an unordered-list prefix includes its source
+  whitespace in one atomic rendered bullet: the caret and selection can enter
+  list content but never stop in an invisible `- ` prefix. →
+  liveMarkdownTransform.ts `BulletWidget`,
+  `interaction-enter-splits-bullet-item`
+- In **What's a Markdown?**, trusted clicks, drags, double/triple clicks,
+  line-end clicks, vertical arrows, and Shift+vertical selections operate on
+  rendered text and blocks. An ordinary click on a rendered Markdown link
+  places the caret instead of opening the URL (TipTap's `openOnClick: false`),
+  while task checkboxes remain directly toggleable. Rendered word clicks and
+  forward/backward text/list-gutter drags are verified against TipTap on the
+  desktop playground note (2026-07-15). → MarkdownEditor.svelte,
+  cursorMotion.ts, `interaction-click-*`, `interaction-drag-*`,
+  `rich-text-factory --geometry-file`
+- In **What's a Markdown?**, clicking an interactive table cell keeps the
+  table rendered, focuses that editable cell, and never reveals the table's
+  pipe-delimited Markdown source. → tableEditor.ts, MarkdownEditor.svelte,
+  `clicking an editable table cell keeps the table rendered`
+- **What's a Markdown?** uses an experiment-only TipTap reading rhythm: 18 px
+  Barlow body text at 1.55 line height, TipTap-sized sans headings and block
+  margins, normal-style quotes with an 18 px inset and 3 px rail, real list
+  spacing, and 14 px padded rounded fenced-code blocks. Standard live preview
+  keeps the existing compact FUTO typography. → markdown.css
 - Full-native reveal, decoration, widget, command, cursor-movement, and list
   continuation decisions come from the shared Rust engine; Swift/Kotlin only
   translate those plans into native text attributes and controls. Their

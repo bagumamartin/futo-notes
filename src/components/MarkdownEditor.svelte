@@ -14,6 +14,7 @@
   import { markdownEditorLanguageExtensions } from '$lib/codeMirrorMarkdown';
   import { listContinuationKeymap, orderedListRenumber } from '$lib/listContinuation';
   import { cursorMotionKeymap } from '$lib/cursorMotion';
+  import { richTextInput } from '$lib/richTextInput';
   import { warmHeightMap } from '$lib/heightMapWarm';
   import { interactiveTableEditor } from '$lib/editorUX/tableEditor';
   import { selectionToolbar } from '$lib/editorUX/selectionToolbar';
@@ -504,6 +505,38 @@
     return resolveTapPositionAt(event.clientX, event.clientY, v, event.target as Node | null);
   }
 
+  // CodeMirror's pointer hit-testing starts from its height map. That map does
+  // not include every bit of rich block spacing applied to `.cm-line`, so a
+  // rendered word can resolve to a source position on a neighbouring row. The
+  // browser already knows the exact rendered DOM caret at the pointer. Map
+  // that DOM boundary back through CodeMirror instead of asking the height map
+  // to rediscover it.
+  function resolveRenderedPointerPositionAt(
+    clientX: number,
+    clientY: number,
+    v: EditorView,
+    targetNode?: Node | null,
+  ): number | null {
+    const doc = document as Document & {
+      caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+      caretRangeFromPoint?: (x: number, y: number) => Range | null;
+    };
+    const caretPosition = doc.caretPositionFromPoint?.(clientX, clientY);
+    const caretRange = caretPosition ? null : doc.caretRangeFromPoint?.(clientX, clientY);
+    const node = caretPosition?.offsetNode ?? caretRange?.startContainer ?? null;
+    const offset = caretPosition?.offset ?? caretRange?.startOffset ?? 0;
+    if (node && (node === v.contentDOM || v.contentDOM.contains(node))) {
+      try {
+        const position = v.posAtDOM(node, offset);
+        const hitLine = getLineAtPoint(clientX, clientY, v, targetNode);
+        if (!hitLine || (position >= hitLine.from && position <= hitLine.to)) return position;
+      } catch {
+        // Fall through to the line-constrained coordinate resolver.
+      }
+    }
+    return resolveTapPositionAt(clientX, clientY, v, targetNode);
+  }
+
   // Resolve a click on an external link element to its URL via the element
   // itself — posAtCoords is unreliable when the live-markdown decoration
   // hasn't yet been dropped/re-applied by focus changes.
@@ -526,6 +559,10 @@
   const linkClickHandler = EditorView.domEventHandlers({
     mousedown: (event, v) => {
       pendingLinkUrl = null;
+      // TipTap treats an ordinary click as caret placement when openOnClick is
+      // disabled. Keep the experiment's links editable the same way; the
+      // standard live-preview editor retains its one-click open behavior.
+      if (whatsAMarkdown) return false;
       const targetNode = event.target as Node | null;
       const target =
         targetNode instanceof Element ? targetNode : targetNode?.parentElement ?? null;
@@ -706,6 +743,7 @@
       drawSelection(),
       cursorMotionKeymap,
       listContinuationKeymap,
+      richTextInput,
       orderedListRenumber,
       history(),
       keymap.of([
@@ -746,6 +784,7 @@
       wikilinkClickHandler,
       linkClickHandler,
       EditorView.contentAttributes.of({
+        class: whatsAMarkdown ? 'cm-whats-a-markdown' : '',
         autocorrect: 'on',
         autocapitalize: 'sentences',
         spellcheck: 'false',
@@ -890,6 +929,7 @@
     let dragMoved = false;
     let mouseDownX = 0;
     let mouseDownY = 0;
+    let richTextPointerAnchor: number | null = null;
     const onEditorMouseDown = (event: MouseEvent) => {
       if (event.button !== 0) return;
       mouseDownInEditor = true;
@@ -898,6 +938,31 @@
       mouseDownY = event.clientY;
       freezeSelectionReveal(v.hasFocus, v.state.selection.ranges);
       setPointerSelectionRevealSuppressed(v, false);
+
+      if (!whatsAMarkdown || event.detail !== 1) return;
+      const targetNode = event.target as Node | null;
+      const target = targetNode instanceof Element ? targetNode : targetNode?.parentElement ?? null;
+      if (target?.closest(
+        '.cm-md-task-checkbox-wrapper, .cm-md-table-wrapper, .sf-table, .cm-md-image-wrapper, .cm-md-hr-widget',
+      )) return;
+      const position = resolveRenderedPointerPositionAt(
+        event.clientX,
+        event.clientY,
+        v,
+        targetNode,
+      );
+      if (position === null) return;
+
+      const current = v.state.selection.main;
+      richTextPointerAnchor = event.shiftKey ? current.anchor : position;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      v.focus();
+      v.dispatch({
+        selection: event.shiftKey
+          ? EditorSelection.range(current.anchor, position)
+          : EditorSelection.cursor(position),
+      });
     };
     const onGlobalPointerMove = (event: MouseEvent) => {
       if (!mouseDownInEditor) return;
@@ -908,12 +973,20 @@
       }
       dragMoved = true;
       setPointerSelectionRevealSuppressed(v, true);
+      if (richTextPointerAnchor !== null) {
+        const position = resolveRenderedPointerPositionAt(event.clientX, event.clientY, v);
+        if (position !== null && position !== v.state.selection.main.head) {
+          event.preventDefault();
+          v.dispatch({ selection: EditorSelection.range(richTextPointerAnchor, position) });
+        }
+      }
     };
     const onGlobalMouseUp = () => {
       if (!mouseDownInEditor) return;
       const wasDragging = mouseDownInEditor && dragMoved;
       mouseDownInEditor = false;
       dragMoved = false;
+      richTextPointerAnchor = null;
       clearSelectionRevealFreeze();
       setPointerSelectionRevealSuppressed(v, false);
       v.dispatch({ effects: liveMarkdownRefresh.of(null) });
@@ -922,6 +995,7 @@
     const onGlobalBlur = () => {
       mouseDownInEditor = false;
       dragMoved = false;
+      richTextPointerAnchor = null;
       clearSelectionRevealFreeze();
       setPointerSelectionRevealSuppressed(v, false);
       clearPointerSelectionSettleTimer();

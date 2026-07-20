@@ -2,8 +2,26 @@ import { keymap, EditorView, ViewPlugin } from '@codemirror/view';
 import { Annotation, EditorSelection, Prec } from '@codemirror/state';
 import type { ChangeSpec, Text } from '@codemirror/state';
 import { syntaxTree } from '@codemirror/language';
+import { alwaysHideMarkdownSyntax } from './liveMarkdownTransform';
+import { inlineSplitSyntaxAt } from './richTextInput';
 
 const QUOTE_RE = /^((?:>\s*)+)(.*)$/;
+
+function canSplitAsRichParagraph(view: EditorView, pos: number): boolean {
+  if (!view.state.facet(alwaysHideMarkdownSyntax)) return false;
+  if (!view.state.selection.main.empty) return false;
+
+  // Splitting inside these constructs needs a construct-specific Markdown
+  // rewrite (close/reopen marks, continue list/quote prefixes, or edit a
+  // widget). Their existing handlers remain authoritative until those rich
+  // transformations are implemented explicitly.
+  const unsafe = /^(?:FencedCode|CodeBlock|ListItem|Blockquote|Table|InlineCode|Emphasis|StrongEmphasis|Strikethrough|Link|Image)$/;
+  for (let node = syntaxTree(view.state).resolveInner(pos, -1); node; node = node.parent) {
+    if (unsafe.test(node.name)) return false;
+    if (!node.parent) break;
+  }
+  return true;
+}
 
 function handleEnter(view: EditorView): boolean {
   const { state } = view;
@@ -121,8 +139,50 @@ function handleEnter(view: EditorView): boolean {
     }
     // Continue blockquote — normalize to `> ` per level for consistent spacing
     const normalizedMarkers = '> '.repeat(level);
+    if (state.facet(alwaysHideMarkdownSyntax)) {
+      // TipTap splits the quote's paragraph while keeping both paragraphs in
+      // the same blockquote. A marker-only line is the Markdown representation
+      // of that internal paragraph boundary.
+      view.dispatch({
+        ...state.replaceSelection(`\n${normalizedMarkers.trimEnd()}\n${normalizedMarkers}`),
+        scrollIntoView: true,
+      });
+      return true;
+    }
     view.dispatch({ ...state.replaceSelection(`\n${normalizedMarkers}`), scrollIntoView: true });
     return true;
+  }
+
+  if (state.facet(alwaysHideMarkdownSyntax)) {
+    const inlineSplit = inlineSplitSyntaxAt(view, pos);
+    if (inlineSplit) {
+      view.dispatch({
+        ...state.replaceSelection(`${inlineSplit.close}\n\n${inlineSplit.open}`),
+        scrollIntoView: true,
+      });
+      return true;
+    }
+
+    // Splitting a heading in its content keeps both halves as headings in
+    // TipTap. Markdown needs a fresh block boundary plus the same ATX prefix;
+    // a plain blank-line insertion would silently turn the right half into a
+    // paragraph even though the immediate text and caret still look correct.
+    const heading = text.match(/^(\s{0,3}#{1,6}[ \t]+)(.*)$/);
+    if (heading) {
+      const contentFrom = line.from + heading[1].length;
+      if (pos === contentFrom) {
+        view.dispatch({
+          changes: { from: line.from, to: contentFrom, insert: `\n\n${heading[1]}` },
+          selection: EditorSelection.cursor(line.from),
+          scrollIntoView: true,
+        });
+        return true;
+      }
+      if (pos > contentFrom && pos < line.to) {
+        view.dispatch({ ...state.replaceSelection(`\n\n${heading[1]}`), scrollIntoView: true });
+        return true;
+      }
+    }
   }
 
   // Prose line with leading whitespace. The CM6 default insertNewline
@@ -133,6 +193,15 @@ function handleEnter(view: EditorView): boolean {
   if (leadMatch) {
     const tabsOnly = leadMatch[0].replace(/ /g, '');
     view.dispatch({ ...state.replaceSelection(`\n${tabsOnly}`), scrollIntoView: true });
+    return true;
+  }
+
+  // Tiptap's Enter splits a paragraph node. In Markdown that semantic break
+  // is a blank line, not a soft line break. Restrict this first-class rich
+  // behavior to source-safe prose; lists, quotes, code, and inline constructs
+  // above keep their specialized transformations.
+  if (text.length > 0 && canSplitAsRichParagraph(view, pos)) {
+    view.dispatch({ ...state.replaceSelection('\n\n'), scrollIntoView: true });
     return true;
   }
 
@@ -160,6 +229,42 @@ function handleBackspace(view: EditorView): boolean {
   const pos = range.from;
   const line = state.doc.lineAt(pos);
   const text = line.text;
+
+  if (state.facet(alwaysHideMarkdownSyntax)) {
+    const heading = text.match(/^(\s{0,3}#{1,6}[ \t]+)/);
+    const headingContentStart = heading ? line.from + heading[1].length : -1;
+    if (heading && pos === headingContentStart) {
+      if (line.from === 0) return true;
+      if (line.number >= 3 && state.doc.line(line.number - 1).text === '') {
+        const separatorStart = state.doc.line(line.number - 1).from - 1;
+        view.dispatch({
+          changes: { from: separatorStart, to: headingContentStart, insert: '' },
+          selection: EditorSelection.cursor(separatorStart),
+          scrollIntoView: true,
+        });
+        return true;
+      }
+    }
+  }
+
+  // Backspace at the start of a Tiptap paragraph joins it with the previous
+  // paragraph in one gesture. The Markdown boundary is two newlines, so
+  // deleting only one would leave a soft line break that happens to look
+  // similar while changing the document semantics.
+  if (
+    state.facet(alwaysHideMarkdownSyntax) &&
+    pos === line.from &&
+    line.number >= 3 &&
+    state.doc.line(line.number - 1).text === ''
+  ) {
+    const separatorStart = state.doc.line(line.number - 1).from - 1;
+    view.dispatch({
+      changes: { from: separatorStart, to: pos, insert: '' },
+      selection: EditorSelection.cursor(separatorStart),
+      scrollIntoView: true,
+    });
+    return true;
+  }
 
   // Identify a list item and where its content starts. Task is the most
   // specific bullet, so try it first.
@@ -200,6 +305,23 @@ function handleBackspace(view: EditorView): boolean {
       scrollIntoView: true,
     });
     return true;
+  }
+
+  if (state.facet(alwaysHideMarkdownSyntax) && line.number > 1) {
+    const previous = state.doc.line(line.number - 1).text;
+    const previousIsSibling = /^(?:\s*)(?:[-*+]|\d+\.)\s+/.test(previous);
+    if (previousIsSibling) {
+      // TipTap lifts a top-level item into a paragraph when Backspace is
+      // pressed at the start of a non-first sibling. The blank Markdown line
+      // is structural: without it the text is a lazy continuation of the
+      // preceding list item even though it looks nearly identical.
+      view.dispatch({
+        changes: { from: line.from, to: contentStart, insert: '\n' },
+        selection: EditorSelection.cursor(line.from + 1),
+        scrollIntoView: true,
+      });
+      return true;
+    }
   }
 
   // Top-level item, caret at content start → strip the marker (full dedent to

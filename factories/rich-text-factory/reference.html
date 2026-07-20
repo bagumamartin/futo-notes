@@ -27,6 +27,11 @@
       .tiptap ul[data-type="taskList"] { list-style: none; padding-left: 0; }
       .tiptap ul[data-type="taskList"] li { display: flex; gap: 8px; }
       .tiptap p { margin: .7em 0; }
+      /* The editor host owns outer breathing room. Keep inter-block rhythm,
+         but don't mistake first/last child margins for Tiptap behavior in the
+         paired editable-surface screenshots. */
+      .tiptap > :first-child { margin-top: 0; }
+      .tiptap > :last-child { margin-bottom: 0; }
       hr { border: 0; border-top: 1px solid #555; }
     </style>
   </head>
