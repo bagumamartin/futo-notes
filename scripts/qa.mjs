@@ -29,6 +29,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 const POOL = 7; // devices per platform; bump if you routinely run more worktrees
 const IS_MAC = process.platform === 'darwin';
@@ -165,6 +166,15 @@ async function ensureSim(name) {
 
 const avdNames = () => (tryRun(EMULATOR, ['-list-avds']) || '').split('\n').filter(Boolean);
 
+export function androidEmulatorArgs(
+  name,
+  { headless = process.env.FUTO_NOTES_QA_HEADLESS === '1' } = {},
+) {
+  const args = ['-avd', name];
+  if (headless) args.push('-no-window', '-gpu', 'swiftshader_indirect');
+  return args;
+}
+
 // serial → AVD name for every running emulator (physical devices are skipped)
 function runningEmus() {
   const out = {};
@@ -213,7 +223,7 @@ async function ensureAvd(name) {
   let serial = runningEmus()[name];
   if (!serial) {
     info(`booting emulator ${name} (first boot can take a couple of minutes)`);
-    const child = spawn(EMULATOR, ['-avd', name], { detached: true, stdio: 'ignore' });
+    const child = spawn(EMULATOR, androidEmulatorArgs(name), { detached: true, stdio: 'ignore' });
     child.unref();
     for (let i = 0; i < 60 && !serial; i++) {
       await sleep(2000);
@@ -513,28 +523,34 @@ function serverStop(root, drop) {
 
 // ── main ───────────────────────────────────────────────────────────────────
 
-const [cmd, ...args] = process.argv.slice(2);
-switch (cmd) {
-  case 'claim':
-    await cmdClaim(args[0] || 'all');
-    break;
-  case 'status':
-    cmdStatus();
-    break;
-  case 'release':
-    cmdRelease(args);
-    break;
-  case 'gc':
-    cmdGc();
-    break;
-  case 'server-start':
-    await cmdServerStart();
-    break;
-  case 'server-stop':
-    serverStop(worktreeRoot(), args.includes('--drop'));
-    break;
-  default:
-    die(
-      'usage: qa.mjs claim [ios|android|all] | status | release [--shutdown] | gc | server-start | server-stop [--drop]',
-    );
+async function main(argv = process.argv.slice(2)) {
+  const [cmd, ...args] = argv;
+  switch (cmd) {
+    case 'claim':
+      await cmdClaim(args[0] || 'all');
+      break;
+    case 'status':
+      cmdStatus();
+      break;
+    case 'release':
+      cmdRelease(args);
+      break;
+    case 'gc':
+      cmdGc();
+      break;
+    case 'server-start':
+      await cmdServerStart();
+      break;
+    case 'server-stop':
+      serverStop(worktreeRoot(), args.includes('--drop'));
+      break;
+    default:
+      die(
+        'usage: qa.mjs claim [ios|android|all] | status | release [--shutdown] | gc | server-start | server-stop [--drop]',
+      );
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await main();
 }
