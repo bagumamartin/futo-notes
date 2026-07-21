@@ -1,0 +1,11 @@
+[Unit]
+Description=FUTO Notes bounded nightly QA
+ConditionPathExists=%h/.config/futo-notes-qa/openrouter.env
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/futo-notes-qa/nightly.env
+ExecStart=/usr/bin/bash -lc 'exec "${FUTO_NOTES_QA_REPO:?}"/qa/nightly/host-run.sh --budget-usd 10'
+TimeoutStartSec=45min
+Nice=10
+IOSchedulingClass=best-effort

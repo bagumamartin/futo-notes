@@ -1,0 +1,11 @@
+[Unit]
+Description=Run FUTO Notes bounded nightly QA
+
+[Timer]
+OnCalendar=*-*-* 02:37:00
+RandomizedDelaySec=20m
+Persistent=true
+Unit=futo-notes-nightly.service
+
+[Install]
+WantedBy=timers.target
