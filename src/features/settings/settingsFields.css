@@ -78,6 +78,16 @@
   color: var(--color-danger);
 }
 
+.settings-issue-link {
+  margin-top: 2px;
+}
+
+.settings-external-icon {
+  color: var(--color-muted);
+  font-size: 20px;
+  line-height: 1;
+}
+
 .settings-btn-text {
   display: flex;
   flex-direction: column;
