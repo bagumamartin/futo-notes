@@ -31,6 +31,14 @@ test('issue reporting exposes the shared copy and GitHub issue tracker link', as
   await expect(page.getByText('Crash Reporting', { exact: true })).toHaveCount(0);
   await expect(page.getByText('Always send automatically', { exact: true })).toHaveCount(0);
 
+  const shareCrashReportsRow = page.locator('.settings-issue-first-row');
+  const sendCrashesAutomaticallyRow = page.locator('.settings-issue-middle-row');
+  const reportIssueRow = page.locator('.settings-issue-link');
+
+  await expect(shareCrashReportsRow).toHaveCSS('border-radius', '12px 12px 0px 0px');
+  await expect(sendCrashesAutomaticallyRow).toHaveCSS('border-radius', '0px');
+  await expect(reportIssueRow).toHaveCSS('border-radius', '0px 0px 12px 12px');
+
   await page.getByRole('button', { name: /Report an issue/ }).click();
   await expect
     .poll(() =>

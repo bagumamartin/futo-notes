@@ -78,8 +78,9 @@
   color: var(--color-danger);
 }
 
-.settings-issue-link {
-  margin-top: 2px;
+.settings-btn.settings-issue-link {
+  margin-top: 0;
+  border-radius: 0 0 12px 12px;
 }
 
 .settings-external-icon {

@@ -16,7 +16,7 @@
 <section class="settings-section">
   <h3 class="settings-section-title">Issue Reporting</h3>
   <div
-    class="settings-toggle-row"
+    class="settings-toggle-row settings-issue-first-row"
     onclick={ontoggleenabled}
     role="button"
     tabindex="0"
@@ -32,7 +32,7 @@
   </div>
   {#if enabled}
     <div
-      class="settings-toggle-row sub"
+      class="settings-toggle-row sub settings-issue-middle-row"
       onclick={ontogglealwayssend}
       role="button"
       tabindex="0"

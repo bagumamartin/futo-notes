@@ -82,7 +82,13 @@ struct SettingsView: View {
                     Toggle("Share crash reports", isOn: $crashEnabled)
                     Toggle("Send crashes automatically", isOn: $crashAlwaysSend)
                         .disabled(!crashEnabled)
-                    Link("Report an issue", destination: issueTrackerURL)
+                    Link(destination: issueTrackerURL) {
+                        HStack {
+                            Text("Report an issue")
+                            Spacer()
+                            Image(systemName: "arrow.up.right")
+                        }
+                    }
                 }
 
                 Section("About") {
