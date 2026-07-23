@@ -516,6 +516,43 @@ async fn offline_accumulation_batch() {
     common::cleanup(&vb);
 }
 
+// ── F-series: batch blob download ───────────────────────────────────────
+
+#[tokio::test]
+#[ignore = "requires a running FUTO_TEST_SERVER with batch download v1"]
+async fn f_batch_download_first_sync() {
+    if common::skip_if_no_server("f_batch_download_first_sync") {
+        return;
+    }
+    let server = common::server_url().unwrap();
+    let (a, va) = fresh_client(&server).await;
+    let stem = common::unique("batch-download");
+    let expected = (0..6)
+        .map(|index| {
+            let name = format!("{stem}-{index}.md");
+            let content = format!("download batch note {index}\n");
+            std::fs::write(va.join(&name), &content).unwrap();
+            (name, content)
+        })
+        .collect::<Vec<_>>();
+    let (pushed, _a) = futo_notes_sync::run_push(&a, &va, &no_progress, &no_pre_write)
+        .await
+        .expect("seed batch download");
+    assert_eq!(pushed.uploaded, expected.len() as u32);
+
+    let (b, vb) = fresh_client(&server).await;
+    let (pulled, _b) = futo_notes_sync::run_pull(&b, &vb, 0, &no_progress, &no_pre_write)
+        .await
+        .expect("batch first pull");
+    assert!(pulled.failures.is_empty());
+    for (name, content) in expected {
+        assert_eq!(std::fs::read_to_string(vb.join(name)).unwrap(), content);
+    }
+
+    common::cleanup(&va);
+    common::cleanup(&vb);
+}
+
 #[tokio::test]
 #[ignore = "requires a running FUTO_TEST_SERVER"]
 async fn large_note_round_trip() {

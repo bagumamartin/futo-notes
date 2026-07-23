@@ -11,8 +11,9 @@ by ownership: `server.rs` owns the HTTP protocol; `checkpoint.rs` owns persisted
 state and disconnect ancestry; `session/` owns connection lifecycle, cycle
 serialization, live scheduling, and SSE framing; `sync/` owns the visible
 push-first sequence and delegates vault I/O, push, pull, conflict resolution,
-collision resolution, tombstones, encrypted-note conversion, and outcome
-composition to named modules. The client uploads opaque encrypted blobs — note
+collision resolution, tombstones, encrypted-note conversion, transfer chunking,
+batch download, and outcome composition to named modules. The client uploads
+opaque encrypted blobs — note
 content is encrypted before upload. Desktop sync module ownership and
 serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
 
@@ -156,12 +157,29 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   key fix is picked up without new state) — with the ⚠ failure line keeping
   the user informed.
   → futo-notes-sync `sync/pull.rs` (`cap_cursor`, pull/reconcile)
-- **Pull uses the server's actual blob contract: one authenticated GET per
-  object.** The production server does not expose a batch-blob route. Failed
-  downloads are isolated per object and reported without aborting unrelated
-  downloads; the cursor rule above guarantees retry on the next cycle.
-  → futo-notes-sync `server.rs` + `sync/pull.rs`; server:
-  futo-notes-server `src/blobs/routes.ts`
+- **Pull batches small blob downloads; a 1-file sync stays on the classic
+  path.** The download stage, used by incremental pull and empty-map reconcile,
+  bin-packs pending blobs smallest-first from listing `size_bytes` into
+  `POST /api/blobs/batch` requests of ≤8 MiB / ≤100 keys, with up to 4 requests
+  in flight. Blobs ≥8 MiB, unknown-size objects, and singletons use the classic
+  per-blob GET in an 8-concurrent pool. Transfer timeouts are 30 seconds plus
+  the expected bytes at 128 KiB/s. A failed batch retries twice (0.5 s / 2 s),
+  then degrades to classic GETs; non-retryable 4xx responses degrade
+  immediately, and a batch-route 404 disables batching for the rest of that
+  pull. Malformed responses use the same retry/degrade path. `missing` is
+  reported like a classic 404, while `omitted` entries are re-requested up to
+  three times before classic fallback. Each bounded completion is applied and
+  atomically checkpointed before another completion is awaited, while the
+  persisted pull cursor remains at its previous value; a crash therefore
+  safely relists instead of pairing changed files with stale object-map state.
+  The final checkpoint advances the cursor only after all transfers finish,
+  retaining the cursor-cap behavior for per-object failures. Pull progress has
+  one owner: it starts at zero and advances once per completed blob.
+  → futo-notes-sync `server.rs`, `sync/{chunking,download,pull}.rs`; guarded by
+  `batch_blob_frames_decode_all_statuses_and_reject_malformed_bodies`,
+  `completed_batch_is_applied_and_checkpointed_before_a_slow_single_finishes`,
+  and F-series `f_batch_download_first_sync`; server: futo-notes-server
+  `src/blobs/routes.ts` (`POST /api/blobs/batch`)
 - **The failure signal also fires a toast, on message change.** A toast —
   prefixed **"Sync error: "** so the source is clear outside the sync UI
   ("Sync error: N change(s) couldn't reach the server …") — appears on the

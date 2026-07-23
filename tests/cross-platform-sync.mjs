@@ -895,6 +895,11 @@ async function rapidReconnect(a, _b, server) {
 async function offlineAccumulation(a, b, server) {
   await a.connectSync(server.url, server.password);
   await b.connectSync(server.url, server.password);
+  // Keep all 10 creates on each peer local until the explicit syncs. This
+  // makes the scenario exercise a multi-object batch pull instead of racing
+  // the live loop one object at a time.
+  await a.pauseAutoSync();
+  await b.pauseAutoSync();
 
   // A writes 10 unique notes without syncing
   for (let i = 0; i < 10; i++) {

@@ -2,14 +2,17 @@ use std::path::Path;
 
 use crate::checkpoint::{self, ConnectedState};
 
+mod chunking;
 mod collision_resolution;
 mod conflict_resolution;
+mod download;
 mod encrypted_note;
 mod object_map;
 mod outcome;
 mod pull;
 mod push;
 mod tombstones;
+mod transfer_retry;
 mod vault;
 mod vault_fs;
 
