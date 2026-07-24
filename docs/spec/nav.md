@@ -33,9 +33,12 @@ navigation below. Desktop multi-tab lives in [tabs.md](tabs.md).
   event is swallowed. → MainActivity.kt `BackHandler(enabled = stack.size > 1)`
 - Forward transitions slide in + fade; back transitions fade + slide out.
   *(Android)*
-- Creating a note pushes the editor focused for immediate typing (Android
-  focuses the native title field; desktop and iOS focus the editor body/heading);
-  opening an existing note pushes it without autofocus. → MainActivity.kt /
+- Creating a note pushes the editor focused for immediate typing; opening an
+  existing note pushes it without autofocus. **Which** field receives that focus
+  is owned by [list.md](list.md) "New note" (body for quick capture on both
+  native shells and desktop; only mobile-width Tauri focuses the title) — this
+  line states the navigation behavior only, so the two files cannot drift.
+  → MainActivity.kt /
   NoteEditorScreen.kt, noteSession.svelte.ts `loadNote('new')`, NoteListView.swift
   The shared editor's mount-time auto-focus is gated off the native embeds
   (`if (!nativeShell)`, 2026-07-09) — the pre-warmed native WebView no longer
@@ -46,8 +49,13 @@ navigation below. Desktop multi-tab lives in [tabs.md](tabs.md).
   > accessory toolbar appears on open; it only appears after tapping the body).
   > iOS new-note autofocus (editor body raises the keyboard) is
   > inspection-confirmed only — the nav-bar "New Note" menu is not idb-drivable
-  > on iOS 26 (M21), so it wasn't exercised. Android (existing keyboard-less +
-  > native-title autofocus) is still pending. *(native shells)*
+  > on iOS 26 (M21), so it wasn't exercised. Android new-note autofocus IS now
+  > verified — on the emulator 2026-07-24 the FAB → New note path focuses the
+  > editor **body**, confirmed at two independent levels (`uiautomator` reports
+  > `focused=true` on the WebView and `focused=false` on the native title
+  > `EditText`; `dumpsys input_method` reports `mServedView=android.webkit.WebView`).
+  > Android opening an EXISTING note keyboard-less is still unexercised.
+  > *(native shells)*
 - Following a wikilink PUSHES another editor onto the stack (it does not replace
   the current one), so System Back returns to the note you came from rather than
   to the List — a browser-like history of visited notes. See the wikilink
