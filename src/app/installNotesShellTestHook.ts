@@ -19,6 +19,7 @@ interface NotesShellTestHookOptions {
     filename: string;
   }) => Promise<void>;
   seedOpenNote: (id: string, body: string) => void;
+  deleteSeededNote: (id: string) => Promise<void>;
   flushSave: () => Promise<void>;
   getEditorView: () => EditorView | null;
   focusEditor: () => void;
@@ -30,6 +31,7 @@ interface NotesShellTestHook {
   handleLiveState: NotesShellTestHookOptions['handleLiveState'];
   handleFileChange: NotesShellTestHookOptions['handleFileChange'];
   seedOpenNote: NotesShellTestHookOptions['seedOpenNote'];
+  deleteSeededNote: NotesShellTestHookOptions['deleteSeededNote'];
   flushSave: NotesShellTestHookOptions['flushSave'];
   typeInEditor: (text: string) => string;
   replaceEditorContent: (content: string) => string;
@@ -48,6 +50,7 @@ export function installNotesShellTestHook(options: NotesShellTestHookOptions): (
       options.seedOpenNote(id, body);
       queueMicrotask(options.focusEditor);
     },
+    deleteSeededNote: options.deleteSeededNote,
     flushSave: options.flushSave,
     typeInEditor: (text) => typeInEditor(options.getEditorView(), text),
     replaceEditorContent: (content) => replaceEditorContent(options.getEditorView(), content),

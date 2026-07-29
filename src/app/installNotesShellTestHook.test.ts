@@ -7,6 +7,7 @@ import { installNotesShellTestHook } from './installNotesShellTestHook';
 interface TestHookWindow extends Window {
   __notesShellTest?: {
     replaceEditorContent: (content: string) => string;
+    deleteSeededNote: (id: string) => Promise<void>;
   };
 }
 
@@ -24,11 +25,13 @@ describe('installNotesShellTestHook', () => {
   it('replaces the complete editor document through a CodeMirror transaction', () => {
     view = new EditorView({ doc: 'probe mutation', parent: document.body });
     const flushSave = vi.fn(async () => {});
+    const deleteSeededNote = vi.fn(async () => {});
     removeHook = installNotesShellTestHook({
       handleSyncComplete: async () => {},
       handleLiveState: () => {},
       handleFileChange: async () => {},
       seedOpenNote: () => {},
+      deleteSeededNote,
       flushSave,
       getEditorView: () => view,
       focusEditor: () => {},
@@ -47,5 +50,31 @@ describe('installNotesShellTestHook', () => {
     expect(view.state.doc.toString()).toBe('original content');
     expect(view.state.selection.main.head).toBe('original content'.length);
     expect(flushSave).not.toHaveBeenCalled();
+  });
+
+  it('exposes the seeded-note delete seam for probe cleanup', async () => {
+    view = new EditorView({ doc: '', parent: document.body });
+    const deleteSeededNote = vi.fn(async () => {});
+    removeHook = installNotesShellTestHook({
+      handleSyncComplete: async () => {},
+      handleLiveState: () => {},
+      handleFileChange: async () => {},
+      seedOpenNote: () => {},
+      deleteSeededNote,
+      flushSave: async () => {},
+      getEditorView: () => view,
+      focusEditor: () => {},
+      getState: () => ({
+        originalId: null,
+        title: '',
+        toastMessage: '',
+        hash: '#/',
+        editorContent: '',
+        savePending: false,
+      }),
+    });
+
+    await (window as TestHookWindow).__notesShellTest?.deleteSeededNote('typing perf probe x1');
+    expect(deleteSeededNote).toHaveBeenCalledWith('typing perf probe x1');
   });
 });

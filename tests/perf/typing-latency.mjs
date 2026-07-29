@@ -45,8 +45,9 @@ await runProbe({
     const keystrokes = parsePositiveInteger(args.keystrokes, '--keystrokes');
     const cadenceMs = parsePositiveInteger(args['cadence-ms'], '--cadence-ms');
 
+    const seededNoteId = noteId === undefined ? generateSeededNoteId() : null;
     await sleep(500);
-    await prepareEditor(ws, noteId, executeJson, sleep);
+    await prepareEditor(ws, noteId, seededNoteId, executeJson, sleep);
     const initialState = await getEditorState(ws, executeJson);
     if (noteId === undefined && initialState.editorContent !== '') {
       throw new Error(
@@ -164,15 +165,20 @@ await runProbe({
       measured = true;
       return measurement;
     } finally {
-      // Default mode still leaves an empty seeded probe note; the hook has no delete seam.
+      // Restore first (also flushes pending saves so no timer can recreate the
+      // note), then delete the run's own seeded note — scripts clean up every
+      // demo note they create. --note mode never deletes: not ours.
       const restoreError = await restoreEditorContent(ws, originalContent, executeJson);
-      // A failed restore leaves probe characters saved into the note — that must
+      const cleanupError =
+        seededNoteId === null ? null : await deleteSeededNote(ws, seededNoteId, executeJson);
+      const integrityError = restoreError ?? cleanupError;
+      // A failed restore/cleanup leaves probe data in the vault — that must
       // fail the probe, but never mask an error the measurement already threw.
-      if (restoreError && measured) {
-        throw new Error(`Probed note was NOT restored: ${restoreError}`);
+      if (integrityError && measured) {
+        throw new Error(`Probe vault cleanup failed: ${integrityError}`);
       }
-      if (restoreError) {
-        console.error(`Warning: content restore also failed: ${restoreError}`);
+      if (integrityError) {
+        console.error(`Warning: vault cleanup also failed: ${integrityError}`);
       }
     }
   },
@@ -185,7 +191,13 @@ function parseNoteId() {
   return args.note;
 }
 
-async function prepareEditor(ws, noteId, executeJson, sleep) {
+function generateSeededNoteId() {
+  // Random per run: a fixed name could collide with (and via seed-bind +
+  // autosave, overwrite) a real note carrying that title in the vault.
+  return `typing perf probe ${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+}
+
+async function prepareEditor(ws, noteId, seededNoteId, executeJson, sleep) {
   const route = noteId === undefined ? '#/note/new' : `#/note/${encodeURIComponent(noteId)}`;
   await executeJson(
     ws,
@@ -246,7 +258,7 @@ async function prepareEditor(ws, noteId, executeJson, sleep) {
   await executeJson(
     ws,
     `(async () => {
-      window.__notesShellTest.seedOpenNote('typing performance probe', '');
+      window.__notesShellTest.seedOpenNote(${JSON.stringify(seededNoteId)}, '');
       await new Promise((resolve) =>
         requestAnimationFrame(() => requestAnimationFrame(resolve))
       );
@@ -365,6 +377,28 @@ async function getEditorState(ws, executeJson) {
     })()`,
     'editor state read',
   );
+}
+
+/** Returns null on verified success, else the failure description. */
+async function deleteSeededNote(ws, seededNoteId, executeJson) {
+  try {
+    await executeJson(
+      ws,
+      `(async () => {
+        const hook = window.__notesShellTest;
+        if (!hook || typeof hook.deleteSeededNote !== 'function') {
+          throw new Error('window.__notesShellTest.deleteSeededNote is unavailable');
+        }
+        window.location.hash = '#/';
+        await hook.deleteSeededNote(${JSON.stringify(seededNoteId)});
+        return JSON.stringify({ deleted: true });
+      })()`,
+      'seeded note cleanup',
+    );
+    return null;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
 }
 
 /** Returns null on verified success, else the failure description. */

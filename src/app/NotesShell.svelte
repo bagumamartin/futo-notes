@@ -3,7 +3,7 @@
 
   import { isDesktop } from '$lib/platform';
   import { saveConfig } from '$lib/platform/tauri';
-  import { getAllNotes } from '$features/notes/notes.svelte';
+  import { deleteNote, getAllNotes } from '$features/notes/notes.svelte';
   import { createNoteSession } from '$features/notes/noteSession.svelte';
   import ForYouPage from '$features/notes/ForYouPage.svelte';
   import SearchPopup from '$features/search/SearchPopup.svelte';
@@ -247,6 +247,10 @@
     handleLiveState: sync.handleLiveState,
     handleFileChange: sync.handleFileChange,
     seedOpenNote: session.seedOpenNote,
+    deleteSeededNote: async (id) => {
+      await deleteNote(id);
+      pruneLocalDeletes([id]);
+    },
     flushSave: session.flushSave,
     getEditorView: () => editor?.getView() ?? null,
     focusEditor: () => editor?.focus(),
