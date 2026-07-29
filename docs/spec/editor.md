@@ -554,6 +554,29 @@ EditorWebView.swift, EditorWebView.kt
 - Wikilinks and tags inside inline code or fenced blocks are NOT decorated and
   NOT extracted. → markdown-spec/cases/03-code, 08-wikilinks, 09-tags
 
+## Performance
+
+- Per-keystroke and per-scroll editor work is bounded by the viewport plus a
+  small margin, never by document size: live-preview decorations scan only
+  `view.visibleRanges` and markdown parsing is forced only to
+  `viewport.to + 5000` chars. Typing dispatch stays within one 60fps frame
+  (median ≤ 16.7 ms) in multi-thousand-line notes; guarded by the manual
+  probes in `tests/perf/` (`typing-latency.mjs --check`, 60fps budgets, no
+  stored baselines). → LiveMarkdownPlugin.ts,
+  buildLiveMarkdownDecorations.ts, viewportScanRanges.ts, tests/perf/
+  > **Gap:** a note whose text forms one giant markdown *leaf* — tens of KB
+  > with no blank line, e.g. a 3000-line contiguous blockquote, one huge
+  > paragraph, or a single ~500 KB line — still types at ~30–50 ms/keystroke
+  > (grows with leaf size; ~240 ms at 1.2 MB). Root cause is upstream:
+  > `@lezer/markdown` re-runs inline parsing (`parseInline`/`LinkEnd`) over
+  > the entire leaf on each edit, as one uninterruptible step CM6's parse
+  > budget cannot preempt (CPU-profile attributed, 2026-07-29). This is an
+  > ecosystem-wide CM6/lezer characteristic — Obsidian exhibits the same
+  > class of large-note typing lag — not FUTO Notes code. Candidate future
+  > fix: a lezer block-parser extension splitting leaves every ~32 KB
+  > (VS Code-style bounded tokenization). Repro: `tests/perf/typing-latency.mjs
+  > --note "<giant single-block note>" --check`.
+
 ## Saving & rename
 
 - Body edits autosave on a debounce (~400 ms). The save re-reads the current
