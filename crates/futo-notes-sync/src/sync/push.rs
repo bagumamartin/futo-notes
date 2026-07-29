@@ -6,13 +6,14 @@ use futo_notes_core::hash::hash_sha256;
 use futo_notes_core::image::is_syncable_filename;
 
 use crate::checkpoint::{self, ConnectedState, ObjectState};
-use crate::server::{Http, Mutation};
+use crate::server::{BatchMutation, Conflict, Http, Mutation, Write};
 use crate::session::connect::{client, collection_error};
 
 use super::conflict_resolution::resolve_update_conflict;
 use super::encrypted_note::{decrypt, encrypt, object_state, state_from_remote};
 use super::outcome::{append_derived_renames, note_id, record_checkpoint_failure};
 use super::tombstones::recover_stale_claims;
+use super::upload::{UploadCandidate, UploadDispatch, UploadDispatcher};
 use super::vault::{local_files, read_content, write_content, LocalFile};
 use super::vault_fs;
 use super::{
@@ -125,112 +126,6 @@ pub(super) struct PushContext<'a> {
     pub(super) pre_write: &'a PreWrite,
 }
 
-async fn update_existing(
-    context: &mut PushContext<'_>,
-    file: &LocalFile,
-    existing: &ObjectState,
-    content: &str,
-    hash: String,
-    local_was_rename: bool,
-) -> Option<(String, ObjectState)> {
-    let ciphertext = match encrypt(&context.state.vault_key, &file.name, content) {
-        Ok(ciphertext) => ciphertext,
-        Err(_) => {
-            context.summary.failures.push(SyncFailure {
-                filename: file.name.clone(),
-                kind: FailureKind::Upload,
-                status_code: None,
-            });
-            context.summary.decide(
-                SyncPhase::Push,
-                &file.name,
-                decision::FAILED,
-                reason::ENCRYPT_ERROR,
-            );
-            return None;
-        }
-    };
-    match context
-        .http
-        .update_object(
-            &context.state.collection_id,
-            &existing.object_id,
-            existing.version + 1,
-            ciphertext,
-        )
-        .await
-    {
-        Ok(Mutation::Written(write)) if write.object.deleted => create_fresh(
-            context.http,
-            context.state,
-            Upload {
-                name: &file.name,
-                content,
-                hash,
-                size: file.size,
-                mtime: file.mtime,
-                reason: reason::REMOTE_OBJECT_DELETED,
-            },
-            context.summary,
-        )
-        .await
-        .map(|state| (file.name.clone(), state)),
-        Ok(Mutation::Written(write)) => {
-            context.state.max_version = context.state.max_version.max(write.collection_version);
-            context.state.oversize_skip.remove(&file.name);
-            context.summary.uploaded += 1;
-            context.summary.decide(
-                SyncPhase::Push,
-                &file.name,
-                decision::UPLOADED_UPDATE,
-                reason::LOCAL_CONTENT_CHANGED,
-            );
-            Some((file.name.clone(), object_state(&write, hash, file.size)))
-        }
-        Ok(Mutation::Conflict(conflict)) => {
-            resolve_update_conflict(
-                context,
-                file,
-                existing,
-                content,
-                hash,
-                conflict,
-                local_was_rename,
-            )
-            .await
-        }
-        Err(error) if error.is(413) => {
-            context
-                .state
-                .oversize_skip
-                .insert(file.name.clone(), file.mtime);
-            context.summary.conflicts += 1;
-            context.summary.decide(
-                SyncPhase::Push,
-                &file.name,
-                decision::SKIPPED_OVERSIZE,
-                reason::SERVER_REJECTED_413,
-            );
-            None
-        }
-        Err(error) => {
-            context.summary.failures.push(SyncFailure {
-                filename: file.name.clone(),
-                kind: FailureKind::Upload,
-                status_code: error.status,
-            });
-            context.summary.decide_with(
-                SyncPhase::Push,
-                &file.name,
-                decision::FAILED,
-                reason::UPLOAD_ERROR,
-                status_detail(error.status),
-            );
-            None
-        }
-    }
-}
-
 fn missing_local_files(state: &ConnectedState, files: &[LocalFile]) -> Vec<(String, ObjectState)> {
     let local_names: HashSet<_> = files.iter().map(|file| file.name.as_str()).collect();
     state
@@ -327,7 +222,11 @@ fn reuse_unchanged_object(
     true
 }
 
-async fn push_local_file(mut context: PushContext<'_>, file: &LocalFile, renamed: bool) -> bool {
+fn prepare_upload(
+    mut context: PushContext<'_>,
+    file: &LocalFile,
+    renamed: bool,
+) -> Option<UploadCandidate> {
     if context.state.oversize_skip.get(&file.name) == Some(&file.mtime) {
         context.summary.conflicts += 1;
         context.summary.decide(
@@ -336,7 +235,7 @@ async fn push_local_file(mut context: PushContext<'_>, file: &LocalFile, renamed
             decision::SKIPPED_OVERSIZE,
             reason::UNCHANGED_SINCE_413,
         );
-        return false;
+        return None;
     }
     let existing = context.state.object_map.get(&file.name).cloned();
     if !renamed
@@ -344,7 +243,7 @@ async fn push_local_file(mut context: PushContext<'_>, file: &LocalFile, renamed
             entry.mtime_ms == Some(file.mtime) && entry.size_bytes == Some(file.size)
         })
     {
-        return false;
+        return None;
     }
     let content = match read_content(context.root, &file.name) {
         Ok(content) => content,
@@ -360,7 +259,7 @@ async fn push_local_file(mut context: PushContext<'_>, file: &LocalFile, renamed
                 decision::FAILED,
                 reason::READ_ERROR,
             );
-            return false;
+            return None;
         }
     };
     let hash = hash_sha256(&content);
@@ -368,37 +267,245 @@ async fn push_local_file(mut context: PushContext<'_>, file: &LocalFile, renamed
         .as_ref()
         .is_some_and(|entry| reuse_unchanged_object(&mut context, file, entry, &hash, renamed))
     {
-        return false;
+        return None;
     }
-    let result = match existing.as_ref() {
-        Some(entry) => update_existing(&mut context, file, entry, &content, hash, renamed).await,
-        None => create_fresh(
+    let ciphertext = match encrypt(&context.state.vault_key, &file.name, &content) {
+        Ok(ciphertext) => ciphertext,
+        Err(_) => {
+            context.summary.failures.push(SyncFailure {
+                filename: file.name.clone(),
+                kind: FailureKind::Upload,
+                status_code: None,
+            });
+            context.summary.decide(
+                SyncPhase::Push,
+                &file.name,
+                decision::FAILED,
+                reason::ENCRYPT_ERROR,
+            );
+            return None;
+        }
+    };
+    Some(UploadCandidate {
+        file: file.clone(),
+        create_object_id: existing.is_none().then(|| uuid::Uuid::now_v7().to_string()),
+        existing,
+        content,
+        hash,
+        ciphertext,
+        local_was_rename: renamed,
+    })
+}
+
+enum CandidateResult {
+    Written(Write),
+    Conflict(Conflict),
+    TooLarge,
+    Failed(Option<u16>),
+}
+
+fn map_batch_mutation(result: BatchMutation) -> CandidateResult {
+    match result {
+        BatchMutation::Written(write) => CandidateResult::Written(write),
+        BatchMutation::Conflict(conflict) => CandidateResult::Conflict(conflict),
+        BatchMutation::NotFound => CandidateResult::Failed(Some(404)),
+        BatchMutation::TooLarge => CandidateResult::TooLarge,
+        BatchMutation::Error(error) => {
+            eprintln!("[sync] batch upload entry failed: {error}");
+            CandidateResult::Failed(None)
+        }
+    }
+}
+
+async fn execute_classic_upload(
+    http: &Http,
+    collection: &str,
+    candidate: &UploadCandidate,
+) -> CandidateResult {
+    match &candidate.existing {
+        Some(existing) => match http
+            .update_object(
+                collection,
+                &existing.object_id,
+                existing.version + 1,
+                candidate.ciphertext.clone(),
+            )
+            .await
+        {
+            Ok(Mutation::Written(write)) => CandidateResult::Written(write),
+            Ok(Mutation::Conflict(conflict)) => CandidateResult::Conflict(conflict),
+            Err(error) if error.is(413) => CandidateResult::TooLarge,
+            Err(error) => CandidateResult::Failed(error.status),
+        },
+        None => match http
+            .create_object(collection, candidate.ciphertext.clone())
+            .await
+        {
+            Ok(write) => CandidateResult::Written(write),
+            Err(error) if error.is(413) => CandidateResult::TooLarge,
+            Err(error) => CandidateResult::Failed(error.status),
+        },
+    }
+}
+
+fn candidate_matches_disk(root: &Path, candidate: &UploadCandidate) -> bool {
+    read_content(root, &candidate.file.name)
+        .ok()
+        .is_some_and(|content| hash_sha256(&content) == candidate.hash)
+}
+
+fn keep_newer_local_edit_dirty(
+    context: &mut PushContext<'_>,
+    candidate: &UploadCandidate,
+    result: CandidateResult,
+) {
+    if let Some(mut existing) = candidate.existing.clone() {
+        existing.mtime_ms = None;
+        context
+            .state
+            .object_map
+            .insert(candidate.file.name.clone(), existing);
+    }
+
+    match result {
+        CandidateResult::Written(write) => {
+            context.state.max_version = context.state.max_version.max(write.collection_version);
+            context.state.oversize_skip.remove(&candidate.file.name);
+            context.summary.uploaded += 1;
+            if write.object.deleted {
+                context.state.object_map.remove(&candidate.file.name);
+            } else {
+                let mut entry = object_state(&write, candidate.hash.clone(), candidate.file.size);
+                entry.mtime_ms = None;
+                context
+                    .state
+                    .object_map
+                    .insert(candidate.file.name.clone(), entry);
+            }
+        }
+        CandidateResult::Conflict(_) => context.summary.failures.push(SyncFailure {
+            filename: candidate.file.name.clone(),
+            kind: FailureKind::Upload,
+            status_code: Some(409),
+        }),
+        CandidateResult::TooLarge => {
+            context.summary.conflicts += 1;
+        }
+        CandidateResult::Failed(status_code) => {
+            context.summary.failures.push(SyncFailure {
+                filename: candidate.file.name.clone(),
+                kind: FailureKind::Upload,
+                status_code,
+            });
+        }
+    }
+}
+
+async fn apply_candidate(
+    mut context: PushContext<'_>,
+    candidate: UploadCandidate,
+    result: CandidateResult,
+) {
+    if !candidate_matches_disk(context.root, &candidate) {
+        keep_newer_local_edit_dirty(&mut context, &candidate, result);
+        return;
+    }
+
+    let applied = match result {
+        CandidateResult::Written(write) if write.object.deleted => create_fresh(
             context.http,
             context.state,
             Upload {
-                name: &file.name,
-                content: &content,
-                hash,
-                size: file.size,
-                mtime: file.mtime,
-                reason: reason::NOT_ON_SERVER,
+                name: &candidate.file.name,
+                content: &candidate.content,
+                hash: candidate.hash,
+                size: candidate.file.size,
+                mtime: candidate.file.mtime,
+                reason: reason::REMOTE_OBJECT_DELETED,
             },
             context.summary,
         )
         .await
-        .map(|state| (file.name.clone(), state)),
+        .map(|entry| (candidate.file.name.clone(), entry)),
+        CandidateResult::Written(write) => {
+            context.state.max_version = context.state.max_version.max(write.collection_version);
+            context.state.oversize_skip.remove(&candidate.file.name);
+            context.summary.uploaded += 1;
+            context.summary.decide(
+                SyncPhase::Push,
+                &candidate.file.name,
+                if candidate.existing.is_some() {
+                    decision::UPLOADED_UPDATE
+                } else {
+                    decision::UPLOADED_NEW
+                },
+                if candidate.existing.is_some() {
+                    reason::LOCAL_CONTENT_CHANGED
+                } else {
+                    reason::NOT_ON_SERVER
+                },
+            );
+            Some((
+                candidate.file.name.clone(),
+                object_state(&write, candidate.hash, candidate.file.size),
+            ))
+        }
+        CandidateResult::Conflict(conflict) => {
+            let existing = candidate
+                .existing
+                .as_ref()
+                .expect("only an update can conflict");
+            resolve_update_conflict(
+                &mut context,
+                &candidate.file,
+                existing,
+                &candidate.content,
+                candidate.hash,
+                conflict,
+                candidate.local_was_rename,
+            )
+            .await
+        }
+        CandidateResult::TooLarge => {
+            context
+                .state
+                .oversize_skip
+                .insert(candidate.file.name.clone(), candidate.file.mtime);
+            context.summary.conflicts += 1;
+            context.summary.decide(
+                SyncPhase::Push,
+                &candidate.file.name,
+                decision::SKIPPED_OVERSIZE,
+                reason::SERVER_REJECTED_413,
+            );
+            None
+        }
+        CandidateResult::Failed(status_code) => {
+            context.summary.failures.push(SyncFailure {
+                filename: candidate.file.name.clone(),
+                kind: FailureKind::Upload,
+                status_code,
+            });
+            context.summary.decide_with(
+                SyncPhase::Push,
+                &candidate.file.name,
+                decision::FAILED,
+                reason::UPLOAD_ERROR,
+                status_detail(status_code),
+            );
+            None
+        }
     };
-    if let Some((target, entry)) = result {
+    if let Some((target, entry)) = applied {
         if let Some(modified) = entry.mtime_ms {
             (context.pre_write)(&target);
             let _ = vault_fs::set_mtime_ms(context.root, &target, modified);
         }
-        if target != file.name {
-            context.state.object_map.remove(&file.name);
+        if target != candidate.file.name {
+            context.state.object_map.remove(&candidate.file.name);
         }
         context.state.object_map.insert(target, entry);
     }
-    true
 }
 
 fn checkpoint_progress(
@@ -410,6 +517,74 @@ fn checkpoint_progress(
 ) {
     if completed % 50 == 0 && save_checkpoint(root, state).is_err() {
         record_checkpoint_failure(summary);
+    }
+}
+
+fn checkpoint_completed_chunk(
+    root: &Path,
+    state: &ConnectedState,
+    summary: &mut SyncSummary,
+    save_checkpoint: &SaveCheckpoint,
+) {
+    if save_checkpoint(root, state).is_err() {
+        record_checkpoint_failure(summary);
+    }
+}
+
+struct UploadApplyContext<'a> {
+    http: &'a Http,
+    state: &'a mut ConnectedState,
+    root: &'a Path,
+    summary: &'a mut SyncSummary,
+    pre_write: &'a PreWrite,
+    progress: &'a Progress,
+    progress_total: usize,
+    completed: usize,
+    save_checkpoint: &'a SaveCheckpoint,
+}
+
+impl UploadApplyContext<'_> {
+    async fn apply(&mut self, dispatches: Vec<UploadDispatch>) {
+        for dispatch in dispatches {
+            let (candidate, result) = match dispatch {
+                UploadDispatch::Batch(candidate, result) => (candidate, map_batch_mutation(result)),
+                UploadDispatch::Classic(candidate) => {
+                    let result =
+                        execute_classic_upload(self.http, &self.state.collection_id, &candidate)
+                            .await;
+                    (candidate, result)
+                }
+            };
+            apply_candidate(
+                PushContext {
+                    http: self.http,
+                    state: self.state,
+                    root: self.root,
+                    summary: self.summary,
+                    pre_write: self.pre_write,
+                },
+                candidate,
+                result,
+            )
+            .await;
+            self.completed += 1;
+            (self.progress)(SyncProgress {
+                phase: "pushing",
+                current: self.completed,
+                total: self.progress_total,
+            });
+            checkpoint_progress(
+                self.root,
+                self.state,
+                self.summary,
+                self.completed,
+                self.save_checkpoint,
+            );
+        }
+    }
+
+    fn checkpoint_chunk(&mut self) {
+        checkpoint_completed_chunk(self.root, self.state, self.summary, self.save_checkpoint);
     }
 }
 
@@ -556,7 +731,7 @@ pub(crate) async fn push_with_checkpoint(
     save_checkpoint: &SaveCheckpoint,
 ) -> Result<(SyncSummary, ConnectedState), CycleFailure> {
     recover_stale_claims(root, pre_write);
-    let files = local_files(root).map_err(|error| CycleFailure {
+    let mut files = local_files(root).map_err(|error| CycleFailure {
         kind: SyncErrorKind::Io(error),
         state: state.clone(),
     })?;
@@ -574,33 +749,62 @@ pub(crate) async fn push_with_checkpoint(
                 state: next.clone(),
             }
         })?;
+    files.sort_by_key(|file| file.size);
 
     progress(SyncProgress {
         phase: "pushing",
         current: 0,
         total: files.len() + missing.len(),
     });
-    for (index, file) in files.iter().enumerate() {
-        let report_progress = push_local_file(
-            PushContext {
-                http: &http,
-                state: &mut next,
-                root,
-                summary: &mut summary,
-                pre_write,
-            },
-            file,
-            renamed_files.contains(&file.name),
-        )
-        .await;
-        let completed = index + 1;
-        if report_progress {
-            progress(SyncProgress {
-                phase: "pushing",
-                current: completed,
-                total: files.len() + missing.len(),
-            });
-            checkpoint_progress(root, &next, &mut summary, completed, save_checkpoint);
+    {
+        let mut dispatcher = UploadDispatcher::new(&http, &next.collection_id);
+        let mut apply_context = UploadApplyContext {
+            http: &http,
+            state: &mut next,
+            root,
+            summary: &mut summary,
+            pre_write,
+            progress,
+            progress_total: files.len() + missing.len(),
+            completed: 0,
+            save_checkpoint,
+        };
+        for file in &files {
+            if dispatcher.is_at_capacity() {
+                let ready = dispatcher
+                    .next_completed()
+                    .await
+                    .expect("capacity implies an active upload task");
+                apply_context.apply(ready).await;
+                apply_context.checkpoint_chunk();
+            }
+            let Some(candidate) = prepare_upload(
+                PushContext {
+                    http: &http,
+                    state: apply_context.state,
+                    root,
+                    summary: apply_context.summary,
+                    pre_write,
+                },
+                file,
+                renamed_files.contains(&file.name),
+            ) else {
+                continue;
+            };
+            let ready = dispatcher.push(candidate).await;
+            if !ready.is_empty() {
+                apply_context.apply(ready).await;
+                apply_context.checkpoint_chunk();
+            }
+        }
+        let ready = dispatcher.flush().await;
+        if !ready.is_empty() {
+            apply_context.apply(ready).await;
+            apply_context.checkpoint_chunk();
+        }
+        while let Some(ready) = dispatcher.next_completed().await {
+            apply_context.apply(ready).await;
+            apply_context.checkpoint_chunk();
         }
     }
     if let Err(kind) = delete_missing_objects(
@@ -632,6 +836,9 @@ mod tests {
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     use super::*;
 
@@ -675,6 +882,53 @@ mod tests {
             max_version: 0,
             pull_cursor: 0,
             oversize_skip: HashMap::new(),
+        }
+    }
+
+    fn batch_entry_count(body: &[u8]) -> usize {
+        let mut offset = 0;
+        let mut count = 0;
+        while offset < body.len() {
+            offset += 1;
+            let object_id_len = u16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
+            offset += 2 + object_id_len + 4;
+            let ciphertext_len = u32::from_be_bytes([
+                body[offset],
+                body[offset + 1],
+                body[offset + 2],
+                body[offset + 3],
+            ]) as usize;
+            offset += 4 + ciphertext_len;
+            count += 1;
+        }
+        count
+    }
+
+    fn batch_write_response(request: &Request) -> ResponseTemplate {
+        let count = batch_entry_count(&request.body);
+        let version_base = if count == 100 { 0 } else { 100 };
+        let results = (0..count)
+            .map(|index| {
+                let version = version_base + index + 1;
+                serde_json::json!({
+                    "status": "created",
+                    "object": {
+                        "id": format!("object-{version}"),
+                        "version": 1,
+                        "change_seq": version,
+                        "blob_key": format!("blob-{version}"),
+                        "updated_at": "2026-07-29T12:00:00Z"
+                    },
+                    "collectionVersion": version
+                })
+            })
+            .collect::<Vec<_>>();
+        let response =
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": results}));
+        if count == 2 {
+            response.set_delay(Duration::from_secs(5))
+        } else {
+            response
         }
     }
 
@@ -763,6 +1017,156 @@ mod tests {
 
         assert!(matches!(result, Err(SyncErrorKind::Io(_))));
         assert_eq!(mutations.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn two_new_notes_use_one_batch_upload_request() {
+        let root = TempRoot::new();
+        std::fs::write(root.path().join("a.md"), "alpha").unwrap();
+        std::fs::write(root.path().join("b.md"), "bravo").unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/collections/collection/blob-objects/batch"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "results": [
+                    {
+                        "status": "created",
+                        "object": {
+                            "id": "object-a",
+                            "version": 1,
+                            "change_seq": 1,
+                            "blob_key": "blob-a",
+                            "updated_at": "2026-07-29T12:00:00Z"
+                        },
+                        "collectionVersion": 1
+                    },
+                    {
+                        "status": "created",
+                        "object": {
+                            "id": "object-b",
+                            "version": 1,
+                            "change_seq": 2,
+                            "blob_key": "blob-b",
+                            "updated_at": "2026-07-29T12:00:01Z"
+                        },
+                        "collectionVersion": 2
+                    }
+                ]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut state = connected();
+        state.base_url = server.uri();
+
+        let (summary, next) = push(&state, root.path(), &no_progress, &no_pre_write)
+            .await
+            .unwrap();
+
+        assert_eq!(summary.uploaded, 2);
+        assert!(summary.failures.is_empty());
+        assert_eq!(next.object_map.len(), 2);
+        assert_eq!(next.max_version, 2);
+    }
+
+    #[tokio::test]
+    async fn completed_batch_chunk_is_checkpointed_before_a_later_chunk_finishes() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/api/collections/collection/blob-objects/batch"))
+            .respond_with(batch_write_response)
+            .mount(&server)
+            .await;
+        let root = TempRoot::new();
+        for index in 0..102 {
+            std::fs::write(root.path().join(format!("note-{index:03}.md")), "body").unwrap();
+        }
+        let mut state = connected();
+        state.base_url = server.uri();
+        let push_future = push(&state, root.path(), &no_progress, &no_pre_write);
+        tokio::pin!(push_future);
+
+        let durable = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                tokio::select! {
+                    result = &mut push_future => {
+                        let _ = result;
+                        panic!("push finished before the delayed chunk");
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                        let loaded = checkpoint::load(root.path(), "collection");
+                        if loaded.object_map.len() == 100 {
+                            return loaded;
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the completed 100-entry chunk was not checkpointed while the 2-entry chunk remained in flight");
+
+        assert_eq!(durable.object_map.len(), 100);
+        assert_eq!(durable.max_version, 100);
+        assert_eq!(durable.pull_cursor, 0);
+    }
+
+    #[tokio::test]
+    async fn completed_stale_upload_leaves_a_newer_local_edit_dirty() {
+        let root = TempRoot::new();
+        std::fs::write(root.path().join("note.md"), "newer local edit").unwrap();
+        let http = Http::new("http://127.0.0.1:1").unwrap();
+        let mut state = connected();
+        let mut summary = SyncSummary::default();
+        let uploaded_hash = hash_sha256("old upload");
+        let candidate = UploadCandidate {
+            file: LocalFile {
+                name: "note.md".into(),
+                mtime: 1,
+                size: 10,
+            },
+            existing: None,
+            create_object_id: Some("01890000-0000-7000-8000-00000000c001".into()),
+            content: "old upload".into(),
+            hash: uploaded_hash.clone(),
+            ciphertext: vec![1, 2, 3],
+            local_was_rename: false,
+        };
+        let write = crate::server::Write {
+            object: crate::server::Object {
+                id: "object".into(),
+                version: 1,
+                change_seq: 4,
+                deleted: false,
+                blob_key: Some("blob".into()),
+                size_bytes: Some(3),
+                updated_at: "2026-07-29T12:00:00Z".into(),
+            },
+            collection_version: 4,
+        };
+
+        apply_candidate(
+            PushContext {
+                http: &http,
+                state: &mut state,
+                root: root.path(),
+                summary: &mut summary,
+                pre_write: &no_pre_write,
+            },
+            candidate,
+            CandidateResult::Written(write),
+        )
+        .await;
+
+        assert_eq!(
+            std::fs::read_to_string(root.path().join("note.md")).unwrap(),
+            "newer local edit"
+        );
+        assert_eq!(summary.uploaded, 1);
+        assert_eq!(
+            state.object_map["note.md"].hash.as_deref(),
+            Some(uploaded_hash.as_str())
+        );
+        assert!(state.object_map["note.md"].mtime_ms.is_none());
     }
 
     #[tokio::test]

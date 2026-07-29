@@ -17,7 +17,7 @@ use super::tombstones::{apply_tombstone, recover_stale_claims};
 use super::vault::{content_hash, park_local, path_exists, remove_local, write_content_if_changed};
 use super::{
     decision, FailureKind, PreWrite, Progress, RenamePair, SaveCheckpoint, SyncErrorKind,
-    SyncFailure, SyncPhase, SyncProgress, SyncSummary,
+    SyncFailure, SyncPhase, SyncSummary,
 };
 
 /// Reasons a pull takes the branch it does, named once so the journal reads the
@@ -664,7 +664,9 @@ mod tests {
         let server = MockServer::start().await;
         let root = TempRoot::new();
         std::fs::write(root.path().join("note.md"), "body").unwrap();
-        let local = super::super::vault::local_files(root.path()).remove(0);
+        let local = super::super::vault::local_files(root.path())
+            .unwrap()
+            .remove(0);
         let ciphertext =
             e2ee::aes_gcm_encrypt(&KEY, &e2ee::pack_note_v2("note.md", "body")).unwrap();
 

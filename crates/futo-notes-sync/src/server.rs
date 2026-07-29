@@ -136,6 +136,25 @@ pub(crate) struct BatchBlobEntry {
     pub bytes: Vec<u8>,
 }
 
+pub(crate) enum BatchWriteOperation {
+    Create { object_id: String },
+    Update { object_id: String, version: u64 },
+}
+
+pub(crate) struct BatchWriteEntry {
+    pub operation: BatchWriteOperation,
+    pub ciphertext: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) enum BatchMutation {
+    Written(Write),
+    Conflict(Conflict),
+    NotFound,
+    TooLarge,
+    Error(String),
+}
+
 fn parse_batch_frames(body: &[u8]) -> Result<Vec<BatchBlobEntry>, String> {
     let mut entries = Vec::new();
     let mut offset = 0;
@@ -184,6 +203,50 @@ fn parse_batch_frames(body: &[u8]) -> Result<Vec<BatchBlobEntry>, String> {
     Ok(entries)
 }
 
+fn encode_batch_write_frames(entries: &[BatchWriteEntry]) -> Result<Vec<u8>, HttpError> {
+    let mut body = Vec::new();
+    for entry in entries {
+        let (operation, object_id, version) = match &entry.operation {
+            BatchWriteOperation::Create { object_id } => (0, object_id.as_str(), 0),
+            BatchWriteOperation::Update { object_id, version } => {
+                if *version == 0 {
+                    return Err(HttpError {
+                        status: None,
+                        message: "batch update version must be at least 1".into(),
+                    });
+                }
+                (1, object_id.as_str(), *version)
+            }
+        };
+        let object_id_len = u16::try_from(object_id.len()).map_err(|_| HttpError {
+            status: None,
+            message: "batch object id exceeds u16 framing".into(),
+        })?;
+        let ciphertext_len = u32::try_from(entry.ciphertext.len()).map_err(|_| HttpError {
+            status: None,
+            message: "batch ciphertext exceeds u32 framing".into(),
+        })?;
+        if ciphertext_len == 0 {
+            return Err(HttpError {
+                status: None,
+                message: "batch ciphertext must not be empty".into(),
+            });
+        }
+        let version = u32::try_from(version).map_err(|_| HttpError {
+            status: None,
+            message: "batch update version exceeds u32 framing".into(),
+        })?;
+
+        body.push(operation);
+        body.extend_from_slice(&object_id_len.to_be_bytes());
+        body.extend_from_slice(object_id.as_bytes());
+        body.extend_from_slice(&version.to_be_bytes());
+        body.extend_from_slice(&ciphertext_len.to_be_bytes());
+        body.extend_from_slice(&entry.ciphertext);
+    }
+    Ok(body)
+}
+
 #[derive(Deserialize)]
 struct WriteBody {
     object: Object,
@@ -198,6 +261,94 @@ impl From<WriteBody> for Write {
             collection_version: body.collection_version,
         }
     }
+}
+
+#[derive(Deserialize)]
+struct BatchWriteBody {
+    results: Vec<BatchWriteResultBody>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum BatchWriteResultBody {
+    Created {
+        object: Object,
+        #[serde(rename = "collectionVersion", deserialize_with = "number")]
+        collection_version: u64,
+    },
+    Replayed {
+        object: Object,
+        #[serde(rename = "collectionVersion", deserialize_with = "number")]
+        collection_version: u64,
+    },
+    Updated {
+        object: Object,
+        #[serde(rename = "collectionVersion", deserialize_with = "number")]
+        collection_version: u64,
+    },
+    Conflict {
+        #[serde(rename = "currentVersion", deserialize_with = "number")]
+        current_version: u64,
+        #[serde(rename = "currentBlobKey", default)]
+        current_blob_key: Option<String>,
+    },
+    NotFound,
+    TooLarge,
+    Error {
+        error: String,
+    },
+}
+
+impl From<BatchWriteResultBody> for BatchMutation {
+    fn from(result: BatchWriteResultBody) -> Self {
+        match result {
+            BatchWriteResultBody::Created {
+                object,
+                collection_version,
+            }
+            | BatchWriteResultBody::Replayed {
+                object,
+                collection_version,
+            }
+            | BatchWriteResultBody::Updated {
+                object,
+                collection_version,
+            } => Self::Written(Write {
+                object,
+                collection_version,
+            }),
+            BatchWriteResultBody::Conflict {
+                current_version,
+                current_blob_key,
+            } => Self::Conflict(Conflict {
+                current_version,
+                current_blob_key,
+            }),
+            BatchWriteResultBody::NotFound => Self::NotFound,
+            BatchWriteResultBody::TooLarge => Self::TooLarge,
+            BatchWriteResultBody::Error { error } => Self::Error(error),
+        }
+    }
+}
+
+fn parse_batch_write_results(
+    body: &[u8],
+    expected_entries: usize,
+) -> Result<Vec<BatchMutation>, HttpError> {
+    let parsed = serde_json::from_slice::<BatchWriteBody>(body).map_err(|error| HttpError {
+        status: None,
+        message: error.to_string(),
+    })?;
+    if parsed.results.len() != expected_entries {
+        return Err(HttpError {
+            status: None,
+            message: format!(
+                "batch upload: expected {expected_entries} results, got {}",
+                parsed.results.len()
+            ),
+        });
+    }
+    Ok(parsed.results.into_iter().map(Into::into).collect())
 }
 
 impl Http {
@@ -534,6 +685,36 @@ impl Http {
             .body(ciphertext),
         )
         .await
+    }
+
+    pub async fn write_objects_batch(
+        &self,
+        collection: &str,
+        entries: &[BatchWriteEntry],
+    ) -> Result<Vec<BatchMutation>, HttpError> {
+        let body = encode_batch_write_frames(entries)?;
+        let response = self
+            .request(
+                Method::POST,
+                &format!("/api/collections/{collection}/blob-objects/batch"),
+            )
+            .header("content-type", "application/octet-stream")
+            .timeout(transfer_timeout(body.len() as u64))
+            .body(body)
+            .send()
+            .await
+            .map_err(|error| HttpError {
+                status: error.status().map(|status| status.as_u16()),
+                message: error.to_string(),
+            })?;
+        if !response.status().is_success() {
+            return Err(Self::response_error(response).await);
+        }
+        let body = response.bytes().await.map_err(|error| HttpError {
+            status: None,
+            message: error.to_string(),
+        })?;
+        parse_batch_write_results(&body, entries.len())
     }
 
     pub async fn delete_object(
@@ -1046,6 +1227,9 @@ mod tests {
         );
         let error = request.await.unwrap().unwrap_err();
         assert_eq!(error.status, Some(500));
+
+    }
+
     #[test]
     fn batch_blob_frames_decode_all_statuses_and_reject_malformed_bodies() {
         let mut body = batch_blob_frame("key-1", 0, b"abc");
@@ -1066,6 +1250,31 @@ mod tests {
         assert!(parse_batch_frames(&batch_blob_frame("key", 9, b"")).is_err());
         let invalid_utf8 = [0, 1, 0xff, 1, 0, 0, 0, 0];
         assert!(parse_batch_frames(&invalid_utf8).is_err());
+    }
+
+    #[test]
+    fn upload_batch_frames_encode_the_frozen_wire_contract() {
+        let create_id = "01890000-0000-7000-8000-00000000a001";
+        let entries = vec![
+            BatchWriteEntry {
+                operation: BatchWriteOperation::Create {
+                    object_id: create_id.into(),
+                },
+                ciphertext: vec![0xaa, 0xbb],
+            },
+            BatchWriteEntry {
+                operation: BatchWriteOperation::Update {
+                    object_id: "oid".into(),
+                    version: 7,
+                },
+                ciphertext: vec![0xcc],
+            },
+        ];
+        let mut expected = vec![0, 0, 36];
+        expected.extend_from_slice(create_id.as_bytes());
+        expected.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 2, 0xaa, 0xbb]);
+        expected.extend_from_slice(&[1, 0, 3, b'o', b'i', b'd', 0, 0, 0, 7, 0, 0, 0, 1, 0xcc]);
+        assert_eq!(encode_batch_write_frames(&entries).unwrap(), expected);
     }
 
     #[tokio::test]
@@ -1090,17 +1299,66 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_blob_404_is_preserved_for_download_fallback() {
+    async fn batch_endpoint_404s_are_preserved_for_transfer_fallback() {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/api/blobs/batch"))
             .respond_with(ResponseTemplate::new(404))
             .mount(&server)
             .await;
-        assert!(batch_http(&server)
+        let http = batch_http(&server);
+        assert!(http
             .blobs_batch(&["key".into()], 0)
             .await
             .unwrap_err()
             .is(404));
+        assert!(http
+            .write_objects_batch(
+                "collection",
+                &[BatchWriteEntry {
+                    operation: BatchWriteOperation::Create {
+                        object_id: "01890000-0000-7000-8000-00000000a002".into(),
+                    },
+                    ciphertext: vec![1],
+                }],
+            )
+            .await
+            .unwrap_err()
+            .is(404));
+    }
+
+    #[test]
+    fn upload_batch_results_map_every_entry_status() {
+        let body = serde_json::to_vec(&serde_json::json!({
+            "results": [
+                {"status":"created","object":{"id":"o1","version":1,"change_seq":2,"blob_key":"b1"},"collectionVersion":2},
+                {"status":"replayed","object":{"id":"o-replay","version":1,"change_seq":2,"blob_key":"b-replay"},"collectionVersion":2},
+                {"status":"updated","object":{"id":"o2","version":"3","change_seq":"4","blob_key":"b2"},"collectionVersion":"4"},
+                {"status":"conflict","currentVersion":5,"currentBlobKey":"b3"},
+                {"status":"not_found"},
+                {"status":"too_large"},
+                {"status":"error","error":"database unavailable"}
+            ]
+        }))
+        .unwrap();
+        let results = parse_batch_write_results(&body, 7).unwrap();
+
+        assert!(
+            matches!(&results[0], BatchMutation::Written(write) if write.object.id == "o1" && write.collection_version == 2)
+        );
+        assert!(
+            matches!(&results[1], BatchMutation::Written(write) if write.object.id == "o-replay")
+        );
+        assert!(
+            matches!(&results[2], BatchMutation::Written(write) if write.object.id == "o2" && write.collection_version == 4)
+        );
+        assert!(
+            matches!(&results[3], BatchMutation::Conflict(conflict) if conflict.current_version == 5)
+        );
+        assert!(matches!(results[4], BatchMutation::NotFound));
+        assert!(matches!(results[5], BatchMutation::TooLarge));
+        assert!(
+            matches!(&results[6], BatchMutation::Error(error) if error == "database unavailable")
+        );
+        assert!(parse_batch_write_results(&body, 6).is_err());
     }
 }

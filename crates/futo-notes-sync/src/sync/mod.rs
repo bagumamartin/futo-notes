@@ -13,6 +13,7 @@ mod pull;
 mod push;
 mod tombstones;
 mod transfer_retry;
+mod upload;
 mod vault;
 mod vault_fs;
 

@@ -180,6 +180,28 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   `completed_batch_is_applied_and_checkpointed_before_a_slow_single_finishes`,
   and F-series `f_batch_download_first_sync`; server: futo-notes-server
   `src/blobs/routes.ts` (`POST /api/blobs/batch`)
+- **Push batches small encrypted blob creates and updates; a 1-file push stays
+  on the classic path.** Pending ciphertext is ordered smallest-first and packed
+  into `POST /api/collections/:id/blob-objects/batch` requests of ≤8 MiB / ≤100
+  entries, with up to 4 requests in flight. Ciphertexts ≥8 MiB and singletons
+  use the classic create/update endpoints. A failed batch retries twice (0.5 s
+  / 2 s), then degrades its entries to classic requests; non-retryable 4xx
+  responses degrade immediately, and a batch-route 404 disables batching for
+  the rest of that push. Per-entry create, update, conflict, not-found,
+  too-large, and server-error outcomes feed the existing conflict/failure
+  handling. Each completed chunk is applied and checkpointed before another
+  completion is awaited. If a file changes while its older ciphertext is in
+  flight, the completed write is recorded with a dirty local map entry so the
+  newer edit uploads on the next cycle instead of being marked synced. Batch
+  creates use an in-memory object ID required by the batch wire frame; the ID
+  is not persisted, recovered, or added to classic creates.
+  → futo-notes-sync `server.rs`, `sync/{chunking,transfer_retry,upload,push}.rs`;
+  guarded by `upload_batch_frames_encode_the_frozen_wire_contract`,
+  `two_new_notes_use_one_batch_upload_request`,
+  `completed_batch_chunk_is_checkpointed_before_a_later_chunk_finishes`, and
+  `completed_stale_upload_leaves_a_newer_local_edit_dirty`; F-series
+  `f_batch_upload_first_push`; server: futo-notes-server
+  `src/objects/batch-upload.ts`
 - **The failure signal also fires a toast, on message change.** A toast —
   prefixed **"Sync error: "** so the source is clear outside the sync UI
   ("Sync error: N change(s) couldn't reach the server …") — appears on the

@@ -896,8 +896,8 @@ async function offlineAccumulation(a, b, server) {
   await a.connectSync(server.url, server.password);
   await b.connectSync(server.url, server.password);
   // Keep all 10 creates on each peer local until the explicit syncs. This
-  // makes the scenario exercise a multi-object batch pull instead of racing
-  // the live loop one object at a time.
+  // exercises both batch upload and batch pull instead of racing the live loop
+  // one object at a time.
   await a.pauseAutoSync();
   await b.pauseAutoSync();
 
@@ -911,24 +911,18 @@ async function offlineAccumulation(a, b, server) {
     await b.writeNote(`b only ${i}`, `# B Note ${i}`);
   }
 
-  // A syncs (uploads 10 — auto-sync may have sent some already)
+  // A uploads its 10 notes in one explicit cycle.
   const aResult = await a.syncNow();
-  assert(aResult.summary.uploaded <= 10, `A uploaded=${aResult.summary.uploaded}, expected ≤10`);
+  assertEqual(aResult.summary.uploaded, 10, 'A batch upload count');
 
-  // B syncs (uploads its 10, downloads A's 10 — auto-sync may have handled some)
+  // B uploads its 10 and downloads A's 10 in one explicit cycle.
   const bResult = await b.syncNow();
-  assert(bResult.summary.uploaded <= 10, `B uploaded=${bResult.summary.uploaded}, expected ≤10`);
-  assert(
-    bResult.summary.downloaded <= 10,
-    `B downloaded=${bResult.summary.downloaded}, expected ≤10`,
-  );
+  assertEqual(bResult.summary.uploaded, 10, 'B batch upload count');
+  assertEqual(bResult.summary.downloaded, 10, 'B batch download count');
 
   // A syncs again to pick up B's notes
   const aResult2 = await a.syncNow();
-  assert(
-    aResult2.summary.downloaded <= 10,
-    `A second sync downloaded=${aResult2.summary.downloaded}, expected ≤10`,
-  );
+  assertEqual(aResult2.summary.downloaded, 10, 'A second batch download count');
 
   // Both should have all 20 notes
   for (let i = 0; i < 10; i++) {

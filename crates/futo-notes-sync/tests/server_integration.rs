@@ -554,6 +554,44 @@ async fn f_batch_download_first_sync() {
 }
 
 #[tokio::test]
+#[ignore = "requires a running FUTO_TEST_SERVER with batch upload v1"]
+async fn f_batch_upload_first_push() {
+    if common::skip_if_no_server("f_batch_upload_first_push") {
+        return;
+    }
+    let server = common::server_url().unwrap();
+    let (state, vault) = fresh_client(&server).await;
+    let stem = common::unique("batch-upload");
+    for index in 0..6 {
+        std::fs::write(
+            vault.join(format!("{stem}-{index}.md")),
+            format!("upload batch note {index}\n"),
+        )
+        .unwrap();
+    }
+
+    let (summary, next) = futo_notes_sync::run_push(
+        &state,
+        &vault,
+        &no_progress,
+        &no_pre_write,
+    )
+    .await
+    .expect("batch first push");
+
+    assert_eq!(summary.uploaded, 6);
+    assert!(summary.failures.is_empty());
+    assert_eq!(
+        next.object_map
+            .keys()
+            .filter(|name| name.starts_with(&stem))
+            .count(),
+        6
+    );
+    common::cleanup(&vault);
+}
+
+#[tokio::test]
 #[ignore = "requires a running FUTO_TEST_SERVER"]
 async fn large_note_round_trip() {
     if common::skip_if_no_server("large_note_round_trip") {
