@@ -7,7 +7,7 @@ shell only drives it. Native (iOS/Android) goes through the `futo-notes-ffi`
 `syncServiceE2ee` + coordinator — both now drive the **same** `SyncSession`.
 The session owns connection state, push-first cycles, and its live task; the
 shells do not assemble those pieces themselves. Internally the crate is grouped
-by ownership: `server.rs` owns the HTTP protocol; `checkpoint.rs` owns persisted
+by ownership: `server/` owns the HTTP protocol; `checkpoint.rs` owns persisted
 state and disconnect ancestry; `session/` owns connection lifecycle, cycle
 serialization, live scheduling, and SSE framing; `sync/` owns the visible
 push-first sequence and delegates vault I/O, push, pull, conflict resolution,
@@ -179,7 +179,8 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   The final checkpoint advances the cursor only after all transfers finish,
   retaining the cursor-cap behavior for per-object failures. Pull progress has
   one owner: it starts at zero and advances once per completed blob.
-  → futo-notes-sync `server.rs`, `sync/{chunking,download,pull}.rs`; guarded by
+  → futo-notes-sync `server/`, `sync/chunking.rs`, `sync/download/`,
+  `sync/pull.rs`; guarded by
   `batch_blob_frames_decode_all_statuses_and_reject_malformed_bodies`,
   `transfer_timeout_scales_with_expected_bytes`,
   `pull_skips_current_objects_before_download`,
@@ -223,13 +224,15 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   `Idempotency-Key`. Exactly-once recovery after an ambiguous classic response
   requires the upgraded server; server-first rollout is therefore required for
   the durable guarantee.
-  → futo-notes-sync `server.rs`, `sync/{chunking,transfer_retry,upload,push}.rs`;
+  → futo-notes-sync `server/`, `sync/{chunking,transfer_retry,upload}.rs`,
+  `sync/push/`;
   guarded by `upload_batch_frames_encode_the_frozen_wire_contract`,
   `classic_create_sends_the_batch_identity_and_accepts_legacy_responses`,
   `upload_batch_results_reject_wrong_ids_and_incompatible_statuses`,
   `create_identity_is_checkpointed_before_a_classic_request`,
   `pending_create_restart_pushes_before_any_pull`,
   `restart_after_a_lost_create_checkpoint_replays_without_a_new_identity`,
+  `restart_replaces_a_replayed_tombstone_identity_before_pull`,
   `edit_during_replay_successor_remains_dirty_for_the_next_push`,
   `rename_detection_does_not_claim_a_pending_create_file`,
   `legacy_server_fallback_accepts_server_generated_create_ids`,
@@ -745,7 +748,7 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   yet provide the same descriptor-relative race guarantee. The same fallible
   scanner is used by conflict/tombstone copy naming; no sync call site receives
   a best-effort file list. → futo-notes-sync `sync/vault.rs`,
-  `sync/vault_fs.rs`, and `sync/push.rs`; regression tests `scan_reports_*`,
+  `sync/vault_fs.rs`, and `sync/push/`; regression tests `scan_reports_*`,
   `scan_never_follows_*`, `content_*_never_follow_*`,
   `collision_placement_never_renames_*`, and
   `incomplete_root_scan_stops_before_remote_deletion`
@@ -795,7 +798,7 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   that ignores `Idempotency-Key`, sync remains compatible but an ambiguous
   classic-create response retains the legacy duplicate risk. The visible
   checkpoint failure remains the signal that durable local state is behind. →
-  futo-notes-sync `checkpoint.rs` + `sync/{push,pull}.rs` + `session/`
+  futo-notes-sync `checkpoint.rs` + `sync/push/` + `sync/pull.rs` + `session/`
 - **A pure case-only / NFC-vs-NFD rename keeps its requested form.** Renaming
   `note` → `Note` (or a composed↔decomposed accent) on a
   case/normalization-insensitive filesystem (default APFS on macOS/iOS, NTFS)
