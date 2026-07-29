@@ -42,16 +42,22 @@
   padding-right: 8px;
   /* When the sidebar is open the chrome extends its column colour up through
      the band; the seam falls on the existing sidebar border. */
-  background: var(--color-sidebar);
+  background-color: var(--color-sidebar);
   border-right: 1px solid var(--color-border);
+  transition:
+    width 0.15s ease,
+    background-color 0.15s ease,
+    border-color 0.15s ease;
 }
 
 .notes-shell.desktop-layout.sidebar-collapsed .topband-chrome {
   /* No sidebar to mirror — shrink to just the gutter + toggle and blend into
-     the strip so the whole band reads as one surface. */
-  width: auto;
-  background: var(--color-surface, var(--color-bg));
-  border-right: none;
+     the strip so the whole band reads as one surface. The explicit compact
+     width (toggle + right padding + transparent border) can animate from the
+     open sidebar width. */
+  width: calc(var(--macos-traffic-lights-width, 0px) + 32px + 8px + 1px);
+  background-color: var(--color-surface, var(--color-bg));
+  border-right-color: transparent;
 }
 
 .notes-shell.desktop-layout .sidebar-toggle-btn {
@@ -80,22 +86,27 @@
 
 .notes-shell.desktop-layout .notes-drawer {
   position: relative;
-  transform: none;
+  transform: translateX(0);
+  margin-right: 0;
   transition:
-    flex-basis 0.15s ease,
-    opacity 0.15s ease;
+    transform 0.15s ease,
+    margin-right 0.15s ease;
   flex: 0 0 var(--sidebar-width, 280px);
   width: var(--sidebar-width, 280px);
   border-right: 1px solid var(--color-border);
-  z-index: auto;
+  /* Keep the resize handle's 3px overhang above the auto-stacked editor.
+     Screen-level menus and overlays start at a much higher stacking tier. */
+  z-index: 1;
+  will-change: transform;
 }
 
 .notes-shell.desktop-layout.sidebar-collapsed .notes-drawer {
-  flex-basis: 0;
-  width: 0;
-  opacity: 0;
-  overflow: hidden;
-  border-right: none;
+  /* Keep the drawer's layout width stable so its rows never reflow. The
+     transform slides its composited pixels while the negative margin releases
+     the same space to the editor column. */
+  transform: translateX(calc(0px - var(--sidebar-width, 280px)));
+  margin-right: calc(0px - var(--sidebar-width, 280px));
+  pointer-events: none;
 }
 
 .notes-shell.desktop-layout .note-main {
@@ -151,6 +162,9 @@
 }
 
 .notes-shell.sidebar-resizing .notes-drawer {
+  transition: none;
+}
+.notes-shell.desktop-layout.sidebar-resizing .topband-chrome {
   transition: none;
 }
 .notes-shell.sidebar-resizing .note-main {

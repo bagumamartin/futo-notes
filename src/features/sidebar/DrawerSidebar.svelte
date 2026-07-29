@@ -142,7 +142,7 @@
   {:else if view === 'tags'}
     <SidebarTagView {notes} selectedId={activeNoteId} onselect={onselectnote} />
   {:else}
-    <SidebarImageView />
+    <SidebarImageView portalMenuBackdrop={showResize} />
   {/if}
 
   {#if showResize}

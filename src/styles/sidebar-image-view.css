@@ -122,6 +122,12 @@
   z-index: 9;
 }
 
+.sidebar-image-menu-backdrop-portal {
+  /* The desktop drawer is z-index 1, so the root-level backdrop covers the
+     editor without covering the drawer's menu. Mobile keeps the local z-index. */
+  z-index: 0;
+}
+
 .sidebar-image-menu {
   position: absolute;
   right: 0;

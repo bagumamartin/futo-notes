@@ -5,12 +5,39 @@
     listImageFiles,
     type ImageFileEntry,
   } from '$features/images/imageFiles';
+  import { portal } from '$shared/dom/portal';
   import { formatRelativeTime } from '$shared/time/formatRelativeTime';
+
+  interface Props {
+    portalMenuBackdrop?: boolean;
+  }
+
+  let { portalMenuBackdrop = false }: Props = $props();
 
   let images: ImageFileEntry[] = $state([]);
   let selectedImage: string | null = $state(null);
   let menuOpen = $state(false);
   let loading = $state(true);
+
+  function closeMenu(): void {
+    menuOpen = false;
+  }
+
+  function portalBackdropOnDesktop(node: HTMLElement) {
+    if (!portalMenuBackdrop) return;
+    const handleClick = () => {
+      closeMenu();
+    };
+    node.addEventListener('click', handleClick);
+    node.classList.add('sidebar-image-menu-backdrop-portal');
+    const portalAction = portal(node);
+    return {
+      destroy() {
+        node.removeEventListener('click', handleClick);
+        portalAction.destroy();
+      },
+    };
+  }
 
   async function loadImages(): Promise<void> {
     loading = true;
@@ -109,13 +136,14 @@
           </button>
           {#if menuOpen}
             <button
+              use:portalBackdropOnDesktop
               type="button"
               class="sidebar-image-menu-backdrop"
               aria-label="Close image menu"
-              onclick={() => {
-                menuOpen = false;
-              }}
+              onclick={closeMenu}
             ></button>
+          {/if}
+          {#if menuOpen}
             <div class="sidebar-image-menu">
               <button class="danger" onclick={handleDelete}>Delete image</button>
             </div>
