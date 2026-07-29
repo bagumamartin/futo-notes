@@ -1,10 +1,16 @@
 import type { Line, Text } from '@codemirror/state';
 
+/** A half-open character span of the document, in CM6 `from`/`to` offsets. */
 export interface DocumentRange {
   from: number;
   to: number;
 }
 
+/**
+ * Converts the viewport's visible ranges into clamped, line-expanded, merged
+ * scan ranges — the bounds every per-keystroke decoration scan must stay
+ * within so typing cost never grows with document size.
+ */
 export function getViewportScanRanges(
   doc: Text,
   visibleRanges: readonly DocumentRange[],
@@ -32,6 +38,7 @@ export function getViewportScanRanges(
   return mergedRanges;
 }
 
+/** Visits every document line that overlaps the given scan ranges, in order. */
 export function forEachLineInRanges(
   doc: Text,
   ranges: readonly DocumentRange[],

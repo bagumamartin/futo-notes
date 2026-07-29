@@ -16,6 +16,10 @@ interface LineNumberRange {
   last: number;
 }
 
+/**
+ * Line numbers where a syntax node overlaps the viewport scan range, or null
+ * when the node lies entirely outside it.
+ */
 function getIntersectingLineNumbers(
   doc: Text,
   nodeFrom: number,
@@ -242,6 +246,12 @@ function quoteSegments(lineText: string, lineFrom: number) {
   return { segments, nestLevel, contentOffset: position };
 }
 
+/**
+ * Last line of a blockquote that carries a `>` marker (trailing lines can be
+ * lazy continuations). Scans backward and stops at the first marker-bearing
+ * line, so it is O(trailing lazy lines), not O(node) — only a quote that is
+ * almost entirely lazy continuations walks far.
+ */
 function getLastQuoteMarkerLineNumber(
   doc: Text,
   nodeFirstLine: number,

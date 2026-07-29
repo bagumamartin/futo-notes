@@ -11,6 +11,7 @@ import { selectionTouchesRange } from './selectionReveal';
 import { forEachLineInRanges, type DocumentRange } from './viewportScanRanges';
 import { WikilinkDisplayWidget } from './widgets';
 
+/** Collects the wikilink `[[...]]` spans found within the given scan ranges. */
 export function collectWikilinkRanges(
   doc: Text,
   scanRanges: readonly DocumentRange[],
@@ -27,6 +28,7 @@ export function collectWikilinkRanges(
   return ranges;
 }
 
+/** True when the span sits inside a wikilink collected by collectWikilinkRanges. */
 export function isInsideWikilink(ranges: DocumentRange[], from: number, to: number): boolean {
   return ranges.some((range) => range.from <= from && to <= range.to);
 }
