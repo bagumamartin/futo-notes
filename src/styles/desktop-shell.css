@@ -86,27 +86,22 @@
 
 .notes-shell.desktop-layout .notes-drawer {
   position: relative;
-  transform: translateX(0);
-  margin-right: 0;
+  transform: none;
   transition:
-    transform 0.15s ease,
-    margin-right 0.15s ease;
+    margin-left 0.15s ease,
+    visibility 0.15s ease;
   flex: 0 0 var(--sidebar-width, 280px);
   width: var(--sidebar-width, 280px);
   border-right: 1px solid var(--color-border);
-  /* Keep the resize handle's 3px overhang above the auto-stacked editor.
-     Screen-level menus and overlays start at a much higher stacking tier. */
-  z-index: 1;
-  will-change: transform;
+  z-index: auto;
 }
 
 .notes-shell.desktop-layout.sidebar-collapsed .notes-drawer {
-  /* Keep the drawer's layout width stable so its rows never reflow. The
-     transform slides its composited pixels while the negative margin releases
-     the same space to the editor column. */
-  transform: translateX(calc(0px - var(--sidebar-width, 280px)));
-  margin-right: calc(0px - var(--sidebar-width, 280px));
-  pointer-events: none;
+  /* Fixed width + margin slide keeps rows stable without a transform containing
+     block or stacking context. .desktop-body clips the drawer; visibility
+     removes it from hit-testing and the tab order. */
+  margin-left: calc(0px - var(--sidebar-width, 280px));
+  visibility: hidden;
 }
 
 .notes-shell.desktop-layout .note-main {

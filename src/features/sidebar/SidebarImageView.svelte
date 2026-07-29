@@ -5,35 +5,12 @@
     listImageFiles,
     type ImageFileEntry,
   } from '$features/images/imageFiles';
-  import { portal } from '$shared/dom/portal';
   import { formatRelativeTime } from '$shared/time/formatRelativeTime';
 
   let images: ImageFileEntry[] = $state([]);
   let selectedImage: string | null = $state(null);
   let menuOpen = $state(false);
   let loading = $state(true);
-
-  function closeMenu(): void {
-    menuOpen = false;
-  }
-
-  // The drawer is transformed in every layout (desktop translateX slide, mobile
-  // drawer transform), which makes it the containing block for position: fixed —
-  // the backdrop must be portaled to <body> to cover the whole window.
-  function portalBackdrop(node: HTMLElement) {
-    const handleClick = () => {
-      closeMenu();
-    };
-    node.addEventListener('click', handleClick);
-    node.classList.add('sidebar-image-menu-backdrop-portal');
-    const portalAction = portal(node);
-    return {
-      destroy() {
-        node.removeEventListener('click', handleClick);
-        portalAction.destroy();
-      },
-    };
-  }
 
   async function loadImages(): Promise<void> {
     loading = true;
@@ -132,14 +109,13 @@
           </button>
           {#if menuOpen}
             <button
-              use:portalBackdrop
               type="button"
               class="sidebar-image-menu-backdrop"
               aria-label="Close image menu"
-              onclick={closeMenu}
+              onclick={() => {
+                menuOpen = false;
+              }}
             ></button>
-          {/if}
-          {#if menuOpen}
             <div class="sidebar-image-menu">
               <button class="danger" onclick={handleDelete}>Delete image</button>
             </div>
