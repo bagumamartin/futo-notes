@@ -108,6 +108,12 @@ pub(crate) struct Write {
     pub collection_version: u64,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CreateWrite {
+    pub write: Write,
+    pub replayed: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Conflict {
@@ -148,7 +154,9 @@ pub(crate) struct BatchWriteEntry {
 
 #[derive(Debug)]
 pub(crate) enum BatchMutation {
-    Written(Write),
+    Created(Write),
+    Replayed(Write),
+    Updated(Write),
     Conflict(Conflict),
     NotFound,
     TooLarge,
@@ -252,6 +260,8 @@ struct WriteBody {
     object: Object,
     #[serde(rename = "collectionVersion", deserialize_with = "number")]
     collection_version: u64,
+    #[serde(default)]
+    replayed: bool,
 }
 
 impl From<WriteBody> for Write {
@@ -305,15 +315,21 @@ impl From<BatchWriteResultBody> for BatchMutation {
             BatchWriteResultBody::Created {
                 object,
                 collection_version,
-            }
-            | BatchWriteResultBody::Replayed {
+            } => Self::Created(Write {
                 object,
                 collection_version,
-            }
-            | BatchWriteResultBody::Updated {
+            }),
+            BatchWriteResultBody::Replayed {
                 object,
                 collection_version,
-            } => Self::Written(Write {
+            } => Self::Replayed(Write {
+                object,
+                collection_version,
+            }),
+            BatchWriteResultBody::Updated {
+                object,
+                collection_version,
+            } => Self::Updated(Write {
                 object,
                 collection_version,
             }),
@@ -333,22 +349,79 @@ impl From<BatchWriteResultBody> for BatchMutation {
 
 fn parse_batch_write_results(
     body: &[u8],
-    expected_entries: usize,
+    entries: &[BatchWriteEntry],
 ) -> Result<Vec<BatchMutation>, HttpError> {
     let parsed = serde_json::from_slice::<BatchWriteBody>(body).map_err(|error| HttpError {
         status: None,
         message: error.to_string(),
     })?;
-    if parsed.results.len() != expected_entries {
+    if parsed.results.len() != entries.len() {
         return Err(HttpError {
             status: None,
             message: format!(
-                "batch upload: expected {expected_entries} results, got {}",
+                "batch upload: expected {} results, got {}",
+                entries.len(),
                 parsed.results.len()
             ),
         });
     }
-    Ok(parsed.results.into_iter().map(Into::into).collect())
+    parsed
+        .results
+        .into_iter()
+        .zip(entries)
+        .enumerate()
+        .map(|(index, (result, entry))| {
+            validate_batch_write_result(index, &result, entry)?;
+            Ok(result.into())
+        })
+        .collect()
+}
+
+fn validate_batch_write_result(
+    index: usize,
+    result: &BatchWriteResultBody,
+    entry: &BatchWriteEntry,
+) -> Result<(), HttpError> {
+    let invalid = |message: String| HttpError {
+        status: None,
+        message: format!("batch upload result {index}: {message}"),
+    };
+    match (&entry.operation, result) {
+        (
+            BatchWriteOperation::Create { object_id },
+            BatchWriteResultBody::Created { object, .. }
+            | BatchWriteResultBody::Replayed { object, .. },
+        )
+        | (
+            BatchWriteOperation::Update { object_id, .. },
+            BatchWriteResultBody::Updated { object, .. },
+        ) => {
+            if object.id != *object_id {
+                return Err(invalid(format!(
+                    "expected object {object_id}, got {}",
+                    object.id
+                )));
+            }
+        }
+        (
+            BatchWriteOperation::Create { .. },
+            BatchWriteResultBody::TooLarge | BatchWriteResultBody::Error { .. },
+        )
+        | (
+            BatchWriteOperation::Update { .. },
+            BatchWriteResultBody::Conflict { .. }
+            | BatchWriteResultBody::NotFound
+            | BatchWriteResultBody::TooLarge
+            | BatchWriteResultBody::Error { .. },
+        ) => {}
+        (BatchWriteOperation::Create { .. }, _) => {
+            return Err(invalid("status is incompatible with create".into()));
+        }
+        (BatchWriteOperation::Update { .. }, _) => {
+            return Err(invalid("status is incompatible with update".into()));
+        }
+    }
+    Ok(())
 }
 
 impl Http {
@@ -648,23 +721,40 @@ impl Http {
     pub async fn create_object(
         &self,
         collection: &str,
+        object_id: &str,
         ciphertext: Vec<u8>,
-    ) -> Result<Write, HttpError> {
+    ) -> Result<CreateWrite, HttpError> {
         let timeout = transfer_timeout(ciphertext.len() as u64);
-        match Self::mutation(
-            self.request(
+        let response = self
+            .request(
                 Method::POST,
                 &format!("/api/collections/{collection}/blob-objects"),
             )
             .header("content-type", "application/octet-stream")
+            .header("idempotency-key", object_id)
             .timeout(timeout)
-            .body(ciphertext),
-        )
-        .await?
-        {
-            Mutation::Written(write) => Ok(write),
-            Mutation::Conflict(_) => unreachable!("create cannot conflict"),
+            .body(ciphertext)
+            .send()
+            .await
+            .map_err(|error| HttpError {
+                status: error.status().map(|status| status.as_u16()),
+                message: error.to_string(),
+            })?;
+        if !response.status().is_success() {
+            return Err(Self::response_error(response).await);
         }
+        let body = response
+            .json::<WriteBody>()
+            .await
+            .map_err(|error| HttpError {
+                status: None,
+                message: error.to_string(),
+            })?;
+        let replayed = body.replayed;
+        Ok(CreateWrite {
+            write: body.into(),
+            replayed,
+        })
     }
 
     pub async fn update_object(
@@ -714,7 +804,7 @@ impl Http {
             status: None,
             message: error.to_string(),
         })?;
-        parse_batch_write_results(&body, entries.len())
+        parse_batch_write_results(&body, entries)
     }
 
     pub async fn delete_object(
@@ -1159,7 +1249,10 @@ mod tests {
         let http = Http::new(&server.base_url).unwrap().token("token");
         let request =
             tokio::spawn(
-                async move { http.create_object("collection", vec![0; 128 * 1024]).await },
+                async move {
+                    http.create_object("collection", "mutation", vec![0; 128 * 1024])
+                        .await
+                },
             );
         server.wait_for_request().await;
         allow_network_task_to_settle().await;
@@ -1326,6 +1419,35 @@ mod tests {
             .is(404));
     }
 
+    #[tokio::test]
+    async fn classic_create_sends_the_batch_identity_and_accepts_legacy_responses() {
+        let server = MockServer::start().await;
+        let object_id = "01890000-0000-7000-8000-00000000a003";
+        Mock::given(method("POST"))
+            .and(path("/api/collections/collection/blob-objects"))
+            .and(header("idempotency-key", object_id))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "object": {
+                    "id": "legacy-server-id",
+                    "version": 1,
+                    "change_seq": 2,
+                    "blob_key": "legacy-blob"
+                },
+                "collectionVersion": 2
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = batch_http(&server)
+            .create_object("collection", object_id, vec![1, 2, 3])
+            .await
+            .unwrap();
+
+        assert!(!result.replayed);
+        assert_eq!(result.write.object.id, "legacy-server-id");
+    }
+
     #[test]
     fn upload_batch_results_map_every_entry_status() {
         let body = serde_json::to_vec(&serde_json::json!({
@@ -1340,17 +1462,71 @@ mod tests {
             ]
         }))
         .unwrap();
-        let results = parse_batch_write_results(&body, 7).unwrap();
+        let entries = [
+            BatchWriteEntry {
+                operation: BatchWriteOperation::Create {
+                    object_id: "o1".into(),
+                },
+                ciphertext: vec![1],
+            },
+            BatchWriteEntry {
+                operation: BatchWriteOperation::Create {
+                    object_id: "o-replay".into(),
+                },
+                ciphertext: vec![1],
+            },
+            BatchWriteEntry {
+                operation: BatchWriteOperation::Update {
+                    object_id: "o2".into(),
+                    version: 3,
+                },
+                ciphertext: vec![1],
+            },
+            BatchWriteEntry {
+                operation: BatchWriteOperation::Update {
+                    object_id: "o3".into(),
+                    version: 3,
+                },
+                ciphertext: vec![1],
+            },
+            BatchWriteEntry {
+                operation: BatchWriteOperation::Update {
+                    object_id: "o4".into(),
+                    version: 3,
+                },
+                ciphertext: vec![1],
+            },
+            BatchWriteEntry {
+                operation: BatchWriteOperation::Update {
+                    object_id: "o5".into(),
+                    version: 3,
+                },
+                ciphertext: vec![1],
+            },
+            BatchWriteEntry {
+                operation: BatchWriteOperation::Update {
+                    object_id: "o6".into(),
+                    version: 3,
+                },
+                ciphertext: vec![1],
+            },
+        ];
+        let results = parse_batch_write_results(&body, &entries).unwrap();
 
-        assert!(
-            matches!(&results[0], BatchMutation::Written(write) if write.object.id == "o1" && write.collection_version == 2)
-        );
-        assert!(
-            matches!(&results[1], BatchMutation::Written(write) if write.object.id == "o-replay")
-        );
-        assert!(
-            matches!(&results[2], BatchMutation::Written(write) if write.object.id == "o2" && write.collection_version == 4)
-        );
+        assert!(matches!(
+            &results[0],
+            BatchMutation::Created(write)
+                if write.object.id == "o1" && write.collection_version == 2
+        ));
+        assert!(matches!(
+            &results[1],
+            BatchMutation::Replayed(write) if write.object.id == "o-replay"
+        ));
+        assert!(matches!(
+            &results[2],
+            BatchMutation::Updated(write)
+                if write.object.id == "o2" && write.collection_version == 4
+        ));
         assert!(
             matches!(&results[3], BatchMutation::Conflict(conflict) if conflict.current_version == 5)
         );
@@ -1359,6 +1535,42 @@ mod tests {
         assert!(
             matches!(&results[6], BatchMutation::Error(error) if error == "database unavailable")
         );
-        assert!(parse_batch_write_results(&body, 6).is_err());
+        assert!(parse_batch_write_results(&body, &entries[..6]).is_err());
+    }
+
+    #[test]
+    fn upload_batch_results_reject_wrong_ids_and_incompatible_statuses() {
+        let create = BatchWriteEntry {
+            operation: BatchWriteOperation::Create {
+                object_id: "expected".into(),
+            },
+            ciphertext: vec![1],
+        };
+        let wrong_id = serde_json::to_vec(&serde_json::json!({
+            "results": [{
+                "status":"created",
+                "object":{"id":"other","version":1,"change_seq":1,"blob_key":"b1"},
+                "collectionVersion":1
+            }]
+        }))
+        .unwrap();
+        assert!(parse_batch_write_results(&wrong_id, std::slice::from_ref(&create)).is_err());
+
+        let update = BatchWriteEntry {
+            operation: BatchWriteOperation::Update {
+                object_id: "expected".into(),
+                version: 2,
+            },
+            ciphertext: vec![1],
+        };
+        let replayed = serde_json::to_vec(&serde_json::json!({
+            "results": [{
+                "status":"replayed",
+                "object":{"id":"expected","version":1,"change_seq":1,"blob_key":"b1"},
+                "collectionVersion":1
+            }]
+        }))
+        .unwrap();
+        assert!(parse_batch_write_results(&replayed, &[update]).is_err());
     }
 }

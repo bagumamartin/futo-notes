@@ -592,6 +592,78 @@ async fn f_batch_upload_first_push() {
 }
 
 #[tokio::test]
+#[ignore = "requires a running FUTO_TEST_SERVER with batch upload v1"]
+async fn f_batch_create_replays_through_classic_fallback() {
+    if common::skip_if_no_server("f_batch_create_replays_through_classic_fallback") {
+        return;
+    }
+    let server = common::server_url().unwrap();
+    let token = dev_login(&server).await;
+    delete_all_collections_raw(&server, &token).await;
+    let collection = create_collection_raw(&server, &token).await;
+    let object_id = uuid::Uuid::now_v7().to_string();
+    let ciphertext = b"first opaque ciphertext";
+    let mut frame = Vec::new();
+    frame.push(0);
+    frame.extend_from_slice(&(object_id.len() as u16).to_be_bytes());
+    frame.extend_from_slice(object_id.as_bytes());
+    frame.extend_from_slice(&0_u32.to_be_bytes());
+    frame.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
+    frame.extend_from_slice(ciphertext);
+    let http = reqwest::Client::new();
+
+    let batch = http
+        .post(format!(
+            "{server}/api/collections/{collection}/blob-objects/batch"
+        ))
+        .bearer_auth(&token)
+        .header("content-type", "application/octet-stream")
+        .body(frame)
+        .send()
+        .await
+        .expect("batch create");
+    assert_eq!(batch.status(), 200);
+    let batch_body: serde_json::Value = batch.json().await.expect("batch response");
+    assert_eq!(batch_body["results"][0]["status"], "created");
+
+    let classic = http
+        .post(format!(
+            "{server}/api/collections/{collection}/blob-objects"
+        ))
+        .bearer_auth(&token)
+        .header("content-type", "application/octet-stream")
+        .header("idempotency-key", &object_id)
+        .body("different retry bytes")
+        .send()
+        .await
+        .expect("classic replay");
+    assert_eq!(classic.status(), 201);
+    let classic_body: serde_json::Value = classic.json().await.expect("classic response");
+    assert_eq!(classic_body["replayed"], true);
+    assert_eq!(classic_body["object"]["id"], object_id);
+
+    let listed = http
+        .get(format!(
+            "{server}/api/collections/{collection}/objects?sinceVersion=0"
+        ))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("list objects");
+    let listed_body: serde_json::Value = listed.json().await.expect("objects response");
+    assert_eq!(
+        listed_body["objects"]
+            .as_array()
+            .expect("objects")
+            .iter()
+            .filter(|object| object["id"] == object_id)
+            .count(),
+        1
+    );
+    delete_all_collections_raw(&server, &token).await;
+}
+
+#[tokio::test]
 #[ignore = "requires a running FUTO_TEST_SERVER"]
 async fn large_note_round_trip() {
     if common::skip_if_no_server("large_note_round_trip") {

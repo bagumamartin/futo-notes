@@ -476,6 +476,10 @@ pub(crate) async fn pull_with_checkpoint(
     let pending_downloads = objects
         .iter()
         .filter(|object| !object.deleted)
+        .filter(|object| {
+            mapped_name(&next, &object.id)
+                .is_none_or(|name| !object_is_current(&next.object_map[&name], object))
+        })
         .cloned()
         .collect();
     let vault_key = next.vault_key;
@@ -572,6 +576,7 @@ mod tests {
             collection_id: "collection".into(),
             vault_key,
             object_map: HashMap::new(),
+            pending_creates: HashMap::new(),
             max_version: 0,
             pull_cursor: 0,
             oversize_skip: HashMap::new(),
@@ -659,7 +664,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pull_downloads_the_complete_live_listing_and_reports_one_progress_sequence() {
+    async fn pull_skips_current_objects_before_download() {
         const KEY: [u8; 32] = [5; 32];
         let server = MockServer::start().await;
         let root = TempRoot::new();
@@ -688,7 +693,7 @@ mod tests {
         Mock::given(method("GET"))
             .and(path("/api/blobs/b1"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(ciphertext))
-            .expect(1)
+            .expect(0)
             .mount(&server)
             .await;
 
@@ -721,7 +726,7 @@ mod tests {
                 .iter()
                 .map(|event| (event.current, event.total))
                 .collect::<Vec<_>>(),
-            [(0, 1), (1, 1)]
+            [(0, 0)]
         );
     }
 }

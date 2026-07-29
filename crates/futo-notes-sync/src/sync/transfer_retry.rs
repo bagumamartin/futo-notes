@@ -13,7 +13,7 @@ pub(super) enum BatchErrorAction {
 }
 
 pub(super) fn batch_error_action(error: &HttpError, attempt: usize) -> BatchErrorAction {
-    if error.is(404) {
+    if matches!(error.status, Some(404 | 405 | 501)) {
         BatchErrorAction::Unsupported
     } else if is_retryable(error) && attempt < BATCH_RETRY_BACKOFF.len() {
         BatchErrorAction::Retry(BATCH_RETRY_BACKOFF[attempt])
@@ -41,6 +41,14 @@ mod tests {
         };
         assert_eq!(
             batch_error_action(&error(Some(404)), 0),
+            BatchErrorAction::Unsupported
+        );
+        assert_eq!(
+            batch_error_action(&error(Some(405)), 0),
+            BatchErrorAction::Unsupported
+        );
+        assert_eq!(
+            batch_error_action(&error(Some(501)), 0),
             BatchErrorAction::Unsupported
         );
         assert_eq!(

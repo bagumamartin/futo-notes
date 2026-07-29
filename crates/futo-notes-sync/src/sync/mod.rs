@@ -89,7 +89,7 @@ pub(crate) async fn cycle_with_checkpoint(
         }
     };
 
-    let (bootstrap, ready) = if state.object_map.is_empty() && state.max_version == 0 {
+    let (bootstrap, ready) = if needs_bootstrap(state) {
         let started = std::time::Instant::now();
         let bootstrapped =
             pull::pull_with_checkpoint(state, root, 0, progress, pre_write, save_checkpoint).await;
@@ -135,6 +135,10 @@ pub(crate) async fn cycle_with_checkpoint(
     let summary = combine(bootstrap, combine(pushed, pulled));
     run_journal.record(state, &after_pull, phases, Ok(&summary));
     Ok((summary, after_pull))
+}
+
+fn needs_bootstrap(state: &ConnectedState) -> bool {
+    state.object_map.is_empty() && state.pending_creates.is_empty() && state.max_version == 0
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ use super::outcome::note_id;
 use super::push::{create_fresh, PushContext, Upload};
 use super::vault::{conflict_date, local_files, remove_local, write_content, LocalFile};
 use super::vault_fs;
-use super::{decision, FailureKind, RenamePair, SyncFailure, SyncPhase};
+use super::{decision, FailureKind, RenamePair, SyncErrorKind, SyncFailure, SyncPhase};
 
 /// Reasons an update conflict resolves the way it does.
 mod reason {
@@ -36,10 +36,11 @@ async fn create_from_content(
     size: u64,
     mtime: i64,
     reason: &'static str,
-) -> Option<(String, ObjectState)> {
+) -> Result<Option<(String, ObjectState)>, SyncErrorKind> {
     create_fresh(
         context.http,
         context.state,
+        context.root,
         Upload {
             name,
             content,
@@ -49,9 +50,10 @@ async fn create_from_content(
             reason,
         },
         context.summary,
+        context.save_checkpoint,
     )
     .await
-    .map(|state| (name.to_owned(), state))
+    .map(|state| state.map(|state| (name.to_owned(), state)))
 }
 
 async fn fetch_current(
@@ -204,10 +206,10 @@ async fn persist_clean_merge(
     conflict: &Conflict,
     target: String,
     merged: String,
-) -> MergeAttempt {
+) -> Result<MergeAttempt, SyncErrorKind> {
     let merged_hash = hash_sha256(&merged);
     let Ok(ciphertext) = encrypt(&context.state.vault_key, &target, &merged) else {
-        return MergeAttempt::Failed;
+        return Ok(MergeAttempt::Failed);
     };
     match context
         .http
@@ -219,7 +221,7 @@ async fn persist_clean_merge(
         )
         .await
     {
-        Ok(Mutation::Written(write)) if write.object.deleted => create_from_content(
+        Ok(Mutation::Written(write)) if write.object.deleted => Ok(create_from_content(
             context,
             &target,
             &merged,
@@ -228,12 +230,17 @@ async fn persist_clean_merge(
             file.mtime,
             reason::REMOTE_OBJECT_DELETED,
         )
-        .await
+        .await?
         .map(MergeAttempt::Applied)
-        .unwrap_or(MergeAttempt::Failed),
-        Ok(Mutation::Written(write)) => {
-            apply_merged_write(context, file, target, &merged, merged_hash, write)
-        }
+        .unwrap_or(MergeAttempt::Failed)),
+        Ok(Mutation::Written(write)) => Ok(apply_merged_write(
+            context,
+            file,
+            target,
+            &merged,
+            merged_hash,
+            write,
+        )),
         Err(error) if error.is(413) => {
             context
                 .state
@@ -246,9 +253,9 @@ async fn persist_clean_merge(
                 decision::SKIPPED_OVERSIZE,
                 reason::SERVER_REJECTED_413,
             );
-            MergeAttempt::Failed
+            Ok(MergeAttempt::Failed)
         }
-        _ => MergeAttempt::NeedsConflictCopy,
+        _ => Ok(MergeAttempt::NeedsConflictCopy),
     }
 }
 
@@ -256,7 +263,7 @@ async fn create_conflict_copy(
     context: &mut PushContext<'_>,
     file: &LocalFile,
     local: &str,
-) -> Option<String> {
+) -> Result<Option<String>, SyncErrorKind> {
     let names: HashSet<String> = match local_files(context.root) {
         Ok(files) => files.into_iter().map(|file| file.name).collect(),
         Err(_) => {
@@ -265,7 +272,7 @@ async fn create_conflict_copy(
                 kind: FailureKind::Upload,
                 status_code: None,
             });
-            return None;
+            return Ok(None);
         }
     };
     let copy = conflict_filename(&file.name, &conflict_date(), &names);
@@ -275,7 +282,7 @@ async fn create_conflict_copy(
             kind: FailureKind::Upload,
             status_code: None,
         });
-        return None;
+        return Ok(None);
     }
     if let Some((_, entry)) = create_from_content(
         context,
@@ -286,11 +293,11 @@ async fn create_conflict_copy(
         file.mtime,
         reason::CONFLICT_COPY_UPLOAD,
     )
-    .await
+    .await?
     {
         context.state.object_map.insert(copy.clone(), entry);
     }
-    Some(copy)
+    Ok(Some(copy))
 }
 
 fn try_adopt_remote_conflict_winner(
@@ -334,8 +341,10 @@ async fn write_conflict_pair(
     remote: &RemoteNote,
     remote_name: String,
     current: &Object,
-) -> Option<(String, ObjectState)> {
-    let copy = create_conflict_copy(context, file, local).await?;
+) -> Result<Option<(String, ObjectState)>, SyncErrorKind> {
+    let Some(copy) = create_conflict_copy(context, file, local).await? else {
+        return Ok(None);
+    };
     if try_adopt_remote_conflict_winner(context, file, remote, &remote_name, &copy, current)
         .is_err()
     {
@@ -344,7 +353,7 @@ async fn write_conflict_pair(
             kind: FailureKind::Upload,
             status_code: None,
         });
-        return None;
+        return Ok(None);
     }
     context.summary.decide_with(
         SyncPhase::Push,
@@ -353,7 +362,7 @@ async fn write_conflict_pair(
         reason::MERGE_IMPOSSIBLE,
         copy,
     );
-    Some((remote_name, state_from_remote(remote)))
+    Ok(Some((remote_name, state_from_remote(remote))))
 }
 
 pub(super) async fn resolve_update_conflict(
@@ -364,7 +373,7 @@ pub(super) async fn resolve_update_conflict(
     local_hash: String,
     conflict: Conflict,
     local_was_rename: bool,
-) -> Option<(String, ObjectState)> {
+) -> Result<Option<(String, ObjectState)>, SyncErrorKind> {
     if conflict.current_blob_key.is_none() {
         return create_from_content(
             context,
@@ -377,7 +386,9 @@ pub(super) async fn resolve_update_conflict(
         )
         .await;
     }
-    let current = fetch_current(context, file, existing).await?;
+    let Some(current) = fetch_current(context, file, existing).await else {
+        return Ok(None);
+    };
     if current.deleted {
         return create_from_content(
             context,
@@ -395,7 +406,7 @@ pub(super) async fn resolve_update_conflict(
         Err(mut failure) => {
             failure.filename = file.name.clone();
             context.summary.failures.push(failure);
-            return None;
+            return Ok(None);
         }
     };
     let remote_name = match classify_incoming_sync_path(&remote.name) {
@@ -404,7 +415,13 @@ pub(super) async fn resolve_update_conflict(
         _ => file.name.clone(),
     };
     if remote.content == local && !local_was_rename {
-        return adopt_matching_remote(context, file, local, &remote, remote_name);
+        return Ok(adopt_matching_remote(
+            context,
+            file,
+            local,
+            &remote,
+            remote_name,
+        ));
     }
     if let Some(merged) = merge_content(context, file, existing, local, &remote).await {
         let target = if local_was_rename {
@@ -412,9 +429,9 @@ pub(super) async fn resolve_update_conflict(
         } else {
             remote_name.clone()
         };
-        match persist_clean_merge(context, file, existing, &conflict, target, merged).await {
-            MergeAttempt::Applied(result) => return Some(result),
-            MergeAttempt::Failed => return None,
+        match persist_clean_merge(context, file, existing, &conflict, target, merged).await? {
+            MergeAttempt::Applied(result) => return Ok(Some(result)),
+            MergeAttempt::Failed => return Ok(None),
             MergeAttempt::NeedsConflictCopy => {}
         }
     }
@@ -450,6 +467,7 @@ mod tests {
                 collection_id: "collection".into(),
                 vault_key: [5; 32],
                 object_map: HashMap::new(),
+                pending_creates: HashMap::new(),
                 max_version: 0,
                 pull_cursor: 0,
                 oversize_skip: HashMap::new(),
@@ -462,6 +480,7 @@ mod tests {
                 root: &root,
                 summary: &mut summary,
                 pre_write: &no_pre,
+                save_checkpoint: &crate::checkpoint::save,
             };
             let existing = ObjectState {
                 object_id: "o1".into(),

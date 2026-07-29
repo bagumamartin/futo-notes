@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use tokio::task::{Id, JoinSet};
 
-use crate::checkpoint::ObjectState;
+use crate::checkpoint::{ObjectState, PendingCreate};
 use crate::server::{BatchMutation, BatchWriteEntry, BatchWriteOperation, Http};
 
 use super::chunking::{MAX_BATCH_ENTRIES, TARGET_CHUNK_BYTES};
@@ -14,10 +14,15 @@ use super::vault::LocalFile;
 const BATCH_CONCURRENCY: usize = 4;
 
 #[derive(Clone)]
+pub(super) enum UploadTarget {
+    Create(PendingCreate),
+    Update(ObjectState),
+}
+
+#[derive(Clone)]
 pub(super) struct UploadCandidate {
     pub(super) file: LocalFile,
-    pub(super) existing: Option<ObjectState>,
-    pub(super) create_object_id: Option<String>,
+    pub(super) target: UploadTarget,
     pub(super) content: String,
     pub(super) hash: String,
     pub(super) ciphertext: Vec<u8>,
@@ -59,6 +64,23 @@ impl UploadDispatcher {
 
     pub(super) fn is_at_capacity(&self) -> bool {
         self.tasks.len() >= BATCH_CONCURRENCY
+    }
+
+    pub(super) fn will_dispatch(&self, candidate: &UploadCandidate) -> bool {
+        let size = candidate.ciphertext.len() as u64;
+        size >= TARGET_CHUNK_BYTES
+            || (!self.current.is_empty()
+                && (self.current_bytes + size > TARGET_CHUNK_BYTES
+                    || self.current.len() >= MAX_BATCH_ENTRIES))
+    }
+
+    pub(super) fn has_buffered(&self) -> bool {
+        !self.current.is_empty()
+    }
+
+    pub(super) fn discard_buffered(&mut self) {
+        self.current.clear();
+        self.current_bytes = 0;
     }
 
     pub(super) async fn push(&mut self, candidate: UploadCandidate) -> Vec<UploadDispatch> {
@@ -151,16 +173,13 @@ fn take_candidates(candidates: Arc<Vec<UploadCandidate>>) -> Vec<UploadCandidate
 }
 
 fn wire_entry(candidate: &UploadCandidate) -> BatchWriteEntry {
-    let operation = match &candidate.existing {
-        Some(existing) => BatchWriteOperation::Update {
+    let operation = match &candidate.target {
+        UploadTarget::Update(existing) => BatchWriteOperation::Update {
             object_id: existing.object_id.clone(),
             version: existing.version + 1,
         },
-        None => BatchWriteOperation::Create {
-            object_id: candidate
-                .create_object_id
-                .clone()
-                .expect("create candidate has an in-memory object id"),
+        UploadTarget::Create(pending) => BatchWriteOperation::Create {
+            object_id: pending.object_id.clone(),
         },
     };
     BatchWriteEntry {
@@ -220,8 +239,12 @@ mod tests {
                 mtime: 1,
                 size: 4,
             },
-            existing: None,
-            create_object_id: Some(format!("01890000-0000-7000-8000-{order:012x}")),
+            target: UploadTarget::Create(PendingCreate {
+                object_id: format!("01890000-0000-7000-8000-{order:012x}"),
+                original_name: format!("note-{order}.md"),
+                hash: "hash".into(),
+                size_bytes: 4,
+            }),
             content: "body".into(),
             hash: "hash".into(),
             ciphertext: vec![1, 2, 3],

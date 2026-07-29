@@ -162,11 +162,15 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   bin-packs pending blobs smallest-first from listing `size_bytes` into
   `POST /api/blobs/batch` requests of ≤8 MiB / ≤100 keys, with up to 4 requests
   in flight. Blobs ≥8 MiB, unknown-size objects, and singletons use the classic
-  per-blob GET in an 8-concurrent pool. Transfer timeouts are 30 seconds plus
-  the expected bytes at 128 KiB/s. A failed batch retries twice (0.5 s / 2 s),
+  per-blob GET in an 8-concurrent pool. Known-size transfer timeouts are 30
+  seconds plus the expected bytes at 128 KiB/s; unknown-size classic downloads
+  retain the legacy 120-second timeout for old-server compatibility. Objects
+  already current in the local map are filtered before download scheduling, so
+  a cursor-zero heal or pinned-cursor re-list does not redownload the vault.
+  A failed batch retries twice (0.5 s / 2 s),
   then degrades to classic GETs; non-retryable 4xx responses degrade
-  immediately, and a batch-route 404 disables batching for the rest of that
-  pull. Malformed responses use the same retry/degrade path. `missing` is
+  immediately, and a batch-route 404/405/501 disables batching for the rest of
+  that pull. Malformed responses use the same retry/degrade path. `missing` is
   reported like a classic 404, while `omitted` entries are re-requested up to
   three times before classic fallback. Each bounded completion is applied and
   atomically checkpointed before another completion is awaited, while the
@@ -177,6 +181,8 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   one owner: it starts at zero and advances once per completed blob.
   → futo-notes-sync `server.rs`, `sync/{chunking,download,pull}.rs`; guarded by
   `batch_blob_frames_decode_all_statuses_and_reject_malformed_bodies`,
+  `transfer_timeout_scales_with_expected_bytes`,
+  `pull_skips_current_objects_before_download`,
   `completed_batch_is_applied_and_checkpointed_before_a_slow_single_finishes`,
   and F-series `f_batch_download_first_sync`; server: futo-notes-server
   `src/blobs/routes.ts` (`POST /api/blobs/batch`)
@@ -186,17 +192,47 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   entries, with up to 4 requests in flight. Ciphertexts ≥8 MiB and singletons
   use the classic create/update endpoints. A failed batch retries twice (0.5 s
   / 2 s), then degrades its entries to classic requests; non-retryable 4xx
-  responses degrade immediately, and a batch-route 404 disables batching for
-  the rest of that push. Per-entry create, update, conflict, not-found,
+  responses degrade immediately, and a batch-route 404/405/501 disables
+  batching for the rest of that push. Per-entry create, update, conflict, not-found,
   too-large, and server-error outcomes feed the existing conflict/failure
   handling. Each completed chunk is applied and checkpointed before another
   completion is awaited. If a file changes while its older ciphertext is in
-  flight, the completed write is recorded with a dirty local map entry so the
-  newer edit uploads on the next cycle instead of being marked synced. Batch
-  creates use an in-memory object ID required by the batch wire frame; the ID
-  is not persisted, recovered, or added to classic creates.
+  flight — including during a replay's second, successor request — the completed
+  write is recorded with a dirty local map entry so the newer edit uploads on
+  the next cycle instead of being marked synced. Batch success responses are
+  accepted only when each status is compatible with its request and each
+  returned object ID matches the corresponding create/update, preventing a
+  reordered or malformed response from corrupting the map. Every
+  create has one client-generated UUID stored in `.e2ee-state.json` before any
+  batch or classic request can leave. Batch retries, classic fallback, direct
+  tombstone re-creates, and application-restart retries reuse that UUID until
+  the successful object mapping is durably settled. `created`, `replayed`, and
+  `updated` remain distinct through the HTTP adapter: a replay proves the UUID
+  exists but does not prove that newer retry bytes landed. An unchanged replay
+  is left deliberately stale for pull hydration; newer local bytes are sent as
+  a version-guarded successor update, and a failed successor stops the
+  push-first cycle before pull can overwrite it. Restart recovery rebinds a
+  pending create only to one same-basename/same-hash file, blocks ambiguous
+  matches, excludes pending-create files from ordinary rename inference, and
+  reconciles a locally deleted pending create through its UUID. A pending-only
+  restart skips bootstrap pull so recovery and its successor update run first.
+  The pending field is additive: old checkpoints load with an empty map and
+  older clients ignore it. New clients remain functional with older servers:
+  a missing batch route falls back to classic, a missing `replayed` field means
+  `false`, and the server-returned object ID wins when an old server ignores
+  `Idempotency-Key`. Exactly-once recovery after an ambiguous classic response
+  requires the upgraded server; server-first rollout is therefore required for
+  the durable guarantee.
   → futo-notes-sync `server.rs`, `sync/{chunking,transfer_retry,upload,push}.rs`;
   guarded by `upload_batch_frames_encode_the_frozen_wire_contract`,
+  `classic_create_sends_the_batch_identity_and_accepts_legacy_responses`,
+  `upload_batch_results_reject_wrong_ids_and_incompatible_statuses`,
+  `create_identity_is_checkpointed_before_a_classic_request`,
+  `pending_create_restart_pushes_before_any_pull`,
+  `restart_after_a_lost_create_checkpoint_replays_without_a_new_identity`,
+  `edit_during_replay_successor_remains_dirty_for_the_next_push`,
+  `rename_detection_does_not_claim_a_pending_create_file`,
+  `legacy_server_fallback_accepts_server_generated_create_ids`,
   `two_new_notes_use_one_batch_upload_request`,
   `completed_batch_chunk_is_checkpointed_before_a_later_chunk_finishes`, and
   `completed_stale_upload_leaves_a_newer_local_edit_dirty`; F-series
@@ -751,12 +787,15 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   A fatal push-side delete-conflict recovery after earlier successful uploads
   likewise returns the partially advanced push state to the session; guarded by
   `uploaded_state_survives_a_later_fatal_delete_conflict`.
-  **Crash/restart limit:** if the process exits before a later checkpoint save
-  succeeds, disk still contains the older map/cursors, so a restart can repeat a
-  successful remote create. Eliminating that window requires a server-side
-  idempotency/protocol guarantee and is outside this client-only behavior; the
-  visible checkpoint failure remains the signal that durable local state is
-  behind. → futo-notes-sync `sync/{push,pull}.rs` + `session/`
+  If the process exits before a later checkpoint save succeeds, disk may still
+  contain the older map/cursors. Creates are now safe across that window: their
+  UUID was checkpointed before dispatch, so restart replays the same server
+  identity and never mints another upgraded-server object. Updates and deletes
+  retain their existing version-guarded retry behavior. Against a legacy server
+  that ignores `Idempotency-Key`, sync remains compatible but an ambiguous
+  classic-create response retains the legacy duplicate risk. The visible
+  checkpoint failure remains the signal that durable local state is behind. →
+  futo-notes-sync `checkpoint.rs` + `sync/{push,pull}.rs` + `session/`
 - **A pure case-only / NFC-vs-NFD rename keeps its requested form.** Renaming
   `note` → `Note` (or a composed↔decomposed accent) on a
   case/normalization-insensitive filesystem (default APFS on macOS/iOS, NTFS)

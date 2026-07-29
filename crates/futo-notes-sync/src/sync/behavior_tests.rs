@@ -63,6 +63,7 @@ fn connected() -> ConnectedState {
         collection_id: "collection".into(),
         vault_key: [5; 32],
         object_map: HashMap::new(),
+        pending_creates: HashMap::new(),
         max_version: 0,
         pull_cursor: 0,
         oversize_skip: HashMap::new(),
@@ -79,6 +80,108 @@ fn object(id: &str, change_seq: u64, deleted: bool) -> Object {
         size_bytes: None,
         updated_at: "2026-06-05T12:34:56.789Z".into(),
     }
+}
+
+#[test]
+fn pending_create_state_skips_bootstrap_pull() {
+    let mut state = connected();
+    assert!(needs_bootstrap(&state));
+    state.pending_creates.insert(
+        "note.md".into(),
+        crate::checkpoint::PendingCreate {
+            object_id: "01890000-0000-7000-8000-00000000f001".into(),
+            original_name: "note.md".into(),
+            hash: hash_sha256("local edit"),
+            size_bytes: 10,
+        },
+    );
+    assert!(!needs_bootstrap(&state));
+}
+
+#[tokio::test]
+async fn pending_create_restart_pushes_before_any_pull() {
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let root = TempRoot::new();
+    std::fs::write(root.path().join("note.md"), "newer local bytes").unwrap();
+    let object_id = "01890000-0000-7000-8000-00000000f002";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/collections/collection/blob-objects"))
+        .and(header("idempotency-key", object_id))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": {
+                "id": object_id,
+                "version": 1,
+                "change_seq": 1,
+                "blob_key": "created-blob"
+            },
+            "collectionVersion": 1,
+            "replayed": true
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!(
+            "/api/collections/collection/blob-objects/{object_id}"
+        )))
+        .and(query_param("version", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": {
+                "id": object_id,
+                "version": 2,
+                "change_seq": 2,
+                "blob_key": "successor-blob"
+            },
+            "collectionVersion": 2
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/collections/collection/objects"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut state = connected();
+    state.base_url = server.uri();
+    state.pending_creates.insert(
+        "note.md".into(),
+        crate::checkpoint::PendingCreate {
+            object_id: object_id.into(),
+            original_name: "note.md".into(),
+            hash: hash_sha256("older local bytes"),
+            size_bytes: 17,
+        },
+    );
+
+    let failure = cycle_with_checkpoint(
+        &state,
+        root.path(),
+        &|_| {},
+        &|_| {},
+        &checkpoint::save,
+        &crate::journal::SyncRunJournal::disabled(),
+    )
+    .await
+    .expect_err("the injected pull failure should end the cycle after push");
+
+    assert_eq!(failure.state.object_map["note.md"].version, 2);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.url.path().to_owned())
+            .collect::<Vec<_>>(),
+        vec![
+            "/api/collections/collection/blob-objects".to_owned(),
+            format!("/api/collections/collection/blob-objects/{object_id}"),
+            "/api/collections/collection/objects".to_owned(),
+        ]
+    );
 }
 
 fn remote(id: &str, name: &str, content: &str) -> RemoteNote {
