@@ -560,14 +560,15 @@ EditorWebView.swift, EditorWebView.kt
   never by document size: live-preview decorations scan only
   `view.visibleRanges` and markdown parsing is forced only to
   `viewport.to + 5000` chars. Typing dispatch stays within one 60fps frame
-  (median ≤ 16.7 ms) in multi-thousand-line notes; guarded by the manual
-  probes in `tests/perf/` (`typing-latency.mjs --check`, 60fps budgets, no
-  stored baselines). Reaching a not-yet-parsed region (e.g. jumping straight
-  to the end of a large note) parses the intervening document incrementally
-  in ≤ 200 ms slices — amortized once per region, decorations may arrive a
-  beat late; steady-state scrolling through parsed text stays
-  viewport-bounded. → LiveMarkdownPlugin.ts, buildLiveMarkdownDecorations.ts,
-  viewportScanRanges.ts, tests/perf/
+  (median ≤ 16.7 ms) in multi-thousand-line notes; guarded by
+  `tests/typing-perf.spec.ts` (E2E suite; asserts per-keystroke dispatch stays
+  far below the cost of an O(document) scan in a ~32k-block note). Reaching a
+  not-yet-parsed region (e.g. jumping straight to the end of a large note)
+  parses the intervening document incrementally in ≤ 200 ms slices — amortized
+  once per region, decorations may arrive a beat late; steady-state scrolling
+  through parsed text stays viewport-bounded. → LiveMarkdownPlugin.ts,
+  buildLiveMarkdownDecorations.ts, viewportScanRanges.ts,
+  tests/typing-perf.spec.ts
   > **Gap:** a note whose text forms one giant markdown *leaf* — tens of KB
   > with no blank line, e.g. a 3000-line contiguous blockquote, one huge
   > paragraph, or a single ~500 KB line — still types at ~30–50 ms/keystroke
@@ -578,8 +579,9 @@ EditorWebView.swift, EditorWebView.kt
   > ecosystem-wide CM6/lezer characteristic — Obsidian exhibits the same
   > class of large-note typing lag — not FUTO Notes code. Candidate future
   > fix: a lezer block-parser extension splitting leaves every ~32 KB
-  > (VS Code-style bounded tokenization). Repro: `tests/perf/typing-latency.mjs
-  > --note "<giant single-block note>" --check`.
+  > (VS Code-style bounded tokenization). Repro: open a note that is one giant
+  > contiguous block (e.g. a 3000-line blockquote with no blank lines) in
+  > `just tauri-dev` and type.
 
 ## Saving & rename
 

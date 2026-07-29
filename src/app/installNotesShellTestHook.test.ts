@@ -7,7 +7,7 @@ import { installNotesShellTestHook } from './installNotesShellTestHook';
 interface TestHookWindow extends Window {
   __notesShellTest?: {
     replaceEditorContent: (content: string) => string;
-    deleteSeededNote: (id: string) => Promise<void>;
+    typeInEditor: (text: string) => string;
   };
 }
 
@@ -25,13 +25,11 @@ describe('installNotesShellTestHook', () => {
   it('replaces the complete editor document through a CodeMirror transaction', () => {
     view = new EditorView({ doc: 'probe mutation', parent: document.body });
     const flushSave = vi.fn(async () => {});
-    const deleteSeededNote = vi.fn(async () => {});
     removeHook = installNotesShellTestHook({
       handleSyncComplete: async () => {},
       handleLiveState: () => {},
       handleFileChange: async () => {},
       seedOpenNote: () => {},
-      deleteSeededNote,
       flushSave,
       getEditorView: () => view,
       focusEditor: () => {},
@@ -52,15 +50,14 @@ describe('installNotesShellTestHook', () => {
     expect(flushSave).not.toHaveBeenCalled();
   });
 
-  it('exposes the seeded-note delete seam for probe cleanup', async () => {
-    view = new EditorView({ doc: '', parent: document.body });
-    const deleteSeededNote = vi.fn(async () => {});
+  it('types at the current selection through a CodeMirror transaction', () => {
+    view = new EditorView({ doc: 'before after', parent: document.body });
+    view.dispatch({ selection: { anchor: 6 } });
     removeHook = installNotesShellTestHook({
       handleSyncComplete: async () => {},
       handleLiveState: () => {},
       handleFileChange: async () => {},
       seedOpenNote: () => {},
-      deleteSeededNote,
       flushSave: async () => {},
       getEditorView: () => view,
       focusEditor: () => {},
@@ -74,7 +71,8 @@ describe('installNotesShellTestHook', () => {
       }),
     });
 
-    await (window as TestHookWindow).__notesShellTest?.deleteSeededNote('typing perf probe x1');
-    expect(deleteSeededNote).toHaveBeenCalledWith('typing perf probe x1');
+    const hook = (window as TestHookWindow).__notesShellTest;
+    expect(hook?.typeInEditor('middle ')).toBe('beforemiddle  after');
+    expect(view.state.selection.main.head).toBe(13);
   });
 });
