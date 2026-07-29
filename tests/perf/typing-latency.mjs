@@ -58,6 +58,7 @@ await runProbe({
       `Dispatching ${keystrokes} single-character inserts at a ${cadenceMs}ms cadence...`,
     );
     const originalContent = initialState.editorContent;
+    let measured = false;
     try {
       const latencySamples = [];
       const dispatchSamples = [];
@@ -130,7 +131,7 @@ await runProbe({
         );
       }
 
-      return {
+      const measurement = {
         probe: probeName,
         measuredAt: new Date().toISOString(),
         config: {
@@ -143,9 +144,19 @@ await runProbe({
         dispatch: summarizeDurations(dispatchSamples),
         finalDocumentLength: finalState.editorContent.length,
       };
+      measured = true;
+      return measurement;
     } finally {
       // Default mode still leaves an empty seeded probe note; the hook has no delete seam.
-      await restoreEditorContent(ws, originalContent, executeJson);
+      const restoreError = await restoreEditorContent(ws, originalContent, executeJson);
+      // A failed restore leaves probe characters saved into the note — that must
+      // fail the probe, but never mask an error the measurement already threw.
+      if (restoreError && measured) {
+        throw new Error(`Probed note was NOT restored: ${restoreError}`);
+      }
+      if (restoreError) {
+        console.error(`Warning: content restore also failed: ${restoreError}`);
+      }
     }
   },
   printMeasurement: printSummary,
@@ -333,9 +344,10 @@ async function getEditorState(ws, executeJson) {
   );
 }
 
+/** Returns null on verified success, else the failure description. */
 async function restoreEditorContent(ws, content, executeJson) {
   try {
-    await executeJson(
+    const result = await executeJson(
       ws,
       `(async () => {
         const hook = window.__notesShellTest;
@@ -344,16 +356,13 @@ async function restoreEditorContent(ws, content, executeJson) {
         }
         hook.replaceEditorContent(${JSON.stringify(content)});
         await hook.flushSave();
-        return JSON.stringify({ restoredLength: hook.getState().editorContent.length });
+        return JSON.stringify({ restored: hook.getState().editorContent === ${JSON.stringify(content)} });
       })()`,
       'editor content restore',
     );
+    return result.restored ? null : 'restored editor content does not match the snapshot';
   } catch (error) {
-    console.error(
-      `Warning: failed to restore typing probe content: ${
-        error instanceof Error ? error.message : String(error)
-      }`,
-    );
+    return error instanceof Error ? error.message : String(error);
   }
 }
 

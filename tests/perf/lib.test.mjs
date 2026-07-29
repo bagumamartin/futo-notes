@@ -1,5 +1,4 @@
-import assert from 'node:assert/strict';
-import test from 'node:test';
+import { expect, test } from 'vitest';
 
 import { evaluateBudgets } from './lib.mjs';
 
@@ -9,19 +8,9 @@ test('evaluates fixed budgets with strict upper limits', () => {
     { metric: 'dispatch.p95Ms', budget: 25 },
   ]);
 
-  assert.deepEqual(budgets, [
-    {
-      metric: 'dispatch.medianMs',
-      value: 16.7,
-      budget: 16.7,
-      exceeded: false,
-    },
-    {
-      metric: 'dispatch.p95Ms',
-      value: 25.001,
-      budget: 25,
-      exceeded: true,
-    },
+  expect(budgets).toEqual([
+    { metric: 'dispatch.medianMs', value: 16.7, budget: 16.7, exceeded: false },
+    { metric: 'dispatch.p95Ms', value: 25.001, budget: 25, exceeded: true },
   ]);
 });
 
@@ -39,18 +28,14 @@ test('accepts zero-valued measurements and budgets', () => {
     ],
   );
 
-  assert.deepEqual(
-    budgets.map(({ value, exceeded }) => ({ value, exceeded })),
-    [
-      { value: 0, exceeded: false },
-      { value: 1, exceeded: true },
-    ],
-  );
+  expect(budgets.map(({ value, exceeded }) => ({ value, exceeded }))).toEqual([
+    { value: 0, exceeded: false },
+    { value: 1, exceeded: true },
+  ]);
 });
 
 test('rejects missing budgets so probes cannot pass vacuously', () => {
-  assert.throws(
-    () => evaluateBudgets({ dispatch: { medianMs: 10 } }, []),
+  expect(() => evaluateBudgets({ dispatch: { medianMs: 10 } }, [])).toThrow(
     /must define at least one budget/,
   );
 });

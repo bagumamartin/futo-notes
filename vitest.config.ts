@@ -14,6 +14,7 @@ export default defineConfig({
       'markdown-spec/**/*.test.ts',
       'scripts/**/*.test.mjs',
       'tests/lib/**/*.test.mjs',
+      'tests/perf/**/*.test.mjs',
     ],
     mockReset: true,
     // Newer Node releases install an experimental localStorage getter that

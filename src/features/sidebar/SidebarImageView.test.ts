@@ -55,10 +55,9 @@ describe('SidebarImageView size + date metadata', () => {
     expect(target.querySelector('.sidebar-image-info-size')?.textContent).toBe('2.0 KB · 3d ago');
   });
 
-  it('portals the menu backdrop only when requested by the desktop drawer', async () => {
+  it('always portals the menu backdrop to document.body', async () => {
     app = mount(SidebarImageView, {
       target,
-      props: { portalMenuBackdrop: true },
     });
     flushSync();
 
@@ -83,7 +82,7 @@ describe('SidebarImageView size + date metadata', () => {
     });
   });
 
-  it('keeps the menu backdrop inside the drawer by default', async () => {
+  it('never leaves the backdrop inside the transformed drawer', async () => {
     app = mount(SidebarImageView, { target, props: {} });
     flushSync();
 
@@ -95,10 +94,10 @@ describe('SidebarImageView size + date metadata', () => {
     (target.querySelector('.sidebar-image-menu-btn') as HTMLElement).click();
     flushSync();
 
-    const backdrop = target.querySelector('.sidebar-image-menu-backdrop');
-    expect(backdrop?.parentElement?.classList.contains('sidebar-image-detail-menu-anchor')).toBe(
-      true,
-    );
-    expect(backdrop?.classList.contains('sidebar-image-menu-backdrop-portal')).toBe(false);
+    // The drawer is a transformed containing block in every layout, so a
+    // backdrop left inside it cannot cover the window (position: fixed).
+    expect(target.querySelector('.sidebar-image-menu-backdrop')).toBeNull();
+    const backdrop = document.body.querySelector('.sidebar-image-menu-backdrop');
+    expect(backdrop?.classList.contains('sidebar-image-menu-backdrop-portal')).toBe(true);
   });
 });

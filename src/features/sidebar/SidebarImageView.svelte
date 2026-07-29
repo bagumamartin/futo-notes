@@ -8,12 +8,6 @@
   import { portal } from '$shared/dom/portal';
   import { formatRelativeTime } from '$shared/time/formatRelativeTime';
 
-  interface Props {
-    portalMenuBackdrop?: boolean;
-  }
-
-  let { portalMenuBackdrop = false }: Props = $props();
-
   let images: ImageFileEntry[] = $state([]);
   let selectedImage: string | null = $state(null);
   let menuOpen = $state(false);
@@ -23,8 +17,10 @@
     menuOpen = false;
   }
 
-  function portalBackdropOnDesktop(node: HTMLElement) {
-    if (!portalMenuBackdrop) return;
+  // The drawer is transformed in every layout (desktop translateX slide, mobile
+  // drawer transform), which makes it the containing block for position: fixed —
+  // the backdrop must be portaled to <body> to cover the whole window.
+  function portalBackdrop(node: HTMLElement) {
     const handleClick = () => {
       closeMenu();
     };
@@ -136,7 +132,7 @@
           </button>
           {#if menuOpen}
             <button
-              use:portalBackdropOnDesktop
+              use:portalBackdrop
               type="button"
               class="sidebar-image-menu-backdrop"
               aria-label="Close image menu"
