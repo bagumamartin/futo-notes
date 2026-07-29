@@ -53,7 +53,24 @@ await runProbe({
         `Typing probe requires an empty editor, got ${initialState.editorContent.length} characters`,
       );
     }
+    // A missing --note id opens as an empty deferred note that looks ready;
+    // measuring it would mislabel empty-editor numbers as the large-note run
+    // (and an autosave could create the note). Empty notes belong to default mode.
+    if (noteId !== undefined && initialState.editorContent === '') {
+      throw new Error(
+        `--note ${JSON.stringify(noteId)} opened empty — missing from the vault or an empty note; ` +
+          'refusing to measure it as a large-note run',
+      );
+    }
 
+    await executeJson(
+      ws,
+      `(() => {
+        window.__typingProbeGeneration = (window.__typingProbeGeneration ?? 0) + 1;
+        return JSON.stringify(window.__typingProbeGeneration);
+      })()`,
+      'probe generation start',
+    );
     console.log(
       `Dispatching ${keystrokes} single-character inserts at a ${cadenceMs}ms cadence...`,
     );
@@ -289,7 +306,13 @@ async function dispatchBatchAndMeasure(
 
       const characters = ${JSON.stringify(characters)};
       const samples = [];
+      const generation = window.__typingProbeGeneration;
       for (let offset = 0; offset < characters.length; offset += 1) {
+        // A batch whose bridge request timed out keeps running in the webview;
+        // the generation bump from the restore step makes it stop typing.
+        if (window.__typingProbeGeneration !== generation) {
+          throw new Error('typing batch superseded (probe restored or restarted)');
+        }
         const cadenceStartedAt = performance.now();
         const character = characters[offset];
         const beforeLength = hook.getState().editorContent.length;
@@ -354,6 +377,7 @@ async function restoreEditorContent(ws, content, executeJson) {
         if (!hook || typeof hook.replaceEditorContent !== 'function') {
           throw new Error('window.__notesShellTest.replaceEditorContent is unavailable');
         }
+        window.__typingProbeGeneration = (window.__typingProbeGeneration ?? 0) + 1;
         hook.replaceEditorContent(${JSON.stringify(content)});
         await hook.flushSave();
         return JSON.stringify({ restored: hook.getState().editorContent === ${JSON.stringify(content)} });

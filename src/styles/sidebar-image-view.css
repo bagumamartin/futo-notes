@@ -123,8 +123,9 @@
 }
 
 .sidebar-image-menu-backdrop-portal {
-  /* The desktop drawer is z-index 1, so the root-level backdrop covers the
-     editor without covering the drawer's menu. Mobile keeps the local z-index. */
+  /* Portaled to <body> in every layout (the drawer is a transformed containing
+     block). z-index 0 sits under the drawer (desktop z1, mobile z30) so the
+     open menu stays clickable, while still covering the z-auto editor. */
   z-index: 0;
 }
 
