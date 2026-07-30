@@ -7,10 +7,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futo_notes_core::hash::hash_sha256;
-use wiremock::matchers::{header, method, path, query_param};
-use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use super::*;
+use crate::checkpoint::ObjectState;
+use crate::sync::vault::local_files;
+use crate::sync::FailureKind;
 
 struct TempRoot(PathBuf);
 
@@ -56,79 +57,6 @@ fn connected() -> ConnectedState {
     }
 }
 
-fn batch_object_ids(body: &[u8]) -> Vec<String> {
-    let mut offset = 0;
-    let mut ids = Vec::new();
-    while offset < body.len() {
-        offset += 1;
-        let object_id_len = u16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
-        offset += 2;
-        ids.push(String::from_utf8(body[offset..offset + object_id_len].to_vec()).unwrap());
-        offset += object_id_len + 4;
-        let ciphertext_len = u32::from_be_bytes([
-            body[offset],
-            body[offset + 1],
-            body[offset + 2],
-            body[offset + 3],
-        ]) as usize;
-        offset += 4 + ciphertext_len;
-    }
-    ids
-}
-
-fn batch_write_response(request: &Request) -> ResponseTemplate {
-    let object_ids = batch_object_ids(&request.body);
-    let count = object_ids.len();
-    let version_base = if count == 100 { 0 } else { 100 };
-    let results = object_ids
-        .into_iter()
-        .enumerate()
-        .map(|(index, object_id)| {
-            let version = version_base + index + 1;
-            serde_json::json!({
-                "status": "created",
-                "object": {
-                    "id": object_id,
-                    "version": 1,
-                    "change_seq": version,
-                    "blob_key": format!("blob-{version}"),
-                    "updated_at": "2026-07-29T12:00:00Z"
-                },
-                "collectionVersion": version
-            })
-        })
-        .collect::<Vec<_>>();
-    let response =
-        ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": results}));
-    if count == 2 {
-        response.set_delay(Duration::from_secs(5))
-    } else {
-        response
-    }
-}
-
-fn two_entry_batch_write_response(request: &Request) -> ResponseTemplate {
-    let results = batch_object_ids(&request.body)
-        .into_iter()
-        .enumerate()
-        .map(|(index, object_id)| {
-            let version = index + 1;
-            serde_json::json!({
-                "status": "created",
-                "object": {
-                    "id": object_id,
-                    "version": 1,
-                    "change_seq": version,
-                    "blob_key": format!("blob-{version}"),
-                    "updated_at": "2026-07-29T12:00:00Z"
-                },
-                "collectionVersion": version
-            })
-        })
-        .collect::<Vec<_>>();
-    ResponseTemplate::new(200).set_body_json(serde_json::json!({"results": results}))
-}
-
 fn mutation_server() -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -147,11 +75,11 @@ fn mutation_server() -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<()>) 
                     }
                     let body = r#"{"error":"injected"}"#;
                     write!(
-                            stream,
-                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                            body.len()
-                        )
-                        .unwrap();
+                        stream,
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
                     return;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -164,9 +92,5 @@ fn mutation_server() -> (String, Arc<AtomicUsize>, std::thread::JoinHandle<()>) 
     (format!("http://{address}"), mutations, handle)
 }
 
-mod batching;
-mod create_identity;
-mod pending_restart;
-mod replay_successor;
+mod local_changes;
 mod safety;
-mod tombstone_recovery;

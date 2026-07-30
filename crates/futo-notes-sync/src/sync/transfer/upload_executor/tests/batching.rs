@@ -25,12 +25,77 @@ async fn two_new_notes_use_one_batch_upload_request() {
     assert!(next.pending_creates.is_empty());
     assert_eq!(next.max_version, 2);
 }
+
 #[tokio::test]
+async fn update_is_not_skipped_when_the_final_checkpoint_fails() {
+    let root = TempRoot::new();
+    std::fs::write(root.path().join("note.md"), "changed").unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .and(path(
+            "/api/collections/collection/blob-objects/01890000-0000-7000-8000-00000000a001",
+        ))
+        .and(query_param("version", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": {
+                "id": "01890000-0000-7000-8000-00000000a001",
+                "version": 2,
+                "change_seq": 2,
+                "blob_key": "blob-2",
+                "updated_at": "2026-07-29T12:00:00Z"
+            },
+            "collectionVersion": 2
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut state = connected();
+    state.base_url = server.uri();
+    state.object_map.insert(
+        "note.md".into(),
+        ObjectState {
+            object_id: "01890000-0000-7000-8000-00000000a001".into(),
+            version: 1,
+            blob_key: "blob-1".into(),
+            hash: Some(hash_sha256("before")),
+            mtime_ms: None,
+            size_bytes: Some(6),
+        },
+    );
+    let fail_checkpoint = |_: &Path, _: &ConnectedState| Err("disk full".into());
+
+    let result = push_with_checkpoint(
+        &state,
+        root.path(),
+        &no_progress,
+        &no_pre_write,
+        &fail_checkpoint,
+    )
+    .await;
+    let Ok((summary, next)) = result else {
+        panic!("version-guarded updates do not require a pre-dispatch checkpoint");
+    };
+
+    assert_eq!(summary.uploaded, 1);
+    assert_eq!(summary.failures.len(), 1);
+    assert_eq!(summary.failures[0].kind, FailureKind::Checkpoint);
+    assert_eq!(next.object_map["note.md"].version, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completed_batch_chunk_is_checkpointed_before_a_later_chunk_finishes() {
     let server = MockServer::start().await;
+    let slow_batch = ResponseGate::default();
+    let response_gate = slow_batch.clone();
     Mock::given(method("POST"))
         .and(path("/api/collections/collection/blob-objects/batch"))
-        .respond_with(batch_write_response)
+        .respond_with(move |request: &Request| {
+            let response = batch_write_response(request);
+            if batch_object_ids(&request.body).len() == 2 {
+                response_gate.block_response();
+            }
+            response
+        })
         .mount(&server)
         .await;
     let root = TempRoot::new();
@@ -41,29 +106,36 @@ async fn completed_batch_chunk_is_checkpointed_before_a_later_chunk_finishes() {
     state.base_url = server.uri();
     let push_future = push(&state, root.path(), &no_progress, &no_pre_write);
     tokio::pin!(push_future);
+    tokio::select! {
+        _ = slow_batch.wait_until_blocked() => {}
+        result = &mut push_future => panic!("push finished before the later chunk was blocked: {result:?}"),
+    }
 
-    let durable = tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                tokio::select! {
-                    result = &mut push_future => {
-                        let _ = result;
-                        panic!("push finished before the delayed chunk");
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                        let loaded = checkpoint::load(root.path(), "collection");
-                        if loaded.object_map.len() == 100 {
-                            return loaded;
-                        }
+    let durable = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                result = &mut push_future => {
+                    let _ = result;
+                    panic!("push finished while the later chunk was blocked");
+                }
+                _ = tokio::time::sleep(Duration::from_millis(10)) => {
+                    let loaded = checkpoint::load(root.path(), "collection");
+                    if loaded.object_map.len() == 100 {
+                        return loaded;
                     }
                 }
             }
-        })
-        .await
-        .expect("the completed 100-entry chunk was not checkpointed while the 2-entry chunk remained in flight");
+        }
+    })
+    .await
+    .expect("the completed 100-entry chunk was not checkpointed while the later chunk was blocked");
 
     assert_eq!(durable.object_map.len(), 100);
     assert_eq!(durable.max_version, 100);
     assert_eq!(durable.pull_cursor, 0);
+    slow_batch.release();
+    let (summary, _) = push_future.await.unwrap();
+    assert_eq!(summary.uploaded, 102);
 }
 
 #[tokio::test]
@@ -104,19 +176,15 @@ async fn completed_stale_upload_leaves_a_newer_local_edit_dirty() {
         collection_version: 4,
     };
 
-    let _ = apply_candidate(
-        PushContext {
-            http: &http,
-            state: &mut state,
-            root: root.path(),
-            summary: &mut summary,
-            pre_write: &no_pre_write,
-            save_checkpoint: &checkpoint::save,
-        },
-        candidate,
-        CandidateResult::Created(write),
-    )
-    .await;
+    let mut context = PushContext {
+        http: &http,
+        state: &mut state,
+        root: root.path(),
+        summary: &mut summary,
+        pre_write: &no_pre_write,
+        save_checkpoint: &checkpoint::save,
+    };
+    let _ = apply_candidate(&mut context, candidate, CandidateResult::Created(write)).await;
 
     assert_eq!(
         std::fs::read_to_string(root.path().join("note.md")).unwrap(),
@@ -130,32 +198,33 @@ async fn completed_stale_upload_leaves_a_newer_local_edit_dirty() {
     assert!(state.object_map["note.md"].mtime_ms.is_none());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edit_during_replay_successor_remains_dirty_for_the_next_push() {
     let root = TempRoot::new();
     std::fs::write(root.path().join("note.md"), "old content").unwrap();
     let file = local_files(root.path()).unwrap().remove(0);
     let server = MockServer::start().await;
     let object_id = "01890000-0000-7000-8000-00000000c002";
+    let successor_response = ResponseGate::default();
+    let response_gate = successor_response.clone();
     Mock::given(method("PUT"))
         .and(path(format!(
             "/api/collections/collection/blob-objects/{object_id}"
         )))
         .and(query_param("version", "2"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_delay(Duration::from_millis(200))
-                .set_body_json(serde_json::json!({
-                    "object": {
-                        "id": object_id,
-                        "version": 2,
-                        "change_seq": 2,
-                        "blob_key": "successor-blob",
-                        "updated_at": "2026-07-29T12:00:00Z"
-                    },
-                    "collectionVersion": 2
-                })),
-        )
+        .respond_with(move |_: &Request| {
+            response_gate.block_response();
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "object": {
+                    "id": object_id,
+                    "version": 2,
+                    "change_seq": 2,
+                    "blob_key": "successor-blob",
+                    "updated_at": "2026-07-29T12:00:00Z"
+                },
+                "collectionVersion": 2
+            }))
+        })
         .expect(1)
         .mount(&server)
         .await;
@@ -211,34 +280,22 @@ async fn edit_during_replay_successor_remains_dirty_for_the_next_push() {
     let mut summary = SyncSummary::default();
 
     {
-        let applied = apply_candidate(
-            PushContext {
-                http: &http,
-                state: &mut state,
-                root: root.path(),
-                summary: &mut summary,
-                pre_write: &no_pre_write,
-                save_checkpoint: &checkpoint::save,
-            },
-            candidate,
-            CandidateResult::Replayed(replayed),
-        );
+        let mut context = PushContext {
+            http: &http,
+            state: &mut state,
+            root: root.path(),
+            summary: &mut summary,
+            pre_write: &no_pre_write,
+            save_checkpoint: &checkpoint::save,
+        };
+        let applied = apply_candidate(&mut context, candidate, CandidateResult::Replayed(replayed));
         tokio::pin!(applied);
-        tokio::time::timeout(Duration::from_secs(1), async {
-                loop {
-                    tokio::select! {
-                        result = &mut applied => panic!("successor finished before the local edit: {result:?}"),
-                        _ = tokio::time::sleep(Duration::from_millis(10)) => {
-                            if !server.received_requests().await.unwrap().is_empty() {
-                                std::fs::write(root.path().join("note.md"), "new content").unwrap();
-                                return;
-                            }
-                        }
-                    }
-                }
-            })
-            .await
-            .unwrap();
+        tokio::select! {
+            _ = successor_response.wait_until_blocked() => {}
+            result = &mut applied => panic!("successor finished before its response was blocked: {result:?}"),
+        }
+        std::fs::write(root.path().join("note.md"), "new content").unwrap();
+        successor_response.release();
         applied.await.unwrap();
     }
 

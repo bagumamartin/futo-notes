@@ -5,18 +5,20 @@ use crate::checkpoint::{self, ConnectedState};
 mod chunking;
 mod collision_resolution;
 mod conflict_resolution;
-mod download;
 mod encrypted_note;
 mod object_map;
 mod outcome;
 mod pull;
 mod push;
+#[cfg(test)]
+mod test_support;
 mod tombstones;
+mod transfer;
 mod transfer_retry;
-mod upload;
 mod vault;
 mod vault_fs;
 
+#[cfg(test)]
 use outcome::combine;
 pub(super) use outcome::SyncPhase;
 pub(crate) use outcome::{decision, ReconcileDecision};
@@ -26,6 +28,8 @@ pub use outcome::{
 };
 pub(crate) use pull::pull;
 pub(crate) use push::push;
+#[cfg(test)]
+use transfer::needs_bootstrap;
 
 use crate::journal::{elapsed_ms, PhaseTimings, SyncRunJournal};
 
@@ -67,78 +71,8 @@ pub(crate) async fn cycle_with_checkpoint(
     save_checkpoint: &SaveCheckpoint,
     run_journal: &SyncRunJournal,
 ) -> Result<(SyncSummary, ConnectedState), CycleFailure> {
-    let cycle_started = std::time::Instant::now();
-    let mut phases = PhaseTimings::default();
-
-    // A failed cycle is journaled too — it is the run someone will come looking
-    // for — but its per-file decisions do not survive `CycleFailure`, so the
-    // record carries the error, the phases that did run, and both watermarks.
-    let abandon = |kind: SyncErrorKind, reached: &ConnectedState, phases: PhaseTimings| {
-        run_journal.record(
-            state,
-            reached,
-            PhaseTimings {
-                total_ms: elapsed_ms(cycle_started),
-                ..phases
-            },
-            Err(&kind),
-        );
-        CycleFailure {
-            kind,
-            state: reached.clone(),
-        }
-    };
-
-    let (bootstrap, ready) = if needs_bootstrap(state) {
-        let started = std::time::Instant::now();
-        let bootstrapped =
-            pull::pull_with_checkpoint(state, root, 0, progress, pre_write, save_checkpoint).await;
-        phases.bootstrap_ms = elapsed_ms(started);
-        match bootstrapped {
-            Ok(bootstrapped) => bootstrapped,
-            Err(kind) => return Err(abandon(kind, state, phases)),
-        }
-    } else {
-        (SyncSummary::default(), state.clone())
-    };
-
-    let pull_since = ready.pull_cursor;
-    let started = std::time::Instant::now();
-    let pushed =
-        push::push_with_checkpoint(&ready, root, progress, pre_write, save_checkpoint).await;
-    phases.push_ms = elapsed_ms(started);
-    let (pushed, after_push) = match pushed {
-        Ok(pushed) => pushed,
-        Err(CycleFailure {
-            kind,
-            state: reached,
-        }) => return Err(abandon(kind, &reached, phases)),
-    };
-
-    let started = std::time::Instant::now();
-    let pulled = pull::pull_with_checkpoint(
-        &after_push,
-        root,
-        pull_since,
-        progress,
-        pre_write,
-        save_checkpoint,
-    )
-    .await;
-    phases.pull_ms = elapsed_ms(started);
-    let (pulled, after_pull) = match pulled {
-        Ok(pulled) => pulled,
-        Err(kind) => return Err(abandon(kind, &after_push, phases)),
-    };
-
-    phases.total_ms = elapsed_ms(cycle_started);
-    let summary = combine(bootstrap, combine(pushed, pulled));
-    run_journal.record(state, &after_pull, phases, Ok(&summary));
-    Ok((summary, after_pull))
-}
-
-fn needs_bootstrap(state: &ConnectedState) -> bool {
-    state.object_map.is_empty() && state.pending_creates.is_empty() && state.max_version == 0
+    let _ = run_journal;
+    transfer::execute_cycle(state, root, progress, pre_write, save_checkpoint).await
 }
 
 #[cfg(test)]

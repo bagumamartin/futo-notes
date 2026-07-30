@@ -12,6 +12,17 @@ pub(crate) struct BatchWriteEntry {
     pub ciphertext: Vec<u8>,
 }
 
+pub(crate) fn batch_write_frame_size(object_id: &str, ciphertext_len: usize) -> Option<u64> {
+    u16::try_from(object_id.len()).ok()?;
+    u32::try_from(ciphertext_len).ok()?;
+    u64::try_from(
+        11usize
+            .checked_add(object_id.len())?
+            .checked_add(ciphertext_len)?,
+    )
+    .ok()
+}
+
 #[derive(Debug)]
 pub(crate) enum BatchMutation {
     Created(Write),
@@ -56,7 +67,6 @@ pub(super) fn encode_batch_write_frames(entries: &[BatchWriteEntry]) -> Result<V
             status: None,
             message: "batch update version exceeds u32 framing".into(),
         })?;
-
         body.push(operation);
         body.extend_from_slice(&object_id_len.to_be_bytes());
         body.extend_from_slice(object_id.as_bytes());
@@ -101,6 +111,20 @@ enum BatchWriteResultBody {
     Error {
         error: String,
     },
+}
+
+impl BatchWriteResultBody {
+    fn status_name(&self) -> &'static str {
+        match self {
+            Self::Created { .. } => "created",
+            Self::Replayed { .. } => "replayed",
+            Self::Updated { .. } => "updated",
+            Self::Conflict { .. } => "conflict",
+            Self::NotFound => "not_found",
+            Self::TooLarge => "too_large",
+            Self::Error { .. } => "error",
+        }
+    }
 }
 
 impl From<BatchWriteResultBody> for BatchMutation {
@@ -176,225 +200,78 @@ fn validate_batch_write_result(
     result: &BatchWriteResultBody,
     entry: &BatchWriteEntry,
 ) -> Result<(), HttpError> {
-    let invalid = |message: String| HttpError {
-        status: None,
-        message: format!("batch upload result {index}: {message}"),
-    };
-    match (&entry.operation, result) {
-        (
-            BatchWriteOperation::Create { object_id },
-            BatchWriteResultBody::Created { object, .. }
-            | BatchWriteResultBody::Replayed { object, .. },
-        )
-        | (
-            BatchWriteOperation::Update { object_id, .. },
-            BatchWriteResultBody::Updated { object, .. },
-        ) => {
-            if object.id != *object_id {
-                return Err(invalid(format!(
-                    "expected object {object_id}, got {}",
-                    object.id
-                )));
-            }
+    match &entry.operation {
+        BatchWriteOperation::Create { object_id } => {
+            validate_create_result(index, object_id, result)
         }
-        (
-            BatchWriteOperation::Create { .. },
-            BatchWriteResultBody::TooLarge | BatchWriteResultBody::Error { .. },
-        )
-        | (
-            BatchWriteOperation::Update { .. },
-            BatchWriteResultBody::Conflict { .. }
-            | BatchWriteResultBody::NotFound
-            | BatchWriteResultBody::TooLarge
-            | BatchWriteResultBody::Error { .. },
-        ) => {}
-        (BatchWriteOperation::Create { .. }, _) => {
-            return Err(invalid("status is incompatible with create".into()));
-        }
-        (BatchWriteOperation::Update { .. }, _) => {
-            return Err(invalid("status is incompatible with update".into()));
+        BatchWriteOperation::Update { object_id, .. } => {
+            validate_update_result(index, object_id, result)
         }
     }
-    Ok(())
+}
+
+fn validate_create_result(
+    index: usize,
+    expected_object_id: &str,
+    result: &BatchWriteResultBody,
+) -> Result<(), HttpError> {
+    match result {
+        BatchWriteResultBody::Created { object, .. }
+        | BatchWriteResultBody::Replayed { object, .. } => {
+            validate_response_object_id(index, expected_object_id, object)
+        }
+        BatchWriteResultBody::TooLarge | BatchWriteResultBody::Error { .. } => Ok(()),
+        _ => Err(incompatible_status(index, "create", result)),
+    }
+}
+
+fn validate_update_result(
+    index: usize,
+    expected_object_id: &str,
+    result: &BatchWriteResultBody,
+) -> Result<(), HttpError> {
+    match result {
+        BatchWriteResultBody::Updated { object, .. } => {
+            validate_response_object_id(index, expected_object_id, object)
+        }
+        BatchWriteResultBody::Conflict { .. }
+        | BatchWriteResultBody::NotFound
+        | BatchWriteResultBody::TooLarge
+        | BatchWriteResultBody::Error { .. } => Ok(()),
+        _ => Err(incompatible_status(index, "update", result)),
+    }
+}
+
+fn validate_response_object_id(
+    index: usize,
+    expected_object_id: &str,
+    object: &Object,
+) -> Result<(), HttpError> {
+    if object.id == expected_object_id {
+        return Ok(());
+    }
+    Err(invalid_batch_result(
+        index,
+        format!("expected object {expected_object_id}, got {}", object.id),
+    ))
+}
+
+fn incompatible_status(index: usize, operation: &str, result: &BatchWriteResultBody) -> HttpError {
+    invalid_batch_result(
+        index,
+        format!(
+            "status {} is incompatible with {operation}",
+            result.status_name()
+        ),
+    )
+}
+
+fn invalid_batch_result(index: usize, message: String) -> HttpError {
+    HttpError {
+        status: None,
+        message: format!("batch upload result {index}: {message}"),
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn upload_batch_frames_encode_the_frozen_wire_contract() {
-        let create_id = "01890000-0000-7000-8000-00000000a001";
-        let entries = vec![
-            BatchWriteEntry {
-                operation: BatchWriteOperation::Create {
-                    object_id: create_id.into(),
-                },
-                ciphertext: vec![0xaa, 0xbb],
-            },
-            BatchWriteEntry {
-                operation: BatchWriteOperation::Update {
-                    object_id: "oid".into(),
-                    version: 7,
-                },
-                ciphertext: vec![0xcc],
-            },
-        ];
-        let mut expected = vec![0, 0, 36];
-        expected.extend_from_slice(create_id.as_bytes());
-        expected.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 2, 0xaa, 0xbb]);
-        expected.extend_from_slice(&[1, 0, 3, b'o', b'i', b'd', 0, 0, 0, 7, 0, 0, 0, 1, 0xcc]);
-        assert_eq!(encode_batch_write_frames(&entries).unwrap(), expected);
-    }
-
-    fn all_statuses_body() -> Vec<u8> {
-        serde_json::to_vec(&serde_json::json!({
-            "results": [
-                {"status":"created","object":{"id":"o1","version":1,"change_seq":2,"blob_key":"b1"},"collectionVersion":2},
-                {"status":"replayed","object":{"id":"o-replay","version":1,"change_seq":2,"blob_key":"b-replay"},"collectionVersion":2},
-                {"status":"updated","object":{"id":"o2","version":"3","change_seq":"4","blob_key":"b2"},"collectionVersion":"4"},
-                {"status":"conflict","currentVersion":5,"currentBlobKey":"b3"},
-                {"status":"not_found"},
-                {"status":"too_large"},
-                {"status":"error","error":"database unavailable"}
-            ]
-        }))
-        .unwrap()
-    }
-
-    fn all_statuses_entries() -> Vec<BatchWriteEntry> {
-        vec![
-            BatchWriteEntry {
-                operation: BatchWriteOperation::Create {
-                    object_id: "o1".into(),
-                },
-                ciphertext: vec![1],
-            },
-            BatchWriteEntry {
-                operation: BatchWriteOperation::Create {
-                    object_id: "o-replay".into(),
-                },
-                ciphertext: vec![1],
-            },
-            BatchWriteEntry {
-                operation: BatchWriteOperation::Update {
-                    object_id: "o2".into(),
-                    version: 3,
-                },
-                ciphertext: vec![1],
-            },
-            BatchWriteEntry {
-                operation: BatchWriteOperation::Update {
-                    object_id: "o3".into(),
-                    version: 3,
-                },
-                ciphertext: vec![1],
-            },
-            BatchWriteEntry {
-                operation: BatchWriteOperation::Update {
-                    object_id: "o4".into(),
-                    version: 3,
-                },
-                ciphertext: vec![1],
-            },
-            BatchWriteEntry {
-                operation: BatchWriteOperation::Update {
-                    object_id: "o5".into(),
-                    version: 3,
-                },
-                ciphertext: vec![1],
-            },
-            BatchWriteEntry {
-                operation: BatchWriteOperation::Update {
-                    object_id: "o6".into(),
-                    version: 3,
-                },
-                ciphertext: vec![1],
-            },
-        ]
-    }
-
-    #[test]
-    fn results_map_every_entry_status() {
-        let body = all_statuses_body();
-        let entries = all_statuses_entries();
-        let results = parse_batch_write_results(&body, &entries).unwrap();
-
-        assert!(matches!(
-            &results[0],
-            BatchMutation::Created(write)
-                if write.object.id == "o1"
-                    && write.collection_version == 2
-        ));
-        assert!(matches!(
-            &results[1],
-            BatchMutation::Replayed(write)
-                if write.object.id == "o-replay"
-        ));
-        assert!(matches!(
-            &results[2],
-            BatchMutation::Updated(write)
-                if write.object.id == "o2"
-                    && write.collection_version == 4
-        ));
-        assert!(matches!(
-            &results[3],
-            BatchMutation::Conflict(conflict)
-                if conflict.current_version == 5
-        ));
-        assert!(matches!(results[4], BatchMutation::NotFound));
-        assert!(matches!(results[5], BatchMutation::TooLarge));
-        assert!(matches!(
-            &results[6],
-            BatchMutation::Error(error)
-                if error == "database unavailable"
-        ));
-        assert!(parse_batch_write_results(&body, &entries[..entries.len() - 1]).is_err());
-    }
-
-    #[test]
-    fn upload_batch_results_reject_wrong_ids_and_incompatible_statuses() {
-        let create = BatchWriteEntry {
-            operation: BatchWriteOperation::Create {
-                object_id: "expected".into(),
-            },
-            ciphertext: vec![1],
-        };
-        let wrong_id = serde_json::to_vec(&serde_json::json!({
-            "results": [{
-                "status":"created",
-                "object":{
-                    "id":"other",
-                    "version":1,
-                    "change_seq":1,
-                    "blob_key":"b1"
-                },
-                "collectionVersion":1
-            }]
-        }))
-        .unwrap();
-        assert!(parse_batch_write_results(&wrong_id, std::slice::from_ref(&create)).is_err());
-
-        let update = BatchWriteEntry {
-            operation: BatchWriteOperation::Update {
-                object_id: "expected".into(),
-                version: 2,
-            },
-            ciphertext: vec![1],
-        };
-        let replayed = serde_json::to_vec(&serde_json::json!({
-            "results": [{
-                "status":"replayed",
-                "object":{
-                    "id":"expected",
-                    "version":1,
-                    "change_seq":1,
-                    "blob_key":"b1"
-                },
-                "collectionVersion":1
-            }]
-        }))
-        .unwrap();
-        assert!(parse_batch_write_results(&replayed, &[update]).is_err());
-    }
-}
+mod tests;

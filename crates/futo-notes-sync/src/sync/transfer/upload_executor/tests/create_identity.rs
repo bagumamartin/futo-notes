@@ -31,18 +31,16 @@ async fn create_identity_is_checkpointed_before_a_classic_request() {
         &fail_checkpoint,
     )
     .await;
-    let (summary, next) = match result {
-        Ok(result) => result,
-        Err(_) => panic!("checkpoint failure should remain a reported item failure"),
-    };
+    let failure = result.expect_err("an unpersisted create identity must stop the push");
 
     server.verify().await;
-    assert_eq!(summary.uploaded, 0);
-    assert_eq!(summary.failures.len(), 1);
-    assert_eq!(summary.failures[0].kind, FailureKind::Checkpoint);
-    assert!(next.object_map.is_empty());
-    assert_eq!(next.pending_creates.len(), 1);
-    assert_eq!(next.pending_creates["note.md"].original_name, "note.md");
+    assert!(matches!(failure.kind, SyncErrorKind::Io(_)));
+    assert!(failure.state.object_map.is_empty());
+    assert_eq!(failure.state.pending_creates.len(), 1);
+    assert_eq!(
+        failure.state.pending_creates["note.md"].original_name,
+        "note.md"
+    );
 }
 #[tokio::test]
 async fn restart_reuses_the_persisted_identity_for_classic_create() {

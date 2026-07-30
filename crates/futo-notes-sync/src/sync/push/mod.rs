@@ -11,25 +11,12 @@ use super::{
     CycleFailure, PreWrite, Progress, SaveCheckpoint, SyncErrorKind, SyncProgress, SyncSummary,
 };
 
-mod apply_upload;
-mod create_identity;
 mod delete_local;
-mod local_changes;
+pub(in crate::sync) mod local_changes;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-use super::upload::{UploadCandidate, UploadTarget};
-#[cfg(test)]
-use super::vault::LocalFile;
-#[cfg(test)]
-use super::FailureKind;
-#[cfg(test)]
-use crate::checkpoint::{ObjectState, PendingCreate};
-#[cfg(test)]
-use apply_upload::{apply_candidate, CandidateResult};
-use create_identity::recover_pending_creates;
-pub(super) use create_identity::{create_fresh, Upload};
+use super::transfer::upload_executor::{recover_pending_creates, upload_local_files, UploadFiles};
 use delete_local::delete_missing_objects;
 use local_changes::{detect_local_renames, missing_local_files};
 
@@ -92,18 +79,20 @@ pub(crate) async fn push_with_checkpoint(
         current: 0,
         total: files.len() + missing.len(),
     });
-    apply_upload::upload_local_files(apply_upload::UploadFiles {
-        http: &http,
-        state: &mut next,
-        root,
+    upload_local_files(UploadFiles {
+        context: PushContext {
+            http: &http,
+            state: &mut next,
+            root,
+            summary: &mut summary,
+            pre_write,
+            save_checkpoint,
+        },
         files: &files,
         blocked_pending: &blocked_pending,
         renamed_files: &renamed_files,
-        summary: &mut summary,
-        pre_write,
         progress,
         progress_total: files.len() + missing.len(),
-        save_checkpoint,
     })
     .await
     .map_err(|kind| CycleFailure {

@@ -156,7 +156,7 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   in full and re-fails each cycle (deliberate: a later server-side repair or
   key fix is picked up without new state) — with the ⚠ failure line keeping
   the user informed.
-  → futo-notes-sync `sync/pull.rs` (`cap_cursor`, pull/reconcile)
+  → futo-notes-sync `sync/pull/` (`cap_cursor`, pull/reconcile)
 - **Pull batches small blob downloads; a 1-file sync stays on the classic
   path.** The download stage, used by incremental pull and empty-map reconcile,
   bin-packs pending blobs smallest-first from listing `size_bytes` into
@@ -179,9 +179,11 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   The final checkpoint advances the cursor only after all transfers finish,
   retaining the cursor-cap behavior for per-object failures. Pull progress has
   one owner: it starts at zero and advances once per completed blob.
-  → futo-notes-sync `server/`, `sync/chunking.rs`, `sync/download/`,
-  `sync/pull.rs`; guarded by
+  → futo-notes-sync `server/` (frozen HTTP framing),
+  `sync/transfer/{download_executor,http_transport}/`, `sync/chunking.rs`,
+  and `sync/pull/`; guarded by
   `batch_blob_frames_decode_all_statuses_and_reject_malformed_bodies`,
+  `batch_blob_frames_reject_illegal_status_payload_combinations`,
   `transfer_timeout_scales_with_expected_bytes`,
   `pull_skips_current_objects_before_download`,
   `completed_batch_is_applied_and_checkpointed_before_a_slow_single_finishes`,
@@ -224,11 +226,13 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   `Idempotency-Key`. Exactly-once recovery after an ambiguous classic response
   requires the upgraded server; server-first rollout is therefore required for
   the durable guarantee.
-  → futo-notes-sync `server/`, `sync/{chunking,transfer_retry,upload}.rs`,
-  `sync/push/`;
+  → futo-notes-sync `server/` (frozen HTTP framing),
+  `sync/transfer/{upload_executor,http_transport}/`, `sync/chunking.rs`,
+  `sync/transfer_retry.rs`, and `sync/push/`;
   guarded by `upload_batch_frames_encode_the_frozen_wire_contract`,
   `classic_create_sends_the_batch_identity_and_accepts_legacy_responses`,
-  `upload_batch_results_reject_wrong_ids_and_incompatible_statuses`,
+  `validation_rejects_success_responses_for_the_wrong_object`,
+  `validation_rejects_each_status_incompatible_with_the_operation`,
   `create_identity_is_checkpointed_before_a_classic_request`,
   `pending_create_restart_pushes_before_any_pull`,
   `restart_after_a_lost_create_checkpoint_replays_without_a_new_identity`,
@@ -238,7 +242,10 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   `legacy_server_fallback_accepts_server_generated_create_ids`,
   `two_new_notes_use_one_batch_upload_request`,
   `completed_batch_chunk_is_checkpointed_before_a_later_chunk_finishes`, and
-  `completed_stale_upload_leaves_a_newer_local_edit_dirty`; F-series
+  `completed_stale_upload_leaves_a_newer_local_edit_dirty`;
+  pull cannot overwrite failed or newly edited local bytes, guarded by
+  `failed_mapped_upload_does_not_allow_pull_to_overwrite_the_dirty_path` and
+  `replay_hydration_rechecks_the_local_revision_before_writing`; F-series
   `f_batch_upload_first_push`; server: futo-notes-server
   `src/objects/batch-upload.ts`
 - **The failure signal also fires a toast, on message change.** A toast —
@@ -798,7 +805,7 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   that ignores `Idempotency-Key`, sync remains compatible but an ambiguous
   classic-create response retains the legacy duplicate risk. The visible
   checkpoint failure remains the signal that durable local state is behind. →
-  futo-notes-sync `checkpoint.rs` + `sync/push/` + `sync/pull.rs` + `session/`
+  futo-notes-sync `checkpoint.rs` + `sync/push/` + `sync/pull/` + `session/`
 - **A pure case-only / NFC-vs-NFD rename keeps its requested form.** Renaming
   `note` → `Note` (or a composed↔decomposed accent) on a
   case/normalization-insensitive filesystem (default APFS on macOS/iOS, NTFS)

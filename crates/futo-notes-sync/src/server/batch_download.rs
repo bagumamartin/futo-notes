@@ -57,6 +57,17 @@ pub(super) fn parse_batch_frames(body: &[u8]) -> Result<Vec<BatchBlobEntry>, Str
         debug_assert_eq!(frame_header_end, offset);
         let bytes = body[offset..blob_end].to_vec();
         offset = blob_end;
+        match status {
+            BatchBlobStatus::Ok if bytes.is_empty() => {
+                return Err(format!("ok frame for key {key} has an empty payload"));
+            }
+            BatchBlobStatus::Missing | BatchBlobStatus::Omitted if !bytes.is_empty() => {
+                return Err(format!(
+                    "{status:?} frame for key {key} has an unexpected payload"
+                ));
+            }
+            _ => {}
+        }
         entries.push(BatchBlobEntry { key, status, bytes });
     }
     Ok(entries)
@@ -96,5 +107,12 @@ mod tests {
         assert!(parse_batch_frames(&frame("key", 9, b"")).is_err());
         let invalid_utf8 = [0, 1, 0xff, 1, 0, 0, 0, 0];
         assert!(parse_batch_frames(&invalid_utf8).is_err());
+    }
+
+    #[test]
+    fn batch_blob_frames_reject_illegal_status_payload_combinations() {
+        assert!(parse_batch_frames(&frame("empty-ok", 0, b"")).is_err());
+        assert!(parse_batch_frames(&frame("missing-with-bytes", 1, b"unexpected")).is_err());
+        assert!(parse_batch_frames(&frame("omitted-with-bytes", 2, b"unexpected")).is_err());
     }
 }

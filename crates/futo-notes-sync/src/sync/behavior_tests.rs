@@ -184,6 +184,127 @@ async fn pending_create_restart_pushes_before_any_pull() {
     );
 }
 
+#[tokio::test]
+async fn failed_mapped_upload_does_not_allow_pull_to_overwrite_the_dirty_path() {
+    use futo_notes_core::e2ee;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let root = TempRoot::new();
+    std::fs::write(root.path().join("note.md"), "dirty local edit").unwrap();
+    let server = MockServer::start().await;
+    let remote = e2ee::aes_gcm_encrypt(
+        &[5; 32],
+        &e2ee::pack_note_v2("note.md", "newer remote edit"),
+    )
+    .unwrap();
+    Mock::given(method("PUT"))
+        .and(path(
+            "/api/collections/collection/blob-objects/01890000-0000-7000-8000-00000000f003",
+        ))
+        .and(query_param("version", "2"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/collections/collection/objects"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "objects": [{
+                "id": "01890000-0000-7000-8000-00000000f003",
+                "version": 2,
+                "change_seq": 2,
+                "blob_key": "remote-blob",
+                "updated_at": "2026-07-29T12:00:00Z"
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/blobs/remote-blob"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(remote))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let mut state = connected();
+    state.base_url = server.uri();
+    state.max_version = 1;
+    state.pull_cursor = 1;
+    state.object_map.insert(
+        "note.md".into(),
+        ObjectState {
+            object_id: "01890000-0000-7000-8000-00000000f003".into(),
+            version: 1,
+            blob_key: "base-blob".into(),
+            hash: Some(hash_sha256("base bytes")),
+            mtime_ms: None,
+            size_bytes: Some(10),
+        },
+    );
+
+    let result = cycle_with_checkpoint(
+        &state,
+        root.path(),
+        &|_| {},
+        &|_| {},
+        &checkpoint::save,
+        &crate::journal::SyncRunJournal::disabled(),
+    )
+    .await;
+    let Ok((summary, next)) = result else {
+        panic!("an item failure remains a completed cycle");
+    };
+
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("note.md")).unwrap(),
+        "dirty local edit"
+    );
+    assert_eq!(summary.failures.len(), 1);
+    assert_eq!(summary.failures[0].kind, FailureKind::Upload);
+    assert_eq!(next.pull_cursor, 1);
+}
+
+#[test]
+fn replay_hydration_rechecks_the_local_revision_before_writing() {
+    let root = TempRoot::new();
+    std::fs::write(root.path().join("note.md"), "edit made during replay").unwrap();
+    let object_id = "01890000-0000-7000-8000-00000000f004";
+    let mut state = connected();
+    state.object_map.insert(
+        "note.md".into(),
+        ObjectState {
+            object_id: object_id.into(),
+            version: 0,
+            blob_key: String::new(),
+            hash: Some(hash_sha256("bytes from the original create")),
+            mtime_ms: None,
+            size_bytes: Some(30),
+        },
+    );
+    let remote = remote(object_id, "note.md", "server replay bytes");
+    let mut summary = SyncSummary::default();
+
+    let result = apply_remote(
+        &mut state,
+        root.path(),
+        &remote,
+        &HashMap::new(),
+        false,
+        &no_pre,
+        &mut summary,
+    );
+
+    assert!(result.is_err());
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("note.md")).unwrap(),
+        "edit made during replay"
+    );
+    assert_eq!(summary.downloaded, 0);
+    assert_eq!(state.object_map["note.md"].version, 0);
+}
+
 fn remote(id: &str, name: &str, content: &str) -> RemoteNote {
     RemoteNote {
         object: object(id, 1, false),

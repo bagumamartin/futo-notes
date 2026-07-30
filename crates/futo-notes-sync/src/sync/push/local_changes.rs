@@ -6,7 +6,7 @@ use futo_notes_core::hash::hash_sha256;
 use crate::checkpoint::{ConnectedState, ObjectState, PendingCreate};
 use crate::sync::encrypted_note::encrypt;
 use crate::sync::outcome::note_id;
-use crate::sync::upload::{UploadCandidate, UploadTarget};
+use crate::sync::transfer::{UploadCandidate, UploadTarget};
 use crate::sync::vault::{read_content, LocalFile};
 use crate::sync::vault_fs;
 use crate::sync::{FailureKind, RenamePair, SyncFailure, SyncSummary};
@@ -106,8 +106,8 @@ fn reuse_unchanged_object(
     true
 }
 
-pub(super) fn prepare_upload(
-    mut context: PushContext<'_>,
+pub(in crate::sync) fn prepare_upload(
+    context: &mut PushContext<'_>,
     file: &LocalFile,
     renamed: bool,
 ) -> Option<UploadCandidate> {
@@ -137,7 +137,7 @@ pub(super) fn prepare_upload(
     let hash = hash_sha256(&content);
     if existing
         .as_ref()
-        .is_some_and(|entry| reuse_unchanged_object(&mut context, file, entry, &hash, renamed))
+        .is_some_and(|entry| reuse_unchanged_object(context, file, entry, &hash, renamed))
     {
         return None;
     }

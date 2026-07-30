@@ -8,11 +8,14 @@ use futo_notes_core::image::is_image_filename;
 use futo_notes_core::merge::{three_way_merge, MergeResult};
 
 use crate::checkpoint::ObjectState;
-use crate::server::{timestamp_ms, Conflict, Mutation, Object, Write};
+use crate::server::{timestamp_ms, Conflict, Object, Write};
 
 use super::encrypted_note::{decrypt, encrypt, object_state, state_from_remote, RemoteNote};
 use super::outcome::note_id;
-use super::push::{create_fresh, PushContext, Upload};
+use super::push::PushContext;
+use super::transfer::http_transport::dispatch_one_upload;
+use super::transfer::upload_executor::{create_fresh, Upload};
+use super::transfer::{CandidateResult, UploadCandidate, UploadTarget};
 use super::vault::{conflict_date, local_files, remove_local, write_content, LocalFile};
 use super::vault_fs;
 use super::{decision, FailureKind, RenamePair, SyncErrorKind, SyncFailure, SyncPhase};
@@ -38,9 +41,7 @@ async fn create_from_content(
     reason: &'static str,
 ) -> Result<Option<(String, ObjectState)>, SyncErrorKind> {
     create_fresh(
-        context.http,
-        context.state,
-        context.root,
+        context,
         Upload {
             name,
             content,
@@ -49,8 +50,6 @@ async fn create_from_content(
             mtime,
             reason,
         },
-        context.summary,
-        context.save_checkpoint,
     )
     .await
     .map(|state| state.map(|state| (name.to_owned(), state)))
@@ -211,17 +210,24 @@ async fn persist_clean_merge(
     let Ok(ciphertext) = encrypt(&context.state.vault_key, &target, &merged) else {
         return Ok(MergeAttempt::Failed);
     };
-    match context
-        .http
-        .update_object(
-            &context.state.collection_id,
-            &existing.object_id,
-            conflict.current_version + 1,
-            ciphertext,
-        )
-        .await
-    {
-        Ok(Mutation::Written(write)) if write.object.deleted => Ok(create_from_content(
+    let mut current = existing.clone();
+    current.version = conflict.current_version;
+    let candidate = UploadCandidate {
+        file: LocalFile {
+            name: target.clone(),
+            mtime: file.mtime,
+            size: merged.len() as u64,
+        },
+        target: UploadTarget::Update(current),
+        content: merged.clone(),
+        hash: merged_hash.clone(),
+        ciphertext,
+        local_was_rename: false,
+    };
+    let (_, result) =
+        dispatch_one_upload(context.http, &context.state.collection_id, candidate).await;
+    match result {
+        CandidateResult::Updated(write) if write.object.deleted => Ok(create_from_content(
             context,
             &target,
             &merged,
@@ -233,7 +239,7 @@ async fn persist_clean_merge(
         .await?
         .map(MergeAttempt::Applied)
         .unwrap_or(MergeAttempt::Failed)),
-        Ok(Mutation::Written(write)) => Ok(apply_merged_write(
+        CandidateResult::Updated(write) => Ok(apply_merged_write(
             context,
             file,
             target,
@@ -241,7 +247,7 @@ async fn persist_clean_merge(
             merged_hash,
             write,
         )),
-        Err(error) if error.is(413) => {
+        CandidateResult::TooLarge => {
             context
                 .state
                 .oversize_skip

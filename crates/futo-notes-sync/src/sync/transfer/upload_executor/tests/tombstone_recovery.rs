@@ -51,15 +51,11 @@ async fn tombstone_recreate_persists_its_new_identity_before_create() {
             size_bytes: Some(6),
         },
     );
-    let saves = Arc::new(AtomicUsize::new(0));
-    let observed_saves = Arc::clone(&saves);
-    let fail_recreate_checkpoint = move |_: &Path, _: &ConnectedState| {
-        let call = observed_saves.fetch_add(1, Ordering::Relaxed) + 1;
-        if call == 2 {
-            Err("disk full".into())
-        } else {
-            Ok(())
+    let fail_recreate_checkpoint = |_: &Path, state: &ConnectedState| {
+        if state.pending_creates.contains_key("note.md") {
+            return Err("disk full".into());
         }
+        Ok(())
     };
 
     let result = push_with_checkpoint(
@@ -70,17 +66,18 @@ async fn tombstone_recreate_persists_its_new_identity_before_create() {
         &fail_recreate_checkpoint,
     )
     .await;
-    let (summary, next) = match result {
-        Ok(result) => result,
-        Err(_) => panic!("checkpoint failure should remain a reported item failure"),
+    let failure = match result {
+        Err(failure) => failure,
+        Ok(_) => panic!("an unpersisted create identity must stop the cycle"),
     };
 
     server.verify().await;
-    assert_eq!(summary.uploaded, 0);
-    assert_eq!(summary.failures.len(), 1);
-    assert_eq!(summary.failures[0].kind, FailureKind::Checkpoint);
-    assert_eq!(next.pending_creates.len(), 1);
-    assert_eq!(next.pending_creates["note.md"].original_name, "note.md");
+    assert!(matches!(failure.kind, SyncErrorKind::Io(_)));
+    assert_eq!(failure.state.pending_creates.len(), 1);
+    assert_eq!(
+        failure.state.pending_creates["note.md"].original_name,
+        "note.md"
+    );
 }
 
 #[tokio::test]

@@ -1,15 +1,20 @@
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futo_notes_core::e2ee;
 use wiremock::matchers::{body_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use crate::sync::encrypted_note::RemoteNote;
+use crate::sync::{SyncFailure, SyncProgress};
+
 use super::*;
 
 const KEY: [u8; 32] = [7; 32];
 
-fn no_progress(_: super::super::SyncProgress) {}
+fn no_progress(_: SyncProgress) {}
 
 fn object(id: &str, key: &str, size: u64) -> Object {
     Object {
@@ -187,14 +192,4 @@ fn multi_chunk_download_reports_each_completed_blob() {
     assert!(events
         .iter()
         .all(|event| event.phase == "pulling" && event.total == 102));
-}
-
-#[test]
-fn omitted_entries_retry_three_times_before_degrading() {
-    let mut retries = 0;
-    assert!(claim_omitted_retry(&mut retries));
-    assert!(claim_omitted_retry(&mut retries));
-    assert!(claim_omitted_retry(&mut retries));
-    assert!(!claim_omitted_retry(&mut retries));
-    assert_eq!(retries, 3);
 }
