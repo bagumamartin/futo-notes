@@ -560,9 +560,12 @@ EditorWebView.swift, EditorWebView.kt
   never by document size: live-preview decorations scan only
   `view.visibleRanges` and markdown parsing is forced only to
   `viewport.to + 5000` chars. Typing dispatch stays within one 60fps frame
-  (median ≤ 16.7 ms) in multi-thousand-line notes; guarded by
-  `tests/typing-perf.spec.ts` (E2E suite; asserts per-keystroke dispatch stays
-  far below the cost of an O(document) scan in a ~32k-block note). Reaching a
+  (median ≤ 16.7 ms, measured in the desktop app, 2026-07) in
+  multi-thousand-line notes. `tests/typing-perf.spec.ts` (E2E suite) guards
+  the regression class, not that number: it asserts the median hook-driven
+  keystroke in a ~32k-block note stays ≤ 60 ms — a bound sized to fail an
+  O(document) decoration scan (~700 ms measured), with the measurement
+  including the test hook's full-document read-back. Reaching a
   not-yet-parsed region (e.g. jumping straight to the end of a large note)
   parses the intervening document incrementally in ≤ 200 ms slices — amortized
   once per region, decorations may arrive a beat late; steady-state scrolling
@@ -582,6 +585,16 @@ EditorWebView.swift, EditorWebView.kt
   > (VS Code-style bounded tokenization). Repro: open a note that is one giant
   > contiguous block (e.g. a 3000-line blockquote with no blank lines) in
   > `just tauri-dev` and type.
+
+  > **Gap:** one O(document) component remains outside the viewport bounding:
+  > `interactiveTableEditor`'s facet-direct StateField rebuilds by iterating
+  > the entire syntax tree on every `docChanged` transaction, even in notes
+  > with no tables. Measured 2026-07-30: ~2-4 ms inside an ~11 ms keystroke at
+  > 32k blocks (fully parsed tree), so it stays within one frame at realistic
+  > sizes and under `tests/typing-perf.spec.ts`'s budget — but it grows with
+  > document size. Candidate fix: incremental region rebuild (re-scan only the
+  > changed range and splice), which falls out naturally if image/HR block
+  > widgets move to a facet-direct field. → table/interactiveTableEditor.ts
 
 ## Saving & rename
 
