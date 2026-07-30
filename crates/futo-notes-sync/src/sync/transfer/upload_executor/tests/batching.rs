@@ -153,7 +153,7 @@ async fn completed_stale_upload_leaves_a_newer_local_edit_dirty() {
             size: 10,
         },
         target: UploadTarget::Create(PendingCreate {
-            object_id: "01890000-0000-7000-8000-00000000c001".into(),
+            mutation_id: "01890000-0000-7000-8000-00000000c001".into(),
             original_name: "note.md".into(),
             hash: uploaded_hash.clone(),
             size_bytes: 10,
@@ -248,7 +248,7 @@ async fn edit_during_replay_successor_remains_dirty_for_the_next_push() {
         .await;
     let old_hash = hash_sha256("old content");
     let pending = PendingCreate {
-        object_id: object_id.into(),
+        mutation_id: object_id.into(),
         original_name: "before-rename.md".into(),
         hash: hash_sha256("original create"),
         size_bytes: 15,

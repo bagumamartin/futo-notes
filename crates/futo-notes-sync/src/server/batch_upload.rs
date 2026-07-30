@@ -3,7 +3,7 @@ use serde::Deserialize;
 use super::{number, Conflict, HttpError, Object, Write};
 
 pub(crate) enum BatchWriteOperation {
-    Create { object_id: String },
+    Create { mutation_id: String },
     Update { object_id: String, version: u64 },
 }
 
@@ -37,8 +37,8 @@ pub(crate) enum BatchMutation {
 pub(super) fn encode_batch_write_frames(entries: &[BatchWriteEntry]) -> Result<Vec<u8>, HttpError> {
     let mut body = Vec::new();
     for entry in entries {
-        let (operation, object_id, version) = match &entry.operation {
-            BatchWriteOperation::Create { object_id } => (0, object_id.as_str(), 0),
+        let (operation, identifier, version) = match &entry.operation {
+            BatchWriteOperation::Create { mutation_id } => (0, mutation_id.as_str(), 0),
             BatchWriteOperation::Update { object_id, version } => {
                 if *version == 0 {
                     return Err(HttpError {
@@ -49,9 +49,9 @@ pub(super) fn encode_batch_write_frames(entries: &[BatchWriteEntry]) -> Result<V
                 (1, object_id.as_str(), *version)
             }
         };
-        let object_id_len = u16::try_from(object_id.len()).map_err(|_| HttpError {
+        let identifier_len = u16::try_from(identifier.len()).map_err(|_| HttpError {
             status: None,
-            message: "batch object id exceeds u16 framing".into(),
+            message: "batch identifier exceeds u16 framing".into(),
         })?;
         let ciphertext_len = u32::try_from(entry.ciphertext.len()).map_err(|_| HttpError {
             status: None,
@@ -68,8 +68,8 @@ pub(super) fn encode_batch_write_frames(entries: &[BatchWriteEntry]) -> Result<V
             message: "batch update version exceeds u32 framing".into(),
         })?;
         body.push(operation);
-        body.extend_from_slice(&object_id_len.to_be_bytes());
-        body.extend_from_slice(object_id.as_bytes());
+        body.extend_from_slice(&identifier_len.to_be_bytes());
+        body.extend_from_slice(identifier.as_bytes());
         body.extend_from_slice(&version.to_be_bytes());
         body.extend_from_slice(&ciphertext_len.to_be_bytes());
         body.extend_from_slice(&entry.ciphertext);
@@ -201,25 +201,24 @@ fn validate_batch_write_result(
     entry: &BatchWriteEntry,
 ) -> Result<(), HttpError> {
     match &entry.operation {
-        BatchWriteOperation::Create { object_id } => {
-            validate_create_result(index, object_id, result)
-        }
+        BatchWriteOperation::Create { .. } => validate_create_result(index, result),
         BatchWriteOperation::Update { object_id, .. } => {
             validate_update_result(index, object_id, result)
         }
     }
 }
 
-fn validate_create_result(
-    index: usize,
-    expected_object_id: &str,
-    result: &BatchWriteResultBody,
-) -> Result<(), HttpError> {
+fn validate_create_result(index: usize, result: &BatchWriteResultBody) -> Result<(), HttpError> {
     match result {
         BatchWriteResultBody::Created { object, .. }
-        | BatchWriteResultBody::Replayed { object, .. } => {
-            validate_response_object_id(index, expected_object_id, object)
+        | BatchWriteResultBody::Replayed { object, .. }
+            if !object.id.is_empty() =>
+        {
+            Ok(())
         }
+        BatchWriteResultBody::Created { .. } | BatchWriteResultBody::Replayed { .. } => Err(
+            invalid_batch_result(index, "create returned an empty object id".into()),
+        ),
         BatchWriteResultBody::TooLarge | BatchWriteResultBody::Error { .. } => Ok(()),
         _ => Err(incompatible_status(index, "create", result)),
     }

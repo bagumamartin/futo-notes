@@ -121,7 +121,7 @@ async fn batch_endpoint_404s_are_preserved_for_transfer_fallback() {
             "collection",
             &[BatchWriteEntry {
                 operation: BatchWriteOperation::Create {
-                    object_id: "01890000-0000-7000-8000-00000000a002".into(),
+                    mutation_id: "01890000-0000-7000-8000-00000000a002".into(),
                 },
                 ciphertext: vec![1],
             }],
@@ -132,12 +132,12 @@ async fn batch_endpoint_404s_are_preserved_for_transfer_fallback() {
 }
 
 #[tokio::test]
-async fn classic_create_sends_the_batch_identity_and_accepts_legacy_responses() {
+async fn classic_create_sends_the_mutation_id_and_accepts_server_generated_object_ids() {
     let server = MockServer::start().await;
-    let object_id = "01890000-0000-7000-8000-00000000a003";
+    let mutation_id = "01890000-0000-7000-8000-00000000a003";
     Mock::given(method("POST"))
         .and(path("/api/collections/collection/blob-objects"))
-        .and(header("idempotency-key", object_id))
+        .and(header("mutation-id", mutation_id))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
             "object": {
                 "id": "legacy-server-id",
@@ -152,7 +152,7 @@ async fn classic_create_sends_the_batch_identity_and_accepts_legacy_responses() 
         .await;
 
     let result = batch_http(&server)
-        .create_object("collection", object_id, vec![1, 2, 3])
+        .create_object("collection", mutation_id, vec![1, 2, 3])
         .await
         .unwrap();
 

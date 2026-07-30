@@ -8,7 +8,7 @@ async fn replayed_create_with_newer_local_bytes_is_followed_by_an_update() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/collections/collection/blob-objects"))
-        .and(header("idempotency-key", object_id))
+        .and(header("mutation-id", object_id))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
             "object": {
                 "id": object_id,
@@ -44,7 +44,7 @@ async fn replayed_create_with_newer_local_bytes_is_followed_by_an_update() {
     state.pending_creates.insert(
         "note.md".into(),
         PendingCreate {
-            object_id: object_id.into(),
+            mutation_id: object_id.into(),
             original_name: "note.md".into(),
             hash: hash_sha256("original bytes"),
             size_bytes: 14,
@@ -71,7 +71,7 @@ async fn unchanged_replayed_create_stays_stale_until_pull_hydrates_it() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/collections/collection/blob-objects"))
-        .and(header("idempotency-key", object_id))
+        .and(header("mutation-id", object_id))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
             "object": {
                 "id": object_id,
@@ -90,7 +90,7 @@ async fn unchanged_replayed_create_stays_stale_until_pull_hydrates_it() {
     state.pending_creates.insert(
         "note.md".into(),
         PendingCreate {
-            object_id: object_id.into(),
+            mutation_id: object_id.into(),
             original_name: "note.md".into(),
             hash: hash_sha256("original bytes"),
             size_bytes: 14,
@@ -141,7 +141,7 @@ async fn failed_successor_update_after_replay_stops_before_pull() {
     state.pending_creates.insert(
         "note.md".into(),
         PendingCreate {
-            object_id: object_id.into(),
+            mutation_id: object_id.into(),
             original_name: "note.md".into(),
             hash: hash_sha256("original bytes"),
             size_bytes: 14,
@@ -162,7 +162,7 @@ async fn failed_successor_update_after_replay_stops_before_pull() {
         Ok(_) => panic!("unsafe replay successor failure must stop the push-first cycle"),
     };
     assert_eq!(
-        failure.state.pending_creates["note.md"].object_id,
+        failure.state.pending_creates["note.md"].mutation_id,
         object_id
     );
     assert!(failure.state.object_map.is_empty());

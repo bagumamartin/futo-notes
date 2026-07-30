@@ -160,7 +160,7 @@ pub(in crate::sync) fn prepare_upload(
                 .pending_creates
                 .entry(file.name.clone())
                 .or_insert_with(|| PendingCreate {
-                    object_id: uuid::Uuid::now_v7().to_string(),
+                    mutation_id: uuid::Uuid::now_v7().to_string(),
                     original_name: file.name.clone(),
                     hash: hash.clone(),
                     size_bytes: file.size,

@@ -40,7 +40,18 @@ async fn recover_missing_pending_create(
     pending: PendingCreate,
     summary: &mut SyncSummary,
 ) {
-    match http.object(&state.collection_id, &pending.object_id).await {
+    let recovered = match http
+        .create_mutation(&state.collection_id, &pending.mutation_id)
+        .await
+    {
+        Ok(created) => Ok(created.write.object),
+        Err(error) if error.is(404) => {
+            http.object(&state.collection_id, &pending.mutation_id)
+                .await
+        }
+        Err(error) => Err(error),
+    };
+    match recovered {
         Ok(object) if object.deleted => {
             state.pending_creates.remove(&name);
         }
@@ -85,7 +96,7 @@ pub(in crate::sync) async fn recover_pending_creates(
         .collect();
     state
         .pending_creates
-        .retain(|_, pending| !settled_ids.contains(pending.object_id.as_str()));
+        .retain(|_, pending| !settled_ids.contains(pending.mutation_id.as_str()));
 
     let local_names: HashSet<_> = files.iter().map(|file| file.name.as_str()).collect();
     let pending = state

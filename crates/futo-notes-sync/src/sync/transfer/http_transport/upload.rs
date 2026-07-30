@@ -178,11 +178,11 @@ pub(in crate::sync) async fn dispatch_one_upload(
 
 impl UploadCandidate {
     fn batch_frame_size(&self) -> u64 {
-        let object_id = match &self.target {
-            UploadTarget::Create(pending) => &pending.object_id,
+        let identifier = match &self.target {
+            UploadTarget::Create(pending) => &pending.mutation_id,
             UploadTarget::Update(existing) => &existing.object_id,
         };
-        batch_write_frame_size(object_id, self.ciphertext.len()).unwrap_or(u64::MAX)
+        batch_write_frame_size(identifier, self.ciphertext.len()).unwrap_or(u64::MAX)
     }
 }
 
@@ -255,7 +255,7 @@ async fn execute_classic_upload(
             normalize_create(
                 http,
                 collection,
-                &pending.object_id,
+                &pending.mutation_id,
                 candidate.ciphertext.clone(),
             )
             .await
@@ -266,10 +266,13 @@ async fn execute_classic_upload(
 async fn normalize_create(
     http: &Http,
     collection: &str,
-    object_id: &str,
+    mutation_id: &str,
     ciphertext: Vec<u8>,
 ) -> CandidateResult {
-    match http.create_object(collection, object_id, ciphertext).await {
+    match http
+        .create_object(collection, mutation_id, ciphertext)
+        .await
+    {
         Ok(created) if created.replayed => CandidateResult::Replayed(created.write),
         Ok(created) => CandidateResult::Created(created.write),
         Err(error) if error.is(413) => CandidateResult::TooLarge,

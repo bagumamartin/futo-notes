@@ -18,7 +18,7 @@ fn wire_entry(candidate: &UploadCandidate) -> BatchWriteEntry {
             version: existing.version + 1,
         },
         UploadTarget::Create(pending) => BatchWriteOperation::Create {
-            object_id: pending.object_id.clone(),
+            mutation_id: pending.mutation_id.clone(),
         },
     };
     BatchWriteEntry {

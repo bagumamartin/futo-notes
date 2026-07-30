@@ -632,12 +632,12 @@ async fn f_batch_create_replays_through_classic_fallback() {
     let token = dev_login(&server).await;
     delete_all_collections_raw(&server, &token).await;
     let collection = create_collection_raw(&server, &token).await;
-    let object_id = uuid::Uuid::now_v7().to_string();
+    let mutation_id = uuid::Uuid::now_v7().to_string();
     let ciphertext = b"first opaque ciphertext";
     let mut frame = Vec::new();
     frame.push(0);
-    frame.extend_from_slice(&(object_id.len() as u16).to_be_bytes());
-    frame.extend_from_slice(object_id.as_bytes());
+    frame.extend_from_slice(&(mutation_id.len() as u16).to_be_bytes());
+    frame.extend_from_slice(mutation_id.as_bytes());
     frame.extend_from_slice(&0_u32.to_be_bytes());
     frame.extend_from_slice(&(ciphertext.len() as u32).to_be_bytes());
     frame.extend_from_slice(ciphertext);
@@ -663,7 +663,7 @@ async fn f_batch_create_replays_through_classic_fallback() {
         ))
         .bearer_auth(&token)
         .header("content-type", "application/octet-stream")
-        .header("idempotency-key", &object_id)
+        .header("mutation-id", &mutation_id)
         .body("different retry bytes")
         .send()
         .await
@@ -671,7 +671,10 @@ async fn f_batch_create_replays_through_classic_fallback() {
     assert_eq!(classic.status(), 201);
     let classic_body: serde_json::Value = classic.json().await.expect("classic response");
     assert_eq!(classic_body["replayed"], true);
-    assert_eq!(classic_body["object"]["id"], object_id);
+    let object_id = classic_body["object"]["id"]
+        .as_str()
+        .expect("server object id")
+        .to_owned();
 
     let listed = http
         .get(format!(

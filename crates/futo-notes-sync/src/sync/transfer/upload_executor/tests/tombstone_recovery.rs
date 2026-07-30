@@ -106,7 +106,7 @@ async fn failed_tombstone_replay_successor_stops_before_pull() {
         .await;
     Mock::given(method("POST"))
         .and(path("/api/collections/collection/blob-objects"))
-        .and(header("idempotency-key", replayed_id))
+        .and(header("mutation-id", replayed_id))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "object": {
                 "id": replayed_id,
@@ -146,7 +146,7 @@ async fn failed_tombstone_replay_successor_stops_before_pull() {
     state.pending_creates.insert(
         "note.md".into(),
         PendingCreate {
-            object_id: replayed_id.into(),
+            mutation_id: replayed_id.into(),
             original_name: "note.md".into(),
             hash: hash_sha256("older local bytes"),
             size_bytes: 17,
@@ -168,7 +168,7 @@ async fn failed_tombstone_replay_successor_stops_before_pull() {
 
     server.verify().await;
     assert_eq!(
-        failure.state.pending_creates["note.md"].object_id,
+        failure.state.pending_creates["note.md"].mutation_id,
         replayed_id
     );
     assert_eq!(
@@ -203,7 +203,7 @@ async fn restart_replaces_a_replayed_tombstone_identity_before_pull() {
         .await;
     Mock::given(method("POST"))
         .and(path("/api/collections/collection/blob-objects"))
-        .and(header("idempotency-key", replayed_id))
+        .and(header("mutation-id", replayed_id))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
             "object": {
                 "id": replayed_id,
@@ -237,7 +237,7 @@ async fn restart_replaces_a_replayed_tombstone_identity_before_pull() {
     state.pending_creates.insert(
         "note.md".into(),
         PendingCreate {
-            object_id: replayed_id.into(),
+            mutation_id: replayed_id.into(),
             original_name: "note.md".into(),
             hash: current_hash,
             size_bytes: file.size,
@@ -255,10 +255,10 @@ async fn restart_replaces_a_replayed_tombstone_identity_before_pull() {
     .expect_err("a replayed tombstone must stop the push-first cycle");
 
     server.verify().await;
-    let replacement = &failure.state.pending_creates["note.md"].object_id;
+    let replacement = &failure.state.pending_creates["note.md"].mutation_id;
     assert_ne!(replacement, replayed_id);
     assert_eq!(
-        checkpoint::load(root.path(), "collection").pending_creates["note.md"].object_id,
+        checkpoint::load(root.path(), "collection").pending_creates["note.md"].mutation_id,
         *replacement
     );
     assert_eq!(

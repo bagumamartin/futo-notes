@@ -6,7 +6,7 @@ fn upload_batch_frames_encode_the_frozen_wire_contract() {
     let entries = vec![
         BatchWriteEntry {
             operation: BatchWriteOperation::Create {
-                object_id: create_id.into(),
+                mutation_id: create_id.into(),
             },
             ciphertext: vec![0xaa, 0xbb],
         },
@@ -27,11 +27,11 @@ fn upload_batch_frames_encode_the_frozen_wire_contract() {
         entries
             .iter()
             .map(|entry| {
-                let object_id = match &entry.operation {
-                    BatchWriteOperation::Create { object_id }
-                    | BatchWriteOperation::Update { object_id, .. } => object_id,
+                let identifier = match &entry.operation {
+                    BatchWriteOperation::Create { mutation_id } => mutation_id,
+                    BatchWriteOperation::Update { object_id, .. } => object_id,
                 };
-                batch_write_frame_size(object_id, entry.ciphertext.len()).unwrap()
+                batch_write_frame_size(identifier, entry.ciphertext.len()).unwrap()
             })
             .sum::<u64>(),
         expected.len() as u64
@@ -57,13 +57,13 @@ fn all_statuses_entries() -> Vec<BatchWriteEntry> {
     vec![
         BatchWriteEntry {
             operation: BatchWriteOperation::Create {
-                object_id: "o1".into(),
+                mutation_id: "create-mutation".into(),
             },
             ciphertext: vec![1],
         },
         BatchWriteEntry {
             operation: BatchWriteOperation::Create {
-                object_id: "o-replay".into(),
+                mutation_id: "replay-mutation".into(),
             },
             ciphertext: vec![1],
         },
@@ -186,7 +186,7 @@ fn updated(id: &str) -> BatchWriteResultBody {
 #[test]
 fn validation_accepts_each_status_allowed_for_the_operation() {
     let create = entry(BatchWriteOperation::Create {
-        object_id: "expected".into(),
+        mutation_id: "mutation".into(),
     });
     for result in [
         created("expected"),
@@ -222,7 +222,7 @@ fn validation_accepts_each_status_allowed_for_the_operation() {
 #[test]
 fn validation_rejects_each_status_incompatible_with_the_operation() {
     let create = entry(BatchWriteOperation::Create {
-        object_id: "expected".into(),
+        mutation_id: "mutation".into(),
     });
     for result in [
         updated("expected"),
@@ -245,20 +245,16 @@ fn validation_rejects_each_status_incompatible_with_the_operation() {
 }
 
 #[test]
-fn validation_rejects_success_responses_for_the_wrong_object() {
+fn validation_accepts_server_generated_create_ids_but_rejects_wrong_update_ids() {
     let create = entry(BatchWriteOperation::Create {
-        object_id: "expected".into(),
+        mutation_id: "mutation".into(),
     });
     let update = entry(BatchWriteOperation::Update {
         object_id: "expected".into(),
         version: 2,
     });
 
-    let create_error = validate_batch_write_result(3, &created("other"), &create).unwrap_err();
-    assert_eq!(
-        create_error.message,
-        "batch upload result 3: expected object expected, got other"
-    );
+    assert!(validate_batch_write_result(3, &created("server-generated"), &create).is_ok());
     let update_error = validate_batch_write_result(4, &updated("other"), &update).unwrap_err();
     assert_eq!(
         update_error.message,
@@ -270,7 +266,7 @@ fn validation_rejects_success_responses_for_the_wrong_object() {
 fn parsing_rejects_an_incompatible_status() {
     let create = BatchWriteEntry {
         operation: BatchWriteOperation::Create {
-            object_id: "expected".into(),
+            mutation_id: "mutation".into(),
         },
         ciphertext: vec![1],
     };

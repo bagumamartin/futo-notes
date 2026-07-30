@@ -12,7 +12,7 @@ fn rename_detection_does_not_claim_a_pending_create_file() {
     state.pending_creates.insert(
         "dir-b/note.md".into(),
         PendingCreate {
-            object_id: "01890000-0000-7000-8000-00000000e009".into(),
+            mutation_id: "01890000-0000-7000-8000-00000000e009".into(),
             original_name: "dir-b/note.md".into(),
             hash: hash_sha256("same bytes"),
             size_bytes: 10,

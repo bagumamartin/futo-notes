@@ -204,34 +204,36 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   write is recorded with a dirty local map entry so the newer edit uploads on
   the next cycle instead of being marked synced. Batch success responses are
   accepted only when each status is compatible with its request and each
-  returned object ID matches the corresponding create/update, preventing a
-  reordered or malformed response from corrupting the map. Every
-  create has one client-generated UUID stored in `.e2ee-state.json` before any
+  returned update object ID matches its request, preventing a reordered or
+  malformed response from corrupting the map. Creates adopt the server-generated
+  object ID returned for their Mutation ID. Every create has one client-generated
+  Mutation ID stored in `.e2ee-state.json` before any
   batch or classic request can leave. Batch retries, classic fallback, direct
-  tombstone re-creates, and application-restart retries reuse that UUID until
+  tombstone re-creates, and application-restart retries reuse that Mutation ID until
   the successful object mapping is durably settled. `created`, `replayed`, and
-  `updated` remain distinct through the HTTP adapter: a replay proves the UUID
+  `updated` remain distinct through the HTTP adapter: a replay proves the mutation
   exists but does not prove that newer retry bytes landed. An unchanged replay
   is left deliberately stale for pull hydration; newer local bytes are sent as
   a version-guarded successor update, and a failed successor stops the
   push-first cycle before pull can overwrite it. Restart recovery rebinds a
   pending create only to one same-basename/same-hash file, blocks ambiguous
   matches, excludes pending-create files from ordinary rename inference, and
-  reconciles a locally deleted pending create through its UUID. A pending-only
+  reconciles a locally deleted pending create through the server's retained
+  create-mutation outcome, with a legacy object-ID lookup fallback. A pending-only
   restart skips bootstrap pull so recovery and its successor update run first.
   The pending field is additive: old checkpoints load with an empty map and
   older clients ignore it. New clients remain functional with older servers:
   a missing batch route falls back to classic, a missing `replayed` field means
-  `false`, and the server-returned object ID wins when an old server ignores
-  `Idempotency-Key`. Exactly-once recovery after an ambiguous classic response
+  `false`, and the server-returned object ID always wins. An older server ignores
+  `Mutation-Id`, so exactly-once recovery after an ambiguous classic response
   requires the upgraded server; server-first rollout is therefore required for
   the durable guarantee.
   → futo-notes-sync `server/` (frozen HTTP framing),
   `sync/transfer/{upload_executor,http_transport}/`, `sync/chunking.rs`,
   `sync/transfer_retry.rs`, and `sync/push/`;
   guarded by `upload_batch_frames_encode_the_frozen_wire_contract`,
-  `classic_create_sends_the_batch_identity_and_accepts_legacy_responses`,
-  `validation_rejects_success_responses_for_the_wrong_object`,
+  `classic_create_sends_the_mutation_id_and_accepts_server_generated_object_ids`,
+  `validation_accepts_server_generated_create_ids_but_rejects_wrong_update_ids`,
   `validation_rejects_each_status_incompatible_with_the_operation`,
   `create_identity_is_checkpointed_before_a_classic_request`,
   `pending_create_restart_pushes_before_any_pull`,
@@ -799,10 +801,11 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   `uploaded_state_survives_a_later_fatal_delete_conflict`.
   If the process exits before a later checkpoint save succeeds, disk may still
   contain the older map/cursors. Creates are now safe across that window: their
-  UUID was checkpointed before dispatch, so restart replays the same server
-  identity and never mints another upgraded-server object. Updates and deletes
+  Mutation ID was checkpointed before dispatch, so restart replays the same
+  retained server outcome and never mints another upgraded-server object.
+  Updates and deletes
   retain their existing version-guarded retry behavior. Against a legacy server
-  that ignores `Idempotency-Key`, sync remains compatible but an ambiguous
+  that ignores `Mutation-Id`, sync remains compatible but an ambiguous
   classic-create response retains the legacy duplicate risk. The visible
   checkpoint failure remains the signal that durable local state is behind. →
   futo-notes-sync `checkpoint.rs` + `sync/push/` + `sync/pull/` + `session/`

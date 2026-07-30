@@ -62,15 +62,15 @@ async fn restart_reuses_the_persisted_identity_for_classic_create() {
     assert_eq!(first_summary.uploaded, 0);
     assert_eq!(first_state.pending_creates.len(), 1);
     let persisted = checkpoint::load(root.path(), "collection");
-    let object_id = persisted.pending_creates["note.md"].object_id.clone();
+    let mutation_id = persisted.pending_creates["note.md"].mutation_id.clone();
 
     let succeeding_server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/collections/collection/blob-objects"))
-        .and(header("idempotency-key", object_id.as_str()))
+        .and(header("mutation-id", mutation_id.as_str()))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
             "object": {
-                "id": object_id,
+                "id": "server-object",
                 "version": 1,
                 "change_seq": 1,
                 "blob_key": "blob"
@@ -89,7 +89,7 @@ async fn restart_reuses_the_persisted_identity_for_classic_create() {
 
     assert_eq!(second_summary.uploaded, 1);
     assert!(settled.pending_creates.is_empty());
-    assert_eq!(settled.object_map["note.md"].object_id, object_id);
+    assert_eq!(settled.object_map["note.md"].object_id, "server-object");
 }
 
 #[tokio::test]
@@ -100,14 +100,14 @@ async fn restart_after_a_lost_create_checkpoint_replays_without_a_new_identity()
     Mock::given(method("POST"))
         .and(path("/api/collections/collection/blob-objects"))
         .respond_with(|request: &Request| {
-            let object_id = request
+            let mutation_id = request
                 .headers
-                .get("idempotency-key")
+                .get("mutation-id")
                 .and_then(|value| value.to_str().ok())
-                .expect("idempotency key");
+                .expect("mutation id");
             ResponseTemplate::new(201).set_body_json(serde_json::json!({
                 "object": {
-                    "id": object_id,
+                    "id": format!("server-{mutation_id}"),
                     "version": 1,
                     "change_seq": 1,
                     "blob_key": "blob"
@@ -146,15 +146,15 @@ async fn restart_after_a_lost_create_checkpoint_replays_without_a_new_identity()
     assert!(first_state.pending_creates.is_empty());
     let disk = checkpoint::load(root.path(), "collection");
     assert!(disk.object_map.is_empty());
-    let object_id = disk.pending_creates["note.md"].object_id.clone();
+    let mutation_id = disk.pending_creates["note.md"].mutation_id.clone();
 
     let replay_server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/collections/collection/blob-objects"))
-        .and(header("idempotency-key", object_id.as_str()))
+        .and(header("mutation-id", mutation_id.as_str()))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
             "object": {
-                "id": object_id,
+                "id": "server-object",
                 "version": 1,
                 "change_seq": 1,
                 "blob_key": "blob"
@@ -175,7 +175,7 @@ async fn restart_after_a_lost_create_checkpoint_replays_without_a_new_identity()
 
     assert_eq!(replay_summary.uploaded, 1);
     assert!(replayed.pending_creates.is_empty());
-    assert_eq!(replayed.object_map["note.md"].object_id, object_id);
+    assert_eq!(replayed.object_map["note.md"].object_id, "server-object");
 }
 
 #[tokio::test]
@@ -196,7 +196,7 @@ async fn batch_404_classic_fallback_keeps_each_create_identity() {
     ] {
         Mock::given(method("POST"))
             .and(path("/api/collections/collection/blob-objects"))
-            .and(header("idempotency-key", object_id))
+            .and(header("mutation-id", object_id))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                 "object": {
                     "id": object_id,
@@ -220,7 +220,7 @@ async fn batch_404_classic_fallback_keeps_each_create_identity() {
         state.pending_creates.insert(
             name.into(),
             PendingCreate {
-                object_id: object_id.into(),
+                mutation_id: object_id.into(),
                 original_name: name.into(),
                 hash: hash_sha256(&content),
                 size_bytes: content.len() as u64,
@@ -262,7 +262,7 @@ async fn legacy_server_fallback_accepts_server_generated_create_ids() {
     ] {
         Mock::given(method("POST"))
             .and(path("/api/collections/collection/blob-objects"))
-            .and(header("idempotency-key", pending_id))
+            .and(header("mutation-id", pending_id))
             .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
                 "object": {
                     "id": returned_id,
@@ -286,7 +286,7 @@ async fn legacy_server_fallback_accepts_server_generated_create_ids() {
         state.pending_creates.insert(
             name.into(),
             PendingCreate {
-                object_id: pending_id.into(),
+                mutation_id: pending_id.into(),
                 original_name: name.into(),
                 hash: hash_sha256(&content),
                 size_bytes: content.len() as u64,

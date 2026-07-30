@@ -450,7 +450,7 @@ impl Http {
     pub async fn create_object(
         &self,
         collection: &str,
-        object_id: &str,
+        mutation_id: &str,
         ciphertext: Vec<u8>,
     ) -> Result<CreateWrite, HttpError> {
         let timeout = transfer_timeout(ciphertext.len() as u64);
@@ -460,7 +460,7 @@ impl Http {
                 &format!("/api/collections/{collection}/blob-objects"),
             )
             .header("content-type", "application/octet-stream")
-            .header("idempotency-key", object_id)
+            .header("mutation-id", mutation_id)
             .timeout(timeout)
             .body(ciphertext)
             .send()
@@ -479,6 +479,23 @@ impl Http {
                 status: None,
                 message: error.to_string(),
             })?;
+        let replayed = body.replayed;
+        Ok(CreateWrite {
+            write: body.into(),
+            replayed,
+        })
+    }
+
+    pub async fn create_mutation(
+        &self,
+        collection: &str,
+        mutation_id: &str,
+    ) -> Result<CreateWrite, HttpError> {
+        let body = Self::json::<WriteBody>(self.request(
+            Method::GET,
+            &format!("/api/collections/{collection}/create-mutations/{mutation_id}"),
+        ))
+        .await?;
         let replayed = body.replayed;
         Ok(CreateWrite {
             write: body.into(),

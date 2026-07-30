@@ -89,7 +89,7 @@ fn pending_create_state_skips_bootstrap_pull() {
     state.pending_creates.insert(
         "note.md".into(),
         crate::checkpoint::PendingCreate {
-            object_id: "01890000-0000-7000-8000-00000000f001".into(),
+            mutation_id: "01890000-0000-7000-8000-00000000f001".into(),
             original_name: "note.md".into(),
             hash: hash_sha256("local edit"),
             size_bytes: 10,
@@ -105,11 +105,12 @@ async fn pending_create_restart_pushes_before_any_pull() {
 
     let root = TempRoot::new();
     std::fs::write(root.path().join("note.md"), "newer local bytes").unwrap();
-    let object_id = "01890000-0000-7000-8000-00000000f002";
+    let mutation_id = "01890000-0000-7000-8000-00000000f002";
+    let object_id = "01890000-0000-7000-8000-00000000f102";
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/collections/collection/blob-objects"))
-        .and(header("idempotency-key", object_id))
+        .and(header("mutation-id", mutation_id))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "object": {
                 "id": object_id,
@@ -151,7 +152,7 @@ async fn pending_create_restart_pushes_before_any_pull() {
     state.pending_creates.insert(
         "note.md".into(),
         crate::checkpoint::PendingCreate {
-            object_id: object_id.into(),
+            mutation_id: mutation_id.into(),
             original_name: "note.md".into(),
             hash: hash_sha256("older local bytes"),
             size_bytes: 17,

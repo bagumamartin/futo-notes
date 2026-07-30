@@ -25,7 +25,7 @@ fn candidate_with_ciphertext(order: usize, ciphertext_len: usize) -> UploadCandi
             size: 4,
         },
         target: UploadTarget::Create(PendingCreate {
-            object_id: format!("01890000-0000-7000-8000-{order:012x}"),
+            mutation_id: format!("01890000-0000-7000-8000-{order:012x}"),
             original_name: format!("note-{order}.md"),
             hash: "hash".into(),
             size_bytes: 4,

@@ -5,14 +5,14 @@ async fn restart_rebinds_a_uniquely_renamed_pending_create() {
     let root = TempRoot::new();
     std::fs::create_dir(root.path().join("new")).unwrap();
     std::fs::write(root.path().join("new/note.md"), "original bytes").unwrap();
-    let object_id = "01890000-0000-7000-8000-00000000e004";
+    let mutation_id = "01890000-0000-7000-8000-00000000e004";
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/api/collections/collection/blob-objects"))
-        .and(header("idempotency-key", object_id))
+        .and(header("mutation-id", mutation_id))
         .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
             "object": {
-                "id": object_id,
+                "id": "server-object",
                 "version": 1,
                 "change_seq": 1,
                 "blob_key": "blob"
@@ -27,7 +27,7 @@ async fn restart_rebinds_a_uniquely_renamed_pending_create() {
     state.pending_creates.insert(
         "old/note.md".into(),
         PendingCreate {
-            object_id: object_id.into(),
+            mutation_id: mutation_id.into(),
             original_name: "old/note.md".into(),
             hash: hash_sha256("original bytes"),
             size_bytes: 14,
@@ -40,7 +40,7 @@ async fn restart_rebinds_a_uniquely_renamed_pending_create() {
 
     assert_eq!(summary.uploaded, 1);
     assert!(settled.pending_creates.is_empty());
-    assert_eq!(settled.object_map["new/note.md"].object_id, object_id);
+    assert_eq!(settled.object_map["new/note.md"].object_id, "server-object");
 }
 
 #[tokio::test]
@@ -61,7 +61,7 @@ async fn restart_does_not_guess_between_ambiguous_pending_rename_matches() {
     state.pending_creates.insert(
         "old/note.md".into(),
         PendingCreate {
-            object_id: "01890000-0000-7000-8000-00000000e005".into(),
+            mutation_id: "01890000-0000-7000-8000-00000000e005".into(),
             original_name: "old/note.md".into(),
             hash: hash_sha256("same bytes"),
             size_bytes: 10,
@@ -83,11 +83,12 @@ async fn restart_does_not_guess_between_ambiguous_pending_rename_matches() {
 #[tokio::test]
 async fn restart_deletes_a_committed_pending_create_removed_locally() {
     let root = TempRoot::new();
-    let object_id = "01890000-0000-7000-8000-00000000e006";
+    let mutation_id = "01890000-0000-7000-8000-00000000e006";
+    let object_id = "01890000-0000-7000-8000-00000000f006";
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path(format!(
-            "/api/collections/collection/objects/{object_id}"
+            "/api/collections/collection/create-mutations/{mutation_id}"
         )))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "object": {
@@ -95,7 +96,9 @@ async fn restart_deletes_a_committed_pending_create_removed_locally() {
                 "version": 1,
                 "change_seq": 1,
                 "blob_key": "created-blob"
-            }
+            },
+            "collectionVersion": 1,
+            "replayed": true
         })))
         .expect(1)
         .mount(&server)
@@ -122,7 +125,7 @@ async fn restart_deletes_a_committed_pending_create_removed_locally() {
     state.pending_creates.insert(
         "deleted.md".into(),
         PendingCreate {
-            object_id: object_id.into(),
+            mutation_id: mutation_id.into(),
             original_name: "deleted.md".into(),
             hash: hash_sha256("deleted locally"),
             size_bytes: 15,

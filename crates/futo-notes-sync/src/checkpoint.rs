@@ -24,7 +24,8 @@ pub struct ObjectState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PendingCreate {
-    pub object_id: String,
+    #[serde(alias = "objectId")]
+    pub mutation_id: String,
     pub original_name: String,
     pub hash: String,
     pub size_bytes: u64,
@@ -307,7 +308,7 @@ mod tests {
         connected.pending_creates.insert(
             "new.md".into(),
             PendingCreate {
-                object_id: "01890000-0000-7000-8000-00000000c001".into(),
+                mutation_id: "01890000-0000-7000-8000-00000000c001".into(),
                 original_name: "new.md".into(),
                 hash: "original-hash".into(),
                 size_bytes: 12,
@@ -317,7 +318,7 @@ mod tests {
 
         let loaded = load(root.path(), "col-1");
         assert_eq!(
-            loaded.pending_creates["new.md"].object_id,
+            loaded.pending_creates["new.md"].mutation_id,
             "01890000-0000-7000-8000-00000000c001"
         );
 
@@ -325,6 +326,23 @@ mod tests {
         assert!(reset.pending_creates.is_empty());
         assert!(!state_path(root.path()).exists());
         assert!(load_ancestry(root.path()).is_empty());
+    }
+
+    #[test]
+    fn pending_create_accepts_the_previous_object_id_field_name() {
+        let pending: PendingCreate = serde_json::from_str(
+            r#"{
+                "objectId":"01890000-0000-7000-8000-00000000c003",
+                "originalName":"new.md",
+                "hash":"hash",
+                "sizeBytes":4
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            pending.mutation_id,
+            "01890000-0000-7000-8000-00000000c003"
+        );
     }
 
     #[test]
@@ -353,7 +371,7 @@ mod tests {
         connected.pending_creates.insert(
             "new.md".into(),
             PendingCreate {
-                object_id: "01890000-0000-7000-8000-00000000c002".into(),
+                mutation_id: "01890000-0000-7000-8000-00000000c002".into(),
                 original_name: "new.md".into(),
                 hash: "hash".into(),
                 size_bytes: 4,

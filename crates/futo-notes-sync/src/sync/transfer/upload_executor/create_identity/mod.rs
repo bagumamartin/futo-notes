@@ -53,7 +53,7 @@ fn fatal_upload_error(status: Option<u16>, action: &str) -> SyncErrorKind {
 
 fn fresh_pending_create(name: &str, hash: String, size_bytes: u64) -> PendingCreate {
     PendingCreate {
-        object_id: uuid::Uuid::now_v7().to_string(),
+        mutation_id: uuid::Uuid::now_v7().to_string(),
         original_name: name.into(),
         hash,
         size_bytes,
