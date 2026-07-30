@@ -320,9 +320,17 @@ rewrite_wikilinks}` + `relink_note_references`), conformance-locked
   no-op inside a WKWebView, which is why the bridge round-trip is required.
   Android additionally enforces in `EditorWebView.kt` that only `file://` editor
   assets may load in the reused WebView; all other schemes are intercepted and
-  launched with `ACTION_VIEW`. Verified emulator + simulator 2026-07-08 (tapping
-  a rendered link opens Safari / Chrome to the target; iOS `openUrl` case and
-  Android `ACTION_VIEW` intent both fire).
+  launched with `ACTION_VIEW`. iOS enforces the same policy in
+  `EditorWebView.swift`'s `decidePolicyFor` (added 2026-07-30): main-frame loads
+  are allowed only for the editor's own `file://` assets and the `about:blank`
+  missing-bundle fallback; `http/https/mailto/tel` navigations are cancelled and
+  routed through the same scheme-guarded external open as the `openUrl` bridge
+  case; every other scheme (including `javascript:`/`data:`) is denied, so a
+  programmatic top-level navigation can never replace the editor. Policy is a
+  pure function (`editorNavigationDecision`) unit-tested in
+  `EditorNavigationDecisionTests.swift`. Verified emulator + simulator
+  2026-07-08 (tapping a rendered link opens Safari / Chrome to the target; iOS
+  `openUrl` case and Android `ACTION_VIEW` intent both fire).
   → platform/openExternalUrl.ts, MarkdownEditor.svelte `linkClickHandler` (`onopenurl`),
   editor-embed/main.ts, packages/editor bridge v6 `openUrl`,
   EditorWebView.swift `openUrl` case, EditorWebView.kt `openExternalUrl` /
@@ -334,9 +342,6 @@ rewrite_wikilinks}` + `relink_note_references`), conformance-locked
   spans that blank space — places the caret instead of opening the URL.
   → interactions/linkInteractions.ts `findExternalLinkElementAtPoint`,
   tests/p1-regressions.spec.ts
-  > **Gap:** iOS native still lacks an explicit `WKWebView` navigation-policy
-  > guard (the `openUrl` bridge covers taps on decorated links, but a
-  > programmatic top-level navigation inside the WebView is not yet policed).
 
 ## Interactive elements
 
@@ -572,6 +577,10 @@ EditorWebView.swift, EditorWebView.kt
   through parsed text stays viewport-bounded. → LiveMarkdownPlugin.ts,
   buildLiveMarkdownDecorations.ts, viewportScanRanges.ts,
   tests/typing-perf.spec.ts
+- Interactive table decoration updates are incremental: syntax discovery scans
+  only changed/affected parsed blocks, while offset refresh work is bounded by
+  the number of known tables. → table/interactiveTableEditor.ts,
+  table/interactiveTableEditor.test.ts
   > **Gap:** a note whose text forms one giant markdown *leaf* — tens of KB
   > with no blank line, e.g. a 3000-line contiguous blockquote, one huge
   > paragraph, or a single ~500 KB line — still types at ~30–50 ms/keystroke
@@ -585,16 +594,6 @@ EditorWebView.swift, EditorWebView.kt
   > (VS Code-style bounded tokenization). Repro: open a note that is one giant
   > contiguous block (e.g. a 3000-line blockquote with no blank lines) in
   > `just tauri-dev` and type.
-
-  > **Gap:** one O(document) component remains outside the viewport bounding:
-  > `interactiveTableEditor`'s facet-direct StateField rebuilds by iterating
-  > the entire syntax tree on every `docChanged` transaction, even in notes
-  > with no tables. Measured 2026-07-30: ~2-4 ms inside an ~11 ms keystroke at
-  > 32k blocks (fully parsed tree), so it stays within one frame at realistic
-  > sizes and under `tests/typing-perf.spec.ts`'s budget — but it grows with
-  > document size. Candidate fix: incremental region rebuild (re-scan only the
-  > changed range and splice), which falls out naturally if image/HR block
-  > widgets move to a facet-direct field. → table/interactiveTableEditor.ts
 
 ## Saving & rename
 
