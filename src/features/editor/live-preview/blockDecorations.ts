@@ -247,17 +247,18 @@ function quoteSegments(lineText: string, lineFrom: number) {
 }
 
 /**
- * Last line of a blockquote that carries a `>` marker (trailing lines can be
- * lazy continuations). Scans backward and stops at the first marker-bearing
- * line, so it is O(trailing lazy lines), not O(node) — only a quote that is
- * almost entirely lazy continuations walks far.
+ * Marker line used for visible quote-edge classes. Searches only the visible
+ * intersection plus one following line, bounding work to the viewport even
+ * when the blockquote has thousands of trailing lazy continuations.
  */
-function getLastQuoteMarkerLineNumber(
+function getVisibleQuoteEdgeMarkerLineNumber(
   doc: Text,
   nodeFirstLine: number,
   nodeLastLine: number,
+  visibleLines: LineNumberRange,
 ): number {
-  for (let lineNumber = nodeLastLine; lineNumber > nodeFirstLine; lineNumber -= 1) {
+  const lastLineToInspect = Math.min(nodeLastLine, visibleLines.last + 1);
+  for (let lineNumber = lastLineToInspect; lineNumber >= visibleLines.first; lineNumber -= 1) {
     if (quoteSegments(doc.line(lineNumber).text, 0).nestLevel > 0) return lineNumber;
   }
   return nodeFirstLine;
@@ -276,7 +277,6 @@ export function decorateBlockQuote(
   const quoteLines: Array<{ lineNumber: number; nestLevel: number }> = [];
   const nodeFirstLine = doc.lineAt(from).number;
   const nodeLastLine = doc.lineAt(to).number;
-  const lastQuoteMarkerLine = getLastQuoteMarkerLineNumber(doc, nodeFirstLine, nodeLastLine);
   const visibleLines = getIntersectingLineNumbers(doc, from, to, scanRange);
   if (!visibleLines) return;
 
@@ -315,11 +315,18 @@ export function decorateBlockQuote(
     processedLines.add(lineNumber);
   }
 
+  if (quoteLines.length === 0) return;
+  const quoteEdgeMarkerLine = getVisibleQuoteEdgeMarkerLineNumber(
+    doc,
+    nodeFirstLine,
+    nodeLastLine,
+    visibleLines,
+  );
   quoteLines.forEach(({ lineNumber, nestLevel }) => {
     let cssClass = `cm-md-quote cm-md-quote-level-${nestLevel}`;
-    if (nodeFirstLine === lastQuoteMarkerLine) cssClass += ' cm-md-quote-single';
+    if (nodeFirstLine === quoteEdgeMarkerLine) cssClass += ' cm-md-quote-single';
     else if (lineNumber === nodeFirstLine) cssClass += ' cm-md-quote-first';
-    else if (lineNumber === lastQuoteMarkerLine) cssClass += ' cm-md-quote-last';
+    else if (lineNumber === quoteEdgeMarkerLine) cssClass += ' cm-md-quote-last';
     else cssClass += ' cm-md-quote-middle';
     const lineFrom = doc.line(lineNumber).from;
     decorations.push({

@@ -48,16 +48,18 @@ describe('blockquote endpoint decorations', () => {
     view.destroy();
   });
 
-  it('scans only the trailing continuation run to find the last marker line', () => {
-    const markerLineCount = 1000;
+  it('bounds endpoint classification with thousands of lazy continuation lines', () => {
+    const lazyContinuationLineCount = 5000;
     const content = [
-      ...Array.from({ length: markerLineCount }, (_, index) => `> quote ${index + 1}`),
-      'continuation one',
-      'continuation two',
+      '> first',
+      ...Array.from(
+        { length: lazyContinuationLineCount },
+        (_, index) => `continuation ${index + 1}`,
+      ),
     ].join('\n');
     const view = new EditorView({ doc: content, parent: document.body });
     const decorations: PendingDecoration[] = [];
-    const visibleLine = view.state.doc.line(markerLineCount - 1);
+    const visibleLine = view.state.doc.line(1);
     const line = vi.spyOn(view.state.doc, 'line');
 
     decorateBlockQuote(0, view.state.doc.length, view, decorations, new Set<number>(), {
@@ -65,8 +67,12 @@ describe('blockquote endpoint decorations', () => {
       to: visibleLine.to,
     });
 
-    expect(line.mock.calls.map(([lineNumber]) => lineNumber)).not.toContain(1);
-    expect(line).toHaveBeenCalledTimes(5);
+    expect(
+      decorations
+        .map((decoration) => decoration.value.class)
+        .filter((cssClass): cssClass is string => cssClass?.startsWith('cm-md-quote ') === true),
+    ).toEqual(['cm-md-quote cm-md-quote-level-1 cm-md-quote-single']);
+    expect(line).toHaveBeenCalledTimes(4);
     view.destroy();
   });
 });
