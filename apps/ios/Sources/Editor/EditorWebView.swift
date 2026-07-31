@@ -28,13 +28,18 @@ enum EditorNavigationDecision: Equatable {
 
 func editorNavigationDecision(
     for url: URL?,
-    isMainFrame: Bool
+    isMainFrame: Bool,
+    permittedFileURL: URL?
 ) -> EditorNavigationDecision {
     guard isMainFrame else { return .allow }
     guard let url, let scheme = url.scheme?.lowercased() else { return .deny }
 
     switch scheme {
     case "file":
+        guard let permittedFileURL,
+              permittedFileURL.isFileURL,
+              url.standardizedFileURL.path == permittedFileURL.standardizedFileURL.path
+        else { return .deny }
         return .allow
     case "about" where url.absoluteString.caseInsensitiveCompare("about:blank") == .orderedSame:
         // The missing-bundle fallback uses loadHTMLString with a nil base URL.
@@ -303,6 +308,7 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         self?.performToolbarAction(item)
     }
 
+    private let editorFileURL: URL?
     let webView: WKWebView
 
     private override init() {
@@ -339,6 +345,10 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
                 wv.isInspectable = true
             }
         #endif
+        self.editorFileURL = Bundle.main.url(
+            forResource: "editor",
+            withExtension: "html"
+        )
         self.webView = wv
         super.init()
 
@@ -357,7 +367,7 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     /// opaque/null origin that `baseURL: nil` produces, leaving the editor
     /// blank. A file:// origin is non-opaque, so the inline module runs.
     private func loadEditor() {
-        if let url = Bundle.main.url(forResource: "editor", withExtension: "html") {
+        if let url = editorFileURL {
             webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
         } else {
             webView.loadHTMLString(
@@ -720,7 +730,8 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     private func openEditorURLExternally(_ url: URL) {
         guard case .openExternally(let safeURL) = editorNavigationDecision(
             for: url,
-            isMainFrame: true
+            isMainFrame: true,
+            permittedFileURL: editorFileURL
         ) else { return }
         UIApplication.shared.open(safeURL)
     }
@@ -735,7 +746,8 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? true
         switch editorNavigationDecision(
             for: navigationAction.request.url,
-            isMainFrame: isMainFrame
+            isMainFrame: isMainFrame,
+            permittedFileURL: editorFileURL
         ) {
         case .allow:
             decisionHandler(.allow)

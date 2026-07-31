@@ -322,7 +322,9 @@ rewrite_wikilinks}` + `relink_note_references`), conformance-locked
   assets may load in the reused WebView; all other schemes are intercepted and
   launched with `ACTION_VIEW`. iOS enforces the same policy in
   `EditorWebView.swift`'s `decidePolicyFor` (added 2026-07-30): main-frame loads
-  are allowed only for the editor's own `file://` assets and the `about:blank`
+  are allowed only for the bundled `editor.html` itself (exact standardized-path
+  match — any other `file://` URL is denied, since `loadFileURL` grants read
+  access to the whole bundle resources directory) and the `about:blank`
   missing-bundle fallback; `http/https/mailto/tel` navigations are cancelled and
   routed through the same scheme-guarded external open as the `openUrl` bridge
   case; every other scheme (including `javascript:`/`data:`) is denied, so a
