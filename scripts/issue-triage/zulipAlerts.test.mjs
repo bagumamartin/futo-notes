@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { formatAlert, postAlert, topicForIssue } from './zulipAlerts.mjs';
 
@@ -49,13 +49,29 @@ describe('formatAlert', () => {
 });
 
 describe('postAlert', () => {
+  // Scrub before AND after: ~/.zshrc exports the real bot credentials, and
+  // vitest inherits them. Without the beforeEach the "credentials absent" case
+  // sailed past the guard and posted a live message to #futo-notes-alerts.
+  beforeEach(() => {
+    delete process.env.ZULIP_TRIAGE_BOT_EMAIL;
+    delete process.env.ZULIP_TRIAGE_BOT_KEY;
+  });
+
   afterEach(() => {
     delete process.env.ZULIP_TRIAGE_BOT_EMAIL;
     delete process.env.ZULIP_TRIAGE_BOT_KEY;
   });
 
   it('throws when credentials are absent', async () => {
-    await expect(postAlert({ topic: 't', content: 'c' })).rejects.toThrow(/ZULIP_TRIAGE_BOT/);
+    // Explicit fetchImpl so this can never reach the network again, whatever
+    // the ambient environment holds.
+    const fetchImpl = vi.fn(async () => {
+      throw new Error('fetch must not be called without credentials');
+    });
+    await expect(postAlert({ topic: 't', content: 'c', fetchImpl })).rejects.toThrow(
+      /ZULIP_TRIAGE_BOT/,
+    );
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('returns the message id on success', async () => {
