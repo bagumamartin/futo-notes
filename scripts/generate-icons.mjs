@@ -80,18 +80,24 @@ const flattenPng = (path, bg = { r: 255, g: 254, b: 253 }) => {
   writeFileSync(path, PNG.sync.write(png, { colorType: 2 }));
 };
 
-const copyDirFiles = (sourceDir, outputDir) => {
+const copyDirFiles = (sourceDir, outputDir, { skipFiles } = {}) => {
   mkdirSync(outputDir, { recursive: true });
   for (const entry of readdirSync(sourceDir, { withFileTypes: true })) {
     const source = join(sourceDir, entry.name);
     const output = join(outputDir, entry.name);
     if (entry.isDirectory()) {
-      copyDirFiles(source, output);
-    } else {
+      copyDirFiles(source, output, { skipFiles });
+    } else if (!skipFiles?.has(entry.name)) {
       copyFileSync(source, output);
     }
   }
 };
+
+// `tauri icon` always emits ic_launcher_round.png into the staging set, but the
+// native Android shell declares no android:roundIcon (see the reasoning in its
+// AndroidManifest.xml), so shipping the file there would be a dead resource
+// that a future roundIcon reader could pick up and render at half size again.
+const nativeAndroidSkippedIcons = new Set(['ic_launcher_round.png']);
 
 const generateIosIconSet = (outputDir, sourcePng, contentsPath, options = {}) => {
   mkdirSync(outputDir, { recursive: true });
@@ -281,7 +287,9 @@ generateIosIconSet(generatedAppleIconDir, squarePng, iosContentsPath);
 
 const androidIconDir = join(repoRoot, 'apps', 'tauri', 'src-tauri', 'icons', 'android');
 generateAndroidIcons(androidIconDir, androidRoundedPng, androidForegroundPng);
-copyDirFiles(androidIconDir, join(repoRoot, 'apps', 'android', 'app', 'src', 'main', 'res'));
+copyDirFiles(androidIconDir, join(repoRoot, 'apps', 'android', 'app', 'src', 'main', 'res'), {
+  skipFiles: nativeAndroidSkippedIcons,
+});
 copyDirFiles(
   androidIconDir,
   join(repoRoot, 'apps', 'tauri', 'src-tauri', 'gen', 'android', 'app', 'src', 'main', 'res'),
