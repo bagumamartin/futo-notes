@@ -163,6 +163,14 @@ class EditorHost private constructor(appContext: Context) {
     /** The bundle has applied this shell's host config and the note is on
      *  screen (the `initialized` message) — not merely that the page loaded. */
     private var isReady = false
+
+    // What this shell last SENT the bundle, so a recomposition per keystroke
+    // (the composable pushes on every one) does not become an
+    // evaluateJavascript per keystroke carrying the whole note universe (M5).
+    // Purely a transport gate — what counts as a change, and what the editor
+    // does about it, is decided in packages/editor/src/hostBoot.ts. iOS keeps
+    // the same gate for the same reason; the right way to retire both is to
+    // stop pushing from a composition body, not to delete the compares.
     private var currentTheme: String? = null
     private var lastPushedContent: String? = null
     private var desiredTheme: String = "light"

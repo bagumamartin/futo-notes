@@ -244,6 +244,14 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
     /// The bundle has applied this shell's host config and the note is on
     /// screen (the `initialized` message) — not merely that the page loaded.
     private var isReady = false
+
+    // What this shell last SENT the bundle, so a SwiftUI update per keystroke
+    // does not become an evaluateJavaScript per keystroke carrying the whole
+    // note universe (M5). Purely a transport gate — what counts as a change,
+    // and what the editor does about it, is decided in
+    // packages/editor/src/hostBoot.ts. Android keeps the same gate for the same
+    // reason; the right way to retire both is to stop calling the setters from
+    // a view update, not to delete the compares.
     private var currentTheme: String?
     private var desiredTheme = "light"
     private var desiredContent = ""
