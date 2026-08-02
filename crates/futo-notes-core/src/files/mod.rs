@@ -26,9 +26,11 @@ pub use blob_file::{read_blob_as_base64, write_base64_as_blob};
 #[cfg(feature = "host")]
 pub use filenames::{collides_but_differs, collision_key};
 pub use filenames::{
-    is_valid_title, is_windows_reserved_name, sanitize_title, validate_title, FilenameIssue,
-    FilenameIssueKind, FALLBACK_TITLE, FORBIDDEN_TITLE_CHARS_DISPLAY, FORBIDDEN_TITLE_CHARS_FLAGS,
-    FORBIDDEN_TITLE_CHARS_PATTERN, FORBIDDEN_TITLE_CHARS_VISIBLE, MAX_TITLE_LENGTH,
+    identity_safe_title, is_valid_title, is_windows_reserved_name, sanitize_title,
+    sanitize_title_is_identity, title_issue, validate_title, FilenameIssue, FilenameIssueKind,
+    FALLBACK_TITLE, FORBIDDEN_TITLE_CHARS_DISPLAY, FORBIDDEN_TITLE_CHARS_FLAGS,
+    FORBIDDEN_TITLE_CHARS_PATTERN, FORBIDDEN_TITLE_CHARS_VISIBLE, IDENTITY_SAFE_TITLE_FLAGS,
+    IDENTITY_SAFE_TITLE_PATTERN, MAX_TITLE_LENGTH, TITLE_ISSUE_KINDS,
 };
 #[cfg(feature = "host")]
 pub use parked_backup::{recover_parked_backups, RecoveredBackup};

@@ -23,8 +23,8 @@ fn conformance_dir() -> PathBuf {
 
 fn load(name: &str) -> Value {
     let path = conformance_dir().join(format!("{name}.json"));
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     serde_json::from_str(&text).expect("fixture is valid JSON")
 }
 
@@ -38,7 +38,11 @@ fn string_vec(input: &Value, key: &str) -> Vec<String> {
     input
         .get(key)
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -54,13 +58,22 @@ fn run_op(op: &str, input: &Value) -> Value {
         "validateFolderName" => Value::from(kinds(&model::validate_folder_name(&s()))),
         "isValidFolderName" => Value::from(model::is_valid_folder_name(&s())),
         "hasCaseInsensitiveSiblingCollision" => {
-            let name = input.get("name").and_then(|v| v.as_str()).unwrap_or_default();
+            let name = input
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
             let siblings: Vec<String> = input
                 .get("siblings")
                 .and_then(|v| v.as_array())
-                .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
                 .unwrap_or_default();
-            Value::from(model::has_case_insensitive_sibling_collision(name, &siblings))
+            Value::from(model::has_case_insensitive_sibling_collision(
+                name, &siblings,
+            ))
         }
         "validateFolderPath" => Value::from(kinds(&model::validate_folder_path(&s()))),
         "isValidFolderPath" => Value::from(model::is_valid_folder_path(&s())),
@@ -80,7 +93,10 @@ fn run_op(op: &str, input: &Value) -> Value {
         }
         "makePreview" => Value::from(model::make_preview(&s())),
         "resolveWikilink" => {
-            let target = input.get("target").and_then(|v| v.as_str()).unwrap_or_default();
+            let target = input
+                .get("target")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
             let all_ids = string_vec(input, "allIds");
             match model::resolve_wikilink(target, &all_ids) {
                 Some(id) => Value::from(id),
@@ -88,14 +104,26 @@ fn run_op(op: &str, input: &Value) -> Value {
             }
         }
         "shortestUniqueSuffix" => {
-            let target_id = input.get("targetId").and_then(|v| v.as_str()).unwrap_or_default();
+            let target_id = input
+                .get("targetId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
             let all_ids = string_vec(input, "allIds");
             Value::from(model::shortest_unique_suffix(target_id, &all_ids))
         }
         "rewriteWikilinks" => {
-            let text = input.get("text").and_then(|v| v.as_str()).unwrap_or_default();
-            let old_id = input.get("oldId").and_then(|v| v.as_str()).unwrap_or_default();
-            let new_id = input.get("newId").and_then(|v| v.as_str()).unwrap_or_default();
+            let text = input
+                .get("text")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let old_id = input
+                .get("oldId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let new_id = input
+                .get("newId")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
             let all_ids = string_vec(input, "allIds");
             let (out, rewrites) = model::rewrite_wikilinks(text, old_id, new_id, &all_ids);
             serde_json::json!({ "text": out, "rewrites": rewrites })
@@ -115,9 +143,11 @@ fn run_op(op: &str, input: &Value) -> Value {
 /// u64, fixtures may carry plain numbers) so `endOffset: 6` matches `6`.
 fn json_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => {
-            x.as_f64().zip(y.as_f64()).map(|(p, q)| p == q).unwrap_or(false)
-        }
+        (Value::Number(x), Value::Number(y)) => x
+            .as_f64()
+            .zip(y.as_f64())
+            .map(|(p, q)| p == q)
+            .unwrap_or(false),
         (Value::Array(x), Value::Array(y)) => {
             x.len() == y.len() && x.iter().zip(y).all(|(p, q)| json_eq(p, q))
         }
@@ -190,11 +220,11 @@ fn wikilinks_conformance() {
 #[test]
 fn constants_conformance() {
     let fixture = load("constants");
-    let expected_max_title_length = fixture["maxTitleLength"]
-        .as_u64()
-        .expect("maxTitleLength") as usize;
+    let expected_max_title_length =
+        fixture["maxTitleLength"].as_u64().expect("maxTitleLength") as usize;
     assert_eq!(
-        model::MAX_TITLE_LENGTH, expected_max_title_length,
+        model::MAX_TITLE_LENGTH,
+        expected_max_title_length,
         "futo_notes_model::MAX_TITLE_LENGTH drifted from tests/conformance/constants.json"
     );
 }
