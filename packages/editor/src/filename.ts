@@ -81,23 +81,11 @@ const GUARD_LIMIT = 64;
 const sanitized = new BoundedCache<string>(256);
 const validated = new BoundedCache<number[]>(256);
 
-/** Human-readable list of forbidden characters for UI messages. */
-export const FORBIDDEN_CHARS_DISPLAY: string = RULE_CONSTANTS.forbiddenTitleCharsDisplay;
-
 /** Maximum title length (UTF-16 code units, before .md extension). */
 export const MAX_TITLE_LENGTH: number = RULE_CONSTANTS.maxTitleLength;
 
 /** Fallback title when input is empty or all-invalid. */
 export const FALLBACK_TITLE: string = RULE_CONSTANTS.fallbackTitle;
-
-/**
- * Legacy replacement char retained for compatibility with existing imports.
- *
- * NOT a rule and not part of the Rust surface — nothing in the repo reads it.
- * Left alone rather than deleted: removing an export is a separate decision
- * from moving the rules.
- */
-export const REPLACEMENT_CHAR = '-';
 
 export type FilenameIssueKind =
   | 'forbidden_chars'

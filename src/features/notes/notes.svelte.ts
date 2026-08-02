@@ -103,10 +103,6 @@ export function _injectTestNote(id: string, title: string): void {
   notesCache.unshift({ id, title, preview: '', modificationTime: Date.now(), tags: [] });
 }
 
-export function noteTitleFromId(id: string): string {
-  return id.slice(id.lastIndexOf('/') + 1);
-}
-
 /** The note list in engine order (modified desc, id asc). The order is
  * maintained purely by applying snapshots and mutation splices — the
  * projection holds no comparator (ADR-0001). */
@@ -216,14 +212,6 @@ export async function refreshNotesFromStorage(): Promise<void> {
   replaceFromSnapshot(snapshot);
 }
 
-export async function refreshNotesAfterSync(
-  _updatedIds: string[],
-  _deletedIds: string[],
-): Promise<void> {
-  await refreshNotesFromStorage();
-  await currentLocalNoteStore().rescan();
-}
-
 export async function handleExternalFileChange(filename: string): Promise<NotePreview | null> {
   await refreshNotesFromStorage();
   const id = filename.replace(/\\/g, '/').replace(/\.md$/, '');
@@ -260,5 +248,3 @@ export async function search(query: string): Promise<SearchResultItem[]> {
     return [{ note }];
   });
 }
-
-export const searchKeyword = search;
