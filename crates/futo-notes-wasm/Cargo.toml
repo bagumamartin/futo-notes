@@ -27,6 +27,12 @@ wasm-bindgen = "0.2"
 # free list is good at. Left here so the next person does not re-run the
 # experiment.
 
+[dev-dependencies]
+# HOST ONLY, for `tests/rule_constants.rs`, which writes the editor's
+# `constants.ts`. It must stay out of `[dependencies]`: the constants are
+# compile-time values, so no JSON writer belongs in the downloaded module.
+serde_json = "1"
+
 [package.metadata.wasm-pack.profile.release]
 # `-Os` over `-O3`: this module is downloaded before the editor mounts, so
 # bytes cost more than the last few percent of throughput.

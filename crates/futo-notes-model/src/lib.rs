@@ -24,7 +24,7 @@ pub mod wikilinks;
 // surface for "the rules" regardless of which crate implements each rule.
 pub use futo_notes_core::files::{
     identity_safe_title, is_valid_title, sanitize_title, sanitize_title_is_identity, title_issue,
-    validate_title, FilenameIssue, FilenameIssueKind, FALLBACK_TITLE,
+    validate_title, FilenameIssue, FilenameIssueKind, FALLBACK_TITLE, FILENAME_ISSUE_KINDS,
     FORBIDDEN_TITLE_CHARS_DISPLAY, FORBIDDEN_TITLE_CHARS_FLAGS, FORBIDDEN_TITLE_CHARS_PATTERN,
     FORBIDDEN_TITLE_CHARS_VISIBLE, IDENTITY_SAFE_TITLE_FLAGS, IDENTITY_SAFE_TITLE_PATTERN,
     MAX_FOLDER_DEPTH, MAX_TITLE_LENGTH, TITLE_ISSUE_KINDS,

@@ -9,9 +9,12 @@
 //!   2. **offset conversion** — the rules compute byte offsets because that is
 //!      how Rust holds a string, while JavaScript string indices (and hence
 //!      CodeMirror document positions) are UTF-16 code units. See
-//!      [`Utf16Offsets`];
-//!   3. publishing rule DATA — the constants, and the fast-path guard patterns
-//!      JavaScript is allowed to act on without calling in at all.
+//!      [`Utf16Offsets`].
+//!
+//! The rule CONSTANTS — including the fast-path guard patterns JavaScript is
+//! allowed to act on without calling in at all — are compile-time values, so
+//! they never enter the module: `examples/rule_constants.rs` writes them
+//! straight to `packages/editor/src/wasm/generated/constants.ts` on the host.
 //!
 //! It exists so `packages/editor` can stop carrying a hand-maintained second
 //! implementation of the per-keystroke rules. Everything is synchronous once
@@ -78,22 +81,10 @@ impl<'a> Utf16Offsets<'a> {
     }
 }
 
-/// The `FilenameIssueKind` order the TypeScript union is indexed by. Published
-/// as `filenameIssueKinds`, so the names are spelled once (in Rust) and an
-/// issue crosses the boundary as an integer.
-const ALL_ISSUE_KINDS: [model::FilenameIssueKind; 8] = [
-    model::FilenameIssueKind::ForbiddenChars,
-    model::FilenameIssueKind::LeadingDots,
-    model::FilenameIssueKind::TrailingDots,
-    model::FilenameIssueKind::TooLong,
-    model::FilenameIssueKind::Empty,
-    model::FilenameIssueKind::ReservedName,
-    model::FilenameIssueKind::CaseCollision,
-    model::FilenameIssueKind::DepthExceeded,
-];
-
+/// Index of `kind` in `model::FILENAME_ISSUE_KINDS` — the wire form of a
+/// folder issue, and the order `filenameIssueKinds` publishes to JavaScript.
 fn issue_kind_index(kind: &model::FilenameIssueKind) -> i32 {
-    ALL_ISSUE_KINDS
+    model::FILENAME_ISSUE_KINDS
         .iter()
         .position(|candidate| candidate == kind)
         .map_or(-1, |index| index as i32)
@@ -140,144 +131,72 @@ pub fn arena_reserve(bytes: u32, strings: u32) {
     arena::reserve(bytes, strings);
 }
 
-// ── Constants ───────────────────────────────────────────────────────────────
+// ── One-line rule wrappers ──────────────────────────────────────────────────
+//
+// Two thirds of this surface is a rule that takes the input string and answers
+// with a number or with text, so those are spelled as tables rather than as
+// thirty near-identical four-line functions. Anything that converts offsets,
+// splits an argument list, or shapes a result by hand is written out below.
 
-/// Every rule constant the TypeScript surface re-exports, as JSON.
-///
-/// Read ONCE at build time by `scripts/emit-wasm-artifacts.mjs`, which freezes
-/// the result into `generated/constants.ts`. Because it is not a runtime path,
-/// writing the JSON by hand costs nothing and keeps `serde` +
-/// `serde-wasm-bindgen` — and the ~15 KB of externref shims they need — out of
-/// the module entirely. The field names live here, in Rust, exactly as they
-/// did when this was a `#[derive(Serialize)]` struct.
-#[wasm_bindgen(js_name = ruleConstantsJson)]
-pub fn rule_constants_json() -> i32 {
-    arena::put_text(&build_rule_constants_json())
-}
-
-fn build_rule_constants_json() -> String {
-    let mut out = String::with_capacity(2048);
-    out.push('{');
-    json_str(&mut out, "fallbackTitle", model::FALLBACK_TITLE);
-    json_num(&mut out, "maxTitleLength", model::MAX_TITLE_LENGTH);
-    json_num(&mut out, "maxFolderDepth", model::MAX_FOLDER_DEPTH);
-    json_num(&mut out, "maxTagLength", model::MAX_TAG_LENGTH);
-    json_num(&mut out, "previewMaxChars", model::PREVIEW_MAX_CHARS);
-    json_str(
-        &mut out,
-        "forbiddenTitleCharsVisible",
-        model::FORBIDDEN_TITLE_CHARS_VISIBLE,
-    );
-    json_str(
-        &mut out,
-        "forbiddenTitleCharsDisplay",
-        model::FORBIDDEN_TITLE_CHARS_DISPLAY,
-    );
-    json_str(
-        &mut out,
-        "forbiddenTitleCharsPattern",
-        model::FORBIDDEN_TITLE_CHARS_PATTERN,
-    );
-    json_str(
-        &mut out,
-        "forbiddenTitleCharsFlags",
-        model::FORBIDDEN_TITLE_CHARS_FLAGS,
-    );
-    json_str(
-        &mut out,
-        "identitySafeTitlePattern",
-        model::IDENTITY_SAFE_TITLE_PATTERN,
-    );
-    json_str(
-        &mut out,
-        "identitySafeTitleFlags",
-        model::IDENTITY_SAFE_TITLE_FLAGS,
-    );
-    json_str(&mut out, "tagRegexPattern", model::TAG_REGEX_PATTERN);
-    json_str(
-        &mut out,
-        "tagStart",
-        model::TAG_START.encode_utf8(&mut [0u8; 4]),
-    );
-    json_str(&mut out, "tagRegexFlags", model::TAG_REGEX_FLAGS);
-    json_str(
-        &mut out,
-        "wikilinkRegexPattern",
-        model::WIKILINK_REGEX_PATTERN,
-    );
-    json_str(&mut out, "wikilinkRegexFlags", model::WIKILINK_REGEX_FLAGS);
-    json_list(&mut out, "imageExtensions", &model::IMAGE_EXTENSIONS);
-    // The issue-kind order an integer on the wire indexes into.
-    let all_kinds: Vec<&str> = ALL_ISSUE_KINDS.iter().map(|k| k.as_str()).collect();
-    json_list(&mut out, "filenameIssueKinds", &all_kinds);
-    // The title-issue catalog: parallel kind/message arrays, so `validateTitle`
-    // can answer with indices alone.
-    let catalog: Vec<model::FilenameIssue> = model::TITLE_ISSUE_KINDS
-        .iter()
-        .map(|kind| model::title_issue(kind.clone()))
-        .collect();
-    let kinds: Vec<&str> = catalog.iter().map(|issue| issue.kind.as_str()).collect();
-    let messages: Vec<&str> = catalog.iter().map(|issue| issue.message.as_str()).collect();
-    json_list(&mut out, "titleIssueKinds", &kinds);
-    json_list(&mut out, "titleIssueMessages", &messages);
-    out.pop(); // the trailing comma every helper leaves
-    out.push('}');
-    out
-}
-
-fn json_key(out: &mut String, key: &str) {
-    out.push('"');
-    out.push_str(key);
-    out.push_str("\":");
-}
-
-fn json_num(out: &mut String, key: &str, value: usize) {
-    json_key(out, key);
-    out.push_str(&value.to_string());
-    out.push(',');
-}
-
-fn json_str(out: &mut String, key: &str, value: &str) {
-    json_key(out, key);
-    json_quoted(out, value);
-    out.push(',');
-}
-
-fn json_list(out: &mut String, key: &str, values: &[&str]) {
-    json_key(out, key);
-    out.push('[');
-    for value in values {
-        json_quoted(out, value);
-        out.push(',');
-    }
-    if !values.is_empty() {
-        out.pop();
-    }
-    out.push_str("],");
-}
-
-/// JSON string escaping per RFC 8259 §7. The rule constants are regex sources
-/// full of `\` and `"`, so this is load-bearing, not decorative.
-fn json_quoted(out: &mut String, value: &str) {
-    out.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str("\\u");
-                for shift in [12, 8, 4, 0] {
-                    let nibble = ((c as u32) >> shift) & 0xF;
-                    out.push(char::from_digit(nibble, 16).unwrap_or('0'));
-                }
-            }
-            c => out.push(c),
+/// Rules whose answer is a plain number: a boolean as 0/1, or a count.
+macro_rules! number_rules {
+    ($($(#[$doc:meta])* $js:literal $name:ident = $rule:path;)*) => { $(
+        $(#[$doc])*
+        #[wasm_bindgen(js_name = $js)]
+        pub fn $name(len: u32) -> i32 {
+            $rule(arena::input(len)) as i32
         }
-    }
-    out.push('"');
+    )* };
+}
+
+/// Rules whose answer is text, published in the arena's text buffer.
+macro_rules! text_rules {
+    ($($js:literal $name:ident = $rule:path;)*) => { $(
+        #[wasm_bindgen(js_name = $js)]
+        pub fn $name(len: u32) -> i32 {
+            arena::put_text(&$rule(arena::input(len)))
+        }
+    )* };
+}
+
+/// Rules that answer with a list of [`model::FilenameIssue`]s.
+macro_rules! issue_rules {
+    ($($(#[$doc:meta])* $js:literal $name:ident = $rule:path;)*) => { $(
+        $(#[$doc])*
+        #[wasm_bindgen(js_name = $js)]
+        pub fn $name(len: u32) -> i32 {
+            put_issues(&$rule(arena::input(len)))
+        }
+    )* };
+}
+
+number_rules! {
+    "isValidTitle" is_valid_title = model::is_valid_title;
+    /// The Rust statement of the editor's identity fast-path guard. Not on any
+    /// hot path — it is here so `guards.test.ts` can hold the published
+    /// JavaScript pattern to the predicate the Rust soundness tests prove
+    /// things about.
+    "identitySafeTitle" identity_safe_title = model::identity_safe_title;
+    "isWindowsReservedName" is_windows_reserved_name = model::is_windows_reserved_name;
+    "isValidFolderName" is_valid_folder_name = model::is_valid_folder_name;
+    "isValidFolderPath" is_valid_folder_path = model::is_valid_folder_path;
+    "pathDepth" path_depth = model::path_depth;
+    "isValidTagName" is_valid_tag_name = model::is_valid_tag_name;
+    "isImageFilename" is_image_filename = model::is_image_filename;
+}
+
+text_rules! {
+    "normalizeTagName" normalize_tag_name = model::normalize_tag_name;
+    "makePreview" make_preview = model::make_preview;
+    "noteIdLeaf" note_id_leaf = model::note_id_leaf;
+}
+
+issue_rules! {
+    /// Validate a single folder name. Layered on the title rules, plus the
+    /// Windows-reserved-name rejection they do not do.
+    "validateFolderName" validate_folder_name = model::validate_folder_name;
+    /// Validate a relative folder path, component by component, plus depth.
+    "validateFolderPath" validate_folder_path = model::validate_folder_path;
 }
 
 // ── Filename / title rules ──────────────────────────────────────────────────
@@ -304,7 +223,7 @@ pub fn sanitize_title(len: u32) -> i32 {
 
 /// `validateTitle`. Writes one index into `TITLE_ISSUE_KINDS` per issue and
 /// returns how many; JavaScript rebuilds the `{ kind, message }` objects from
-/// the catalog in `ruleConstantsJson`.
+/// the catalog in `generated/constants.ts`.
 #[wasm_bindgen(js_name = validateTitle)]
 pub fn validate_title(len: u32) -> i32 {
     let issues = model::validate_title(arena::input(len));
@@ -316,34 +235,6 @@ pub fn validate_title(len: u32) -> i32 {
     issues.len() as i32
 }
 
-#[wasm_bindgen(js_name = isValidTitle)]
-pub fn is_valid_title(len: u32) -> i32 {
-    model::is_valid_title(arena::input(len)) as i32
-}
-
-/// The Rust statement of the editor's identity fast-path guard. Not on any hot
-/// path — it is here so `guards.test.ts` can hold the published JavaScript
-/// pattern to the predicate the Rust soundness tests prove things about.
-#[wasm_bindgen(js_name = identitySafeTitle)]
-pub fn identity_safe_title(len: u32) -> i32 {
-    model::identity_safe_title(arena::input(len)) as i32
-}
-
-#[wasm_bindgen(js_name = isWindowsReservedName)]
-pub fn is_windows_reserved_name(len: u32) -> i32 {
-    model::is_windows_reserved_name(arena::input(len)) as i32
-}
-
-#[wasm_bindgen(js_name = validateFolderName)]
-pub fn validate_folder_name(len: u32) -> i32 {
-    put_issues(&model::validate_folder_name(arena::input(len)))
-}
-
-#[wasm_bindgen(js_name = isValidFolderName)]
-pub fn is_valid_folder_name(len: u32) -> i32 {
-    model::is_valid_folder_name(arena::input(len)) as i32
-}
-
 #[wasm_bindgen(js_name = hasCaseInsensitiveSiblingCollision)]
 pub fn has_case_insensitive_sibling_collision(len: u32, count: u32) -> i32 {
     let list = arena::input_list(len, count);
@@ -353,32 +244,7 @@ pub fn has_case_insensitive_sibling_collision(len: u32, count: u32) -> i32 {
     model::has_case_insensitive_sibling_collision(name, siblings) as i32
 }
 
-#[wasm_bindgen(js_name = validateFolderPath)]
-pub fn validate_folder_path(len: u32) -> i32 {
-    put_issues(&model::validate_folder_path(arena::input(len)))
-}
-
-#[wasm_bindgen(js_name = isValidFolderPath)]
-pub fn is_valid_folder_path(len: u32) -> i32 {
-    model::is_valid_folder_path(arena::input(len)) as i32
-}
-
-#[wasm_bindgen(js_name = pathDepth)]
-pub fn path_depth(len: u32) -> i32 {
-    model::path_depth(arena::input(len)) as i32
-}
-
 // ── Tag rules ───────────────────────────────────────────────────────────────
-
-#[wasm_bindgen(js_name = isValidTagName)]
-pub fn is_valid_tag_name(len: u32) -> i32 {
-    model::is_valid_tag_name(arena::input(len)) as i32
-}
-
-#[wasm_bindgen(js_name = normalizeTagName)]
-pub fn normalize_tag_name(len: u32) -> i32 {
-    arena::put_text(&model::normalize_tag_name(arena::input(len)))
-}
 
 /// `scanTags`. Writes `[start, end]` per match in UTF-16 code units and
 /// returns the match count. The NAME never crosses: it is exactly the text
@@ -423,24 +289,7 @@ pub fn extract_header_tag_block(len: u32) -> i32 {
     arena::put_text(&block.tags.join("\n"))
 }
 
-// ── Preview + image rules ───────────────────────────────────────────────────
-
-#[wasm_bindgen(js_name = makePreview)]
-pub fn make_preview(len: u32) -> i32 {
-    arena::put_text(&model::make_preview(arena::input(len)))
-}
-
-#[wasm_bindgen(js_name = isImageFilename)]
-pub fn is_image_filename(len: u32) -> i32 {
-    model::is_image_filename(arena::input(len)) as i32
-}
-
 // ── Wikilink rules ──────────────────────────────────────────────────────────
-
-#[wasm_bindgen(js_name = noteIdLeaf)]
-pub fn note_id_leaf(len: u32) -> i32 {
-    arena::put_text(model::note_id_leaf(arena::input(len)))
-}
 
 #[wasm_bindgen(js_name = shortestUniqueSuffix)]
 pub fn shortest_unique_suffix(len: u32, count: u32) -> i32 {
@@ -498,10 +347,10 @@ pub fn rewrite_wikilinks(len: u32, count: u32) -> i32 {
 
 // ── Tests ───────────────────────────────────────────────────────────────────
 //
-// Only the offset mapping, the kind tables, and the JSON writer are testable
-// on the host (everything else either forwards in one line to a crate with its
-// own tests, or needs the arena, which only JavaScript writes); the boundary
-// itself is covered end-to-end by the TypeScript conformance suite.
+// Only the offset mapping and the kind tables are testable on the host
+// (everything else either forwards in one line to a crate with its own tests,
+// or needs the arena, which only JavaScript writes); the boundary itself is
+// covered end-to-end by the TypeScript conformance suite.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,30 +398,12 @@ mod tests {
     /// produce needs one, and the title catalog must sit inside the full order.
     #[test]
     fn issue_kind_indices_are_total() {
-        for kind in &ALL_ISSUE_KINDS {
+        for kind in &model::FILENAME_ISSUE_KINDS {
             assert!(issue_kind_index(kind) >= 0, "{kind:?}");
         }
         for kind in &model::TITLE_ISSUE_KINDS {
             assert!(title_issue_index(kind) >= 0, "{kind:?}");
-            assert!(ALL_ISSUE_KINDS.contains(kind), "{kind:?}");
+            assert!(model::FILENAME_ISSUE_KINDS.contains(kind), "{kind:?}");
         }
-    }
-
-    /// The constants blob is hand-written JSON over regex sources full of
-    /// backslashes and quotes, so prove the escaping survives a round trip.
-    #[test]
-    fn rule_constants_json_escapes_regex_sources() {
-        let mut out = String::new();
-        json_quoted(&mut out, "a\"b\\c\nd\te\u{1}f");
-        assert_eq!(out, r#""a\"b\\c\nd\te\u0001f""#);
-
-        let json = build_rule_constants_json();
-        assert!(json.starts_with('{') && json.ends_with('}'));
-        // The two values most likely to break a naive writer.
-        assert!(json.contains(r#""forbiddenTitleCharsVisible":"<>:\"/\\|?*""#));
-        assert!(json.contains(r#""identitySafeTitleFlags":"i""#));
-        // No trailing comma before either closer.
-        assert!(!json.contains(",}"));
-        assert!(!json.contains(",]"));
     }
 }

@@ -9,7 +9,7 @@
 #   futo_notes_wasm.d.ts     its types
 #   futo_notes_wasm_bg.wasm  the module itself
 #   bytes.ts                 the module base64-encoded as a TS string
-#   constants.ts             the rule constants, read out of the module
+#   constants.ts             the rule constants, resolved on the HOST
 #
 # bytes.ts is what the SINGLE-FILE native editor bundle imports: there is
 # nowhere for it to fetch a .wasm from. The main app build imports the .wasm
@@ -109,7 +109,16 @@ if [ "$PROFILE" = "wasm-rules" ]; then
     "$OUT_DIR/futo_notes_wasm_bg.wasm" -o "$OUT_DIR/futo_notes_wasm_bg.wasm"
 fi
 
-echo "==> emitting bytes.ts + constants.ts"
+echo "==> emitting bytes.ts"
 node "$ROOT/scripts/emit-wasm-artifacts.mjs" "$OUT_DIR"
+
+# The constants are compile-time values, so a HOST build resolves them; the
+# module never carries a JSON writer. `env -u RUSTFLAGS` because the panic-path
+# remapping exported above is for the wasm artifact only, and leaving it set
+# would invalidate the whole host cargo cache on every run.
+echo "==> emitting constants.ts"
+env -u RUSTFLAGS FUTO_WASM_CONSTANTS_OUT="$OUT_DIR/constants.ts" \
+  cargo test --manifest-path "$ROOT/Cargo.toml" \
+  -p futo-notes-wasm --test rule_constants --quiet
 
 echo "==> done: $OUT_DIR"

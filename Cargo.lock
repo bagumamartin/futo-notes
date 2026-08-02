@@ -1731,6 +1731,7 @@ name = "futo-notes-wasm"
 version = "0.1.0"
 dependencies = [
  "futo-notes-model",
+ "serde_json",
  "wasm-bindgen",
 ]
 

@@ -147,6 +147,20 @@ impl FilenameIssueKind {
     }
 }
 
+/// Every [`FilenameIssueKind`], in the order a projection indexes into. It
+/// lets an issue cross a language boundary as one integer, with the names
+/// spelled once — here, beside the enum they enumerate.
+pub const FILENAME_ISSUE_KINDS: [FilenameIssueKind; 8] = [
+    FilenameIssueKind::ForbiddenChars,
+    FilenameIssueKind::LeadingDots,
+    FilenameIssueKind::TrailingDots,
+    FilenameIssueKind::TooLong,
+    FilenameIssueKind::Empty,
+    FilenameIssueKind::ReservedName,
+    FilenameIssueKind::CaseCollision,
+    FilenameIssueKind::DepthExceeded,
+];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilenameIssue {
     pub kind: FilenameIssueKind,
