@@ -11,6 +11,8 @@
 // state needs it synchronously (optimistic cache updates); routing it through
 // Tauri IPC would add a round-trip on the list hot path.
 
+import { memoizeByString } from './ruleCache';
+
 /** Max preview length in Unicode scalar values (code points), matching Rust. */
 export const PREVIEW_MAX_CHARS = 100;
 
@@ -31,7 +33,13 @@ export const PREVIEW_MAX_CHARS = 100;
  * budget is spent on visible content, not on whitespace that gets dropped.
  */
 export function makePreview(content: string): string {
+  return previews(content);
+}
+
+// The note list re-derives a preview for every visible row on every store
+// update, almost always from unchanged content. Sized for a long list.
+const previews = memoizeByString(512, (content: string): string => {
   const collapsed = content.replace(/\r\n/g, ' ').replace(/\n/g, ' ').replace(/\t/g, ' ');
   const trimmed = collapsed.trim();
   return Array.from(trimmed).slice(0, PREVIEW_MAX_CHARS).join('');
-}
+});

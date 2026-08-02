@@ -3,6 +3,8 @@
  * Used by both client and server.
  */
 
+import { memoizeByString } from './ruleCache';
+
 /**
  * The visible (non-control) characters forbidden in a title. Exported so the
  * native title-spec generator (`scripts/gen-title-spec.ts`) can derive
@@ -103,6 +105,10 @@ export interface FilenameIssue {
  * boundary reuses it to heal peer-pushed names. Does not silently truncate.
  */
 export function sanitizeTitle(title: string): string {
+  return sanitized(title);
+}
+
+const sanitized = memoizeByString(256, (title: string): string => {
   let result = title.replace(FORBIDDEN_CHARS_RE, '').trim();
   result = result.replace(/^\.+|\.+$/g, '').trim();
   if (!result) return FALLBACK_TITLE;
@@ -111,13 +117,26 @@ export function sanitizeTitle(title: string): string {
     return dot >= 0 ? `${result.slice(0, dot)}_${result.slice(dot)}` : `${result}_`;
   }
   return result;
-}
+});
 
 /**
  * Validate a title and return a list of specific issues found.
  * Does NOT modify the title — use sanitizeTitle() for that.
  */
 export function validateTitle(title: string): FilenameIssue[] {
+  // A fresh array every call: `validateFolderName` appends to what it gets
+  // back, and the cached issues are shared. Frozen for the same reason — a
+  // mutated issue would otherwise silently corrupt every later answer.
+  return validated(title).slice();
+}
+
+const validated = memoizeByString(256, (title: string): readonly FilenameIssue[] => {
+  const issues = titleIssues(title);
+  for (const issue of issues) Object.freeze(issue);
+  return issues;
+});
+
+function titleIssues(title: string): FilenameIssue[] {
   const issues: FilenameIssue[] = [];
 
   if (!title.trim()) {
@@ -158,7 +177,7 @@ export function validateTitle(title: string): FilenameIssue[] {
 
 /** Convenience: returns true if the title has no validation issues. */
 export function isValidTitle(title: string): boolean {
-  return validateTitle(title).length === 0;
+  return validated(title).length === 0;
 }
 
 /**
