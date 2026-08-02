@@ -42,35 +42,25 @@ pub const H_U8_PTR: usize = 6;
 pub const H_U8_LEN: usize = 7;
 const HEADER_SLOTS: usize = 8;
 
-static mut HEADER: [u32; HEADER_SLOTS] = [0; HEADER_SLOTS];
-static mut INPUT: Vec<u8> = Vec::new();
-static mut ARGS: Vec<i32> = Vec::new();
-static mut OUT_I32: Vec<i32> = Vec::new();
-static mut OUT_U8: Vec<u8> = Vec::new();
-
-fn header() -> &'static mut [u32; HEADER_SLOTS] {
-    // SAFETY: see the module header — one thread, no re-entrancy.
-    unsafe { &mut *addr_of_mut!(HEADER) }
+/// The buffers themselves, each with the accessor that hands out its borrow.
+/// `addr_of_mut!` rather than `&mut STATIC` because a reference to a mutable
+/// static is a hard error; the SAFETY argument is the module header's.
+macro_rules! buffers {
+    ($($accessor:ident => $buffer:ident: $ty:ty = $init:expr;)*) => { $(
+        static mut $buffer: $ty = $init;
+        fn $accessor() -> &'static mut $ty {
+            // SAFETY: see the module header — one thread, no re-entrancy.
+            unsafe { &mut *addr_of_mut!($buffer) }
+        }
+    )* };
 }
 
-fn input_buffer() -> &'static mut Vec<u8> {
-    // SAFETY: as above.
-    unsafe { &mut *addr_of_mut!(INPUT) }
-}
-
-fn args_buffer() -> &'static mut Vec<i32> {
-    // SAFETY: as above.
-    unsafe { &mut *addr_of_mut!(ARGS) }
-}
-
-fn out_i32() -> &'static mut Vec<i32> {
-    // SAFETY: as above.
-    unsafe { &mut *addr_of_mut!(OUT_I32) }
-}
-
-fn out_u8() -> &'static mut Vec<u8> {
-    // SAFETY: as above.
-    unsafe { &mut *addr_of_mut!(OUT_U8) }
+buffers! {
+    header => HEADER: [u32; HEADER_SLOTS] = [0; HEADER_SLOTS];
+    input_buffer => INPUT: Vec<u8> = Vec::new();
+    args_buffer => ARGS: Vec<i32> = Vec::new();
+    out_i32 => OUT_I32: Vec<i32> = Vec::new();
+    out_u8 => OUT_U8: Vec<u8> = Vec::new();
 }
 
 /// Address of the header. Fixed for the life of the module, so JavaScript
