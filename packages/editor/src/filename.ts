@@ -44,39 +44,9 @@ export const FORBIDDEN_CHARS_RE = new RegExp(
 );
 
 /**
- * The fast-path guard: a title matching this is one that BOTH title rules
- * provably leave alone, so the editor answers without crossing into wasm at
- * all.
- *
- * The pattern is composed in Rust beside the rules it guards
- * (`IDENTITY_SAFE_TITLE_PATTERN`) — a guard hand-written here would be exactly
- * the second copy of the rules this package exists to not have. Soundness is
- * proved on both sides: `identity_safe_titles_are_untouched_by_both_title_rules`
- * walks every Unicode scalar in Rust, and `wasm/guards.test.ts` holds this
- * compiled JavaScript regex to that same Rust predicate over every fixture
- * input plus a seeded fuzz corpus.
- *
- * Conservative in one direction only: a title it rejects may still be
- * untouched, and simply pays for the real call.
- */
-const IDENTITY_SAFE_TITLE_RE = new RegExp(
-  RULE_CONSTANTS.identitySafeTitlePattern,
-  RULE_CONSTANTS.identitySafeTitleFlags,
-);
-
-/**
- * Only run the guard on titles this short. Purely an economic threshold, not a
- * rule: `RegExp.test` costs ~12 ns fixed plus ~0.8 ns per character, while the
- * call it avoids is a flat ~30 ns, so past roughly sixty characters the guard
- * is more expensive than the thing it is guarding. Skipping it is always safe
- * — it only ever means the real rule runs.
- */
-const GUARD_LIMIT = 64;
-
-/**
- * Caches for the two title rules the guard cannot answer. See `wasm/memo.ts`
- * for why this is the last lever rather than the first; the sizes are "more
- * than a session's worth of distinct titles", not tuned.
+ * Caches for the two title rules the editor asks over and over. See
+ * `wasm/memo.ts` for why; the sizes are "more than a session's worth of
+ * distinct titles", not tuned.
  */
 const sanitized = new BoundedCache<string>(256);
 const validated = new BoundedCache<number[]>(256);
@@ -157,7 +127,6 @@ export function isWindowsReservedName(name: string): boolean {
  * boundary reuses it to heal peer-pushed names. Does not silently truncate.
  */
 export function sanitizeTitle(title: string): string {
-  if (title.length <= GUARD_LIMIT && IDENTITY_SAFE_TITLE_RE.test(title)) return title;
   const cached = sanitized.get(title);
   if (cached !== undefined) return cached;
   // -1 means the rule changed nothing, so the string never crosses back.
@@ -170,7 +139,6 @@ export function sanitizeTitle(title: string): string {
  * Does NOT modify the title — use sanitizeTitle() for that.
  */
 export function validateTitle(title: string): FilenameIssue[] {
-  if (title.length <= GUARD_LIMIT && IDENTITY_SAFE_TITLE_RE.test(title)) return [];
   const cached = validated.get(title);
   const kinds = cached ?? validateTitleKinds(title);
   // Fresh objects every time: `FilenameIssue[]` is a plain mutable array and
@@ -191,7 +159,6 @@ function validateTitleKinds(title: string): number[] {
 
 /** Convenience: returns true if the title has no validation issues. */
 export function isValidTitle(title: string): boolean {
-  if (title.length <= GUARD_LIMIT && IDENTITY_SAFE_TITLE_RE.test(title)) return true;
   return flatOps().isValidTitle(writeInput(title)) !== 0;
 }
 

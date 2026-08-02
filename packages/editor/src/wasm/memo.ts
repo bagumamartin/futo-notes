@@ -1,9 +1,9 @@
 // A bounded cache for the pure string-keyed rules.
 //
-// This is the LEAST principled of the three things that make the rule calls
-// fast (flat marshaling and the Rust-published guards are the other two), so
-// it is applied last and only where those two left a rule short of the
-// hand-written TypeScript it replaced. What justifies it at all is that the
+// This is the LESS principled of the two things that make the rule calls fast
+// (flat marshaling is the other), so it is applied last and only where that
+// one left a rule short of the hand-written TypeScript it replaced. What
+// justifies it at all is that the
 // rules are pure functions of one string, and an editor asks the same question
 // about the same string over and over: every keystroke in a note re-scans
 // lines that did not change, and every render of the title bar re-validates a

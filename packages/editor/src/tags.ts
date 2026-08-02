@@ -32,29 +32,6 @@ import { flatOps, outAt, outText, outTextParts, outWords, writeInput } from './w
 import { BoundedCache } from './wasm/memo';
 
 /**
- * The fast-path guard for the two scanning rules. Every tag match contains a
- * `#` by construction, so a document without one has no tags and needs no
- * boundary crossing at all — which is the common case for prose notes and for
- * every keystroke in one. `a_document_without_a_hash_has_no_tags` in
- * `futo-notes-model` is the proof; `TAG_START` comes from the pattern Rust
- * publishes rather than being retyped here.
- */
-const TAG_START: string = RULE_CONSTANTS.tagStart;
-
-/**
- * Only look for [`TAG_START`] on documents at least this long. The search is
- * itself O(n), so on a short string it costs about what the scan it might skip
- * would have; the win is on a note body, where one `indexOf` replaces a whole
- * boundary crossing plus a full scan. Purely economic — skipping the guard
- * only ever means the real rule runs.
- */
-const GUARD_LIMIT = 48;
-
-function hasNoTagStart(content: string): boolean {
-  return content.length >= GUARD_LIMIT && content.indexOf(TAG_START) < 0;
-}
-
-/**
  * Cache for the line-level tag scan. Sized for "every visible line of a note,
  * a few times over" — the editor re-scans unchanged lines on every keystroke.
  * See `wasm/memo.ts`.
@@ -108,12 +85,11 @@ export interface TagMatch {
  * Find every `TAG_REGEX` match — name + position — in document order.
  */
 export function scanTags(content: string): TagMatch[] {
-  if (hasNoTagStart(content)) return [];
   const cached = scanned.get(content);
   // A fresh ARRAY every time — callers get one they may push to, sort, or
   // truncate. The matches inside it are shared and frozen: they are value
   // objects, and freezing turns "someone mutated a result" from silent
-  // corruption of a later scan into an immediate error. `guards.test.ts`
+  // corruption of a later scan into an immediate error. `wasm/memo.test.ts`
   // asserts both halves.
   return (cached ?? scanTagsUncached(content)).slice();
 }
@@ -140,7 +116,6 @@ function scanTagsUncached(content: string): readonly TagMatch[] {
  * decorations.
  */
 export function tagRegexMatches(content: string): string[] {
-  if (hasNoTagStart(content)) return [];
   return outTextParts(flatOps().tagRegexMatches(writeInput(content)));
 }
 
@@ -149,7 +124,6 @@ export function tagRegexMatches(content: string): string[] {
  * Returns canonical tags with the # prefix.
  */
 export function extractTags(content: string): string[] {
-  if (hasNoTagStart(content)) return [];
   flatOps().extractTags(writeInput(content));
   const joined = outText();
   return joined === '' ? [] : joined.split('\n');
