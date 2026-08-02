@@ -14,10 +14,6 @@ const CODEMIRROR_CORE = [
   '@codemirror/autocomplete',
   '@codemirror/search',
   '@codemirror/lang-markdown',
-  // The language-data manifest itself is statically imported and tiny — it is
-  // only a table of `import()` thunks. Leaving it out of core would pull every
-  // grammar it names back onto the eager path.
-  '@codemirror/language-data',
   '@lezer/common',
   '@lezer/highlight',
   '@lezer/lr',
