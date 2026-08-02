@@ -46,8 +46,7 @@ let loading: Promise<void> | null = null;
  * concurrently; every caller awaits the same instantiation.
  *
  * Every entry point that can reach a rule must await this before running:
- * `src/main.ts`, `src/editor-embed/main.ts`, the vitest setup files, and
- * `tests/conformance/generate.mjs`.
+ * `src/main.ts`, `src/editor-embed/main.ts`, and the vitest setup files.
  */
 export async function initNoteRules(): Promise<void> {
   if (loaded) return;
