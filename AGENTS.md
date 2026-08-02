@@ -51,8 +51,7 @@ src/                     Shared Svelte 5 app (UI, reactive state, sync coordinat
 crates/  futo-notes-model (pure note rules, no fs) · -core (hashing, E2EE crypto, 3-way merge,
          path safety + atomic files) · -store (THE local note engine: vault/migrations/workflows/
          owned search) · -sync (E2EE orchestrator, push-first run_sync, SSE) · -search (Tantivy
-         BM25 + indexer) · -ffi (UniFFI projection; generated bindings gitignored) ·
-         -wasm (the hot-path rules as WebAssembly for the web editor; output gitignored)
+         BM25 + indexer) · -ffi (UniFFI) · -wasm (hot-path rules → the web editor; both gitignored)
 apps/{tauri,ios,android} desktop shell + the two native shells (generated dirs gitignored)
 packages/editor/         hot-path rule projection (wasm) + futoBridge contract + toolbar manifest
 docs/spec/               behavioral source of truth for all three apps
@@ -64,13 +63,9 @@ tests/, markdown-spec/, factory/   E2E + sync harness, editor fixtures, Obsidian
 1. Note rule or filesystem mutation on the note tree → **Rust** (`futo-notes-model`/`-core`), via
    `notes_*`/`search_*` Tauri commands (desktop) or the `futo-notes-ffi` facade (native). Never
    re-implement it in TS/Swift/Kotlin.
-2. **Per-keystroke** note rule (title/tag/id/preview/image) → still **Rust**. `packages/editor/src/*`
-   (reached via `src/lib/rules.ts`) is a thin **projection**: the Rust rules are compiled to
-   WebAssembly by `crates/futo-notes-wasm`, and the TS exports are wrappers that call in
-   synchronously. Never put a rule body there. `just wasm-rules` builds the module; its output is
-   gitignored, so a fresh checkout runs it once before `just build`, and again after any Rust rule
-   change. Every entry point awaits `initNoteRules()` before mounting. `tests/conformance/*` still
-   gates the surface — it now proves the projection instead of pinning a twin.
+2. **Per-keystroke** note rule (title/tag/id/preview/image) → still **Rust**, called synchronously
+   from TS via `crates/futo-notes-wasm` (`just wasm-rules`; output gitignored, entries await
+   `initNoteRules()`). `packages/editor/src/*` holds wrappers ONLY; `tests/conformance/*` gates them.
 3. View / reactive state / sync coordination / platform shell → **TS** (`src/lib`). `notesCache` in
    `notes.svelte.ts` is the single reactive source of truth, and it is a projection — apply only the
    complete `LocalNoteMutation` Rust returns (collision outcomes + backlink rewrites included).
