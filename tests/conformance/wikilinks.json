@@ -582,6 +582,16 @@
             ]
           },
           "expected": "foo"
+        },
+        {
+          "input": {
+            "targetId": "x/A/B/grocery",
+            "allIds": [
+              "x/A/B/grocery",
+              "A/B/grocery"
+            ]
+          },
+          "expected": "x/A/B/grocery"
         }
       ]
     },
@@ -939,6 +949,35 @@
             "text": "check [[Other/bar]] not [[Specs/folder-support]]",
             "rewrites": 1
           }
+        },
+        {
+          "input": {
+            "text": "see [[folder-support]] please",
+            "oldId": "Specs/folder-support",
+            "newId": "Specs/folders",
+            "allIds": [
+              "Specs/folder-support",
+              "Other/foo"
+            ]
+          },
+          "expected": {
+            "text": "see [[Specs/folders]] please",
+            "rewrites": 1
+          }
+        }
+      ]
+    },
+    {
+      "op": "noteIdLeaf",
+      "fn": "noteIdLeaf",
+      "cases": [
+        {
+          "input": "foo",
+          "expected": "foo"
+        },
+        {
+          "input": "a/b/foo",
+          "expected": "foo"
         }
       ]
     }

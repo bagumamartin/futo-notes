@@ -1,81 +1,83 @@
+// Wikilink rules — conformance test (TypeScript side).
+//
+// Reads tests/conformance/wikilinks.json (also read by
+// crates/futo-notes-model/tests/conformance.rs) and asserts the TS wrapper
+// (./wikilinks.ts) reproduces every `expected` output. A rule that drifts in
+// either language fails here or there.
+//
+// `findWikilinks` returns UTF-16 offsets into the JS string, which have no
+// cross-language-stable representation (the Rust side carries byte offsets —
+// see wikilinks.rs's WikilinkOccurrence doc comment), so its position/shape
+// behavior is pinned directly below instead of through the fixture.
+
 import { describe, it, expect } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
 import {
+  noteIdLeaf,
   shortestUniqueSuffix,
   resolveWikilink,
   findWikilinks,
   rewriteWikilinks,
-  noteIdLeaf,
 } from './wikilinks';
 
-describe('noteIdLeaf', () => {
-  it('returns leaf component', () => {
-    expect(noteIdLeaf('foo')).toBe('foo');
-    expect(noteIdLeaf('a/b/foo')).toBe('foo');
-  });
-});
+const CONFORMANCE_DIR = join(dirname(fileURLToPath(import.meta.url)), '../../../tests/conformance');
 
-describe('shortestUniqueSuffix', () => {
-  it('returns leaf when leaf is unique', () => {
-    const ids = ['A/Specs/foo', 'B/bar', 'baz'];
-    expect(shortestUniqueSuffix('A/Specs/foo', ids)).toBe('foo');
-    expect(shortestUniqueSuffix('B/bar', ids)).toBe('bar');
-    expect(shortestUniqueSuffix('baz', ids)).toBe('baz');
-  });
+// Dispatch a language-neutral op name → the actual TS computation.
+const OPS: Record<string, (input: unknown) => unknown> = {
+  noteIdLeaf: (i) => noteIdLeaf(i as string),
+  resolveWikilink: (i) => {
+    const { target, allIds } = i as { target: string; allIds: string[] };
+    return resolveWikilink(target, allIds);
+  },
+  shortestUniqueSuffix: (i) => {
+    const { targetId, allIds } = i as { targetId: string; allIds: string[] };
+    return shortestUniqueSuffix(targetId, allIds);
+  },
+  rewriteWikilinks: (i) => {
+    const { text, oldId, newId, allIds } = i as {
+      text: string;
+      oldId: string;
+      newId: string;
+      allIds: string[];
+    };
+    return rewriteWikilinks(text, oldId, newId, allIds);
+  },
+};
 
-  it('extends suffix until unique (spec example)', () => {
-    const ids = ['A/B/grocery', 'A/C/grocery', 'D/grocery'];
-    expect(shortestUniqueSuffix('A/B/grocery', ids)).toBe('B/grocery');
-    expect(shortestUniqueSuffix('A/C/grocery', ids)).toBe('C/grocery');
-    expect(shortestUniqueSuffix('D/grocery', ids)).toBe('D/grocery');
-  });
+interface Case {
+  input: unknown;
+  expected: unknown;
+}
+interface Group {
+  op: string;
+  fn: string;
+  cases: Case[];
+}
+interface Fixture {
+  description: string;
+  groups: Group[];
+}
 
-  it('falls back to full ID when no shorter suffix is unique', () => {
-    const ids = ['x/A/B/grocery', 'A/B/grocery'];
-    expect(shortestUniqueSuffix('x/A/B/grocery', ids)).toBe('x/A/B/grocery');
-  });
+const fixture: Fixture = JSON.parse(
+  readFileSync(join(CONFORMANCE_DIR, 'wikilinks.json'), 'utf8'),
+) as Fixture;
 
-  it('handles single-note vault', () => {
-    expect(shortestUniqueSuffix('foo', ['foo'])).toBe('foo');
-    expect(shortestUniqueSuffix('a/foo', ['a/foo'])).toBe('foo');
-  });
-});
-
-describe('resolveWikilink', () => {
-  it('resolves exact full path', () => {
-    const ids = ['Specs/folder', 'A/B/foo'];
-    expect(resolveWikilink('Specs/folder', ids)).toBe('Specs/folder');
-    expect(resolveWikilink('A/B/foo', ids)).toBe('A/B/foo');
-  });
-
-  it('resolves a unique bare filename (legacy)', () => {
-    const ids = ['Specs/folder-support', 'A/foo'];
-    expect(resolveWikilink('folder-support', ids)).toBe('Specs/folder-support');
-    expect(resolveWikilink('foo', ids)).toBe('A/foo');
-  });
-
-  it('returns null for ambiguous bare filename', () => {
-    const ids = ['A/grocery', 'B/grocery'];
-    expect(resolveWikilink('grocery', ids)).toBeNull();
-  });
-
-  it('returns null for absent target', () => {
-    const ids = ['Specs/folder'];
-    expect(resolveWikilink('does-not-exist', ids)).toBeNull();
-  });
-
-  it('resolves a unique multi-component path-suffix', () => {
-    const ids = ['x/Specs/folder', 'Other/y'];
-    expect(resolveWikilink('Specs/folder', ids)).toBe('x/Specs/folder');
-  });
-
-  it('returns null for ambiguous multi-component suffix', () => {
-    const ids = ['x/Specs/folder', 'y/Specs/folder'];
-    expect(resolveWikilink('Specs/folder', ids)).toBeNull();
-  });
-
-  it('returns null for empty string', () => {
-    expect(resolveWikilink('', ['foo'])).toBeNull();
-  });
+describe(`conformance: wikilinks (${fixture.description})`, () => {
+  for (const group of fixture.groups) {
+    const op = OPS[group.op];
+    it(`has a dispatcher for op "${group.op}"`, () => {
+      expect(op, `missing OPS entry for ${group.op}`).toBeTypeOf('function');
+    });
+    if (!op) continue;
+    for (const [i, c] of group.cases.entries()) {
+      it(`${group.op}[${i}] ${JSON.stringify(c.input)?.slice(0, 60)}`, () => {
+        expect(op(c.input)).toEqual(c.expected);
+      });
+    }
+  }
 });
 
 describe('findWikilinks', () => {
@@ -97,63 +99,5 @@ describe('findWikilinks', () => {
 
   it('returns empty for no wikilinks', () => {
     expect(findWikilinks('plain text only')).toEqual([]);
-  });
-});
-
-describe('rewriteWikilinks', () => {
-  it('rewrites full-path target on rename', () => {
-    const ids = ['Specs/folder-support', 'Other/foo'];
-    const text = 'see [[Specs/folder-support]] for details';
-    const result = rewriteWikilinks(text, 'Specs/folder-support', 'Specs/folders', ids);
-    expect(result.text).toBe('see [[Specs/folders]] for details');
-    expect(result.rewrites).toBe(1);
-  });
-
-  it('rewrites legacy bare filename when unique', () => {
-    const ids = ['Specs/folder-support', 'Other/foo'];
-    const text = 'see [[folder-support]] please';
-    const result = rewriteWikilinks(text, 'Specs/folder-support', 'Specs/folders', ids);
-    expect(result.text).toBe('see [[Specs/folders]] please');
-    expect(result.rewrites).toBe(1);
-  });
-
-  it('does not rewrite ambiguous bare filename', () => {
-    const ids = ['A/grocery', 'B/grocery'];
-    const text = 'shop [[grocery]] today';
-    const result = rewriteWikilinks(text, 'A/grocery', 'A/store', ids);
-    expect(result.text).toBe('shop [[grocery]] today');
-    expect(result.rewrites).toBe(0);
-  });
-
-  it('does not touch unrelated wikilinks', () => {
-    const ids = ['Specs/folder-support', 'Other/foo'];
-    const text = 'check [[Other/foo]] not [[Specs/folder-support]]';
-    const result = rewriteWikilinks(text, 'Other/foo', 'Other/bar', ids);
-    expect(result.text).toBe('check [[Other/bar]] not [[Specs/folder-support]]');
-    expect(result.rewrites).toBe(1);
-  });
-
-  it('handles multiple occurrences', () => {
-    const ids = ['Specs/folder-support'];
-    const text = '[[folder-support]] and again [[folder-support]]';
-    const result = rewriteWikilinks(text, 'Specs/folder-support', 'Specs/folders', ids);
-    expect(result.text).toBe('[[Specs/folders]] and again [[Specs/folders]]');
-    expect(result.rewrites).toBe(2);
-  });
-
-  it('returns text unchanged when no rewrites apply', () => {
-    const ids = ['Specs/folder-support'];
-    const text = 'plain text [[Other/foo]] only';
-    const result = rewriteWikilinks(text, 'Specs/folder-support', 'Specs/folders', ids);
-    expect(result.text).toBe(text);
-    expect(result.rewrites).toBe(0);
-  });
-
-  it('handles a folder rename that moves multiple notes', () => {
-    const ids = ['Specs/a', 'Specs/b', 'Other/c'];
-    const text = 'see [[Specs/a]] and [[Specs/b]] but not [[Other/c]]';
-    let { text: out } = rewriteWikilinks(text, 'Specs/a', 'Designs/a', ids);
-    out = rewriteWikilinks(out, 'Specs/b', 'Designs/b', ids).text;
-    expect(out).toBe('see [[Designs/a]] and [[Designs/b]] but not [[Other/c]]');
   });
 });

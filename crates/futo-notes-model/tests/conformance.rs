@@ -168,6 +168,7 @@ fn run_op(op: &str, input: &Value) -> Json {
             ])
         }
         "makePreview" => Json::Str(model::make_preview(&s())),
+        "noteIdLeaf" => Json::Str(model::note_id_leaf(&s()).to_owned()),
         "resolveWikilink" => match model::resolve_wikilink(&field("target"), &ids("allIds")) {
             Some(id) => Json::Str(id),
             None => Json::Null,
