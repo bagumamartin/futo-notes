@@ -566,7 +566,7 @@ mod tests {
         json_quoted(&mut out, "a\"b\\c\nd\te\u{1}f");
         assert_eq!(out, r#""a\"b\\c\nd\te\u0001f""#);
 
-        let json = rule_constants_json();
+        let json = build_rule_constants_json();
         assert!(json.starts_with('{') && json.ends_with('}'));
         // The two values most likely to break a naive writer.
         assert!(json.contains(r#""forbiddenTitleCharsVisible":"<>:\"/\\|?*""#));
