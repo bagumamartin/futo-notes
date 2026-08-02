@@ -7,7 +7,8 @@
   "exports": {
     ".": "./src/index.ts",
     "./bridge": "./src/bridge.ts",
-    "./wasm": "./src/wasm/index.ts"
+    "./wasm": "./src/wasm/index.ts",
+    "./wasm/flat": "./src/wasm/flat.ts"
   },
   "scripts": {
     "build:editor": "vite build --config ../../vite.editor.config.ts",

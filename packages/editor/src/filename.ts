@@ -13,7 +13,17 @@
  * file) need no changes.
  */
 
-import { RULE_CONSTANTS, rules } from './wasm';
+import { RULE_CONSTANTS } from './wasm';
+import {
+  flatOps,
+  outAt,
+  outText,
+  outTextParts,
+  outWords,
+  writeInput,
+  writeInputList,
+} from './wasm/flat';
+import { BoundedCache } from './wasm/memo';
 
 /**
  * The visible (non-control) characters forbidden in a title. The native
@@ -32,6 +42,44 @@ export const FORBIDDEN_CHARS_RE = new RegExp(
   RULE_CONSTANTS.forbiddenTitleCharsPattern,
   RULE_CONSTANTS.forbiddenTitleCharsFlags,
 );
+
+/**
+ * The fast-path guard: a title matching this is one that BOTH title rules
+ * provably leave alone, so the editor answers without crossing into wasm at
+ * all.
+ *
+ * The pattern is composed in Rust beside the rules it guards
+ * (`IDENTITY_SAFE_TITLE_PATTERN`) — a guard hand-written here would be exactly
+ * the second copy of the rules this package exists to not have. Soundness is
+ * proved on both sides: `identity_safe_titles_are_untouched_by_both_title_rules`
+ * walks every Unicode scalar in Rust, and `wasm/guards.test.ts` holds this
+ * compiled JavaScript regex to that same Rust predicate over every fixture
+ * input plus a seeded fuzz corpus.
+ *
+ * Conservative in one direction only: a title it rejects may still be
+ * untouched, and simply pays for the real call.
+ */
+const IDENTITY_SAFE_TITLE_RE = new RegExp(
+  RULE_CONSTANTS.identitySafeTitlePattern,
+  RULE_CONSTANTS.identitySafeTitleFlags,
+);
+
+/**
+ * Only run the guard on titles this short. Purely an economic threshold, not a
+ * rule: `RegExp.test` costs ~12 ns fixed plus ~0.8 ns per character, while the
+ * call it avoids is a flat ~30 ns, so past roughly sixty characters the guard
+ * is more expensive than the thing it is guarding. Skipping it is always safe
+ * — it only ever means the real rule runs.
+ */
+const GUARD_LIMIT = 64;
+
+/**
+ * Caches for the two title rules the guard cannot answer. See `wasm/memo.ts`
+ * for why this is the last lever rather than the first; the sizes are "more
+ * than a session's worth of distinct titles", not tuned.
+ */
+const sanitized = new BoundedCache<string>(256);
+const validated = new BoundedCache<number[]>(256);
 
 /** Human-readable list of forbidden characters for UI messages. */
 export const FORBIDDEN_CHARS_DISPLAY: string = RULE_CONSTANTS.forbiddenTitleCharsDisplay;
@@ -72,9 +120,44 @@ export interface FilenameIssue {
   message: string;
 }
 
+/**
+ * The issue kinds an integer on the wire indexes into and — for the title
+ * rule, whose message is fixed per kind — the messages too. Both published by
+ * Rust, so a title issue crosses the boundary as nothing but a number.
+ */
+const ISSUE_KINDS = RULE_CONSTANTS.filenameIssueKinds as readonly FilenameIssueKind[];
+const TITLE_ISSUE_KINDS = RULE_CONSTANTS.titleIssueKinds as readonly FilenameIssueKind[];
+const TITLE_ISSUE_MESSAGES = RULE_CONSTANTS.titleIssueMessages as readonly string[];
+
+function titleIssue(index: number): FilenameIssue {
+  return { kind: TITLE_ISSUE_KINDS[index], message: TITLE_ISSUE_MESSAGES[index] };
+}
+
+/**
+ * The folder validators carry a context-dependent message per issue, so each
+ * one crosses as `[kindIndex, byteLength]` plus its own bytes.
+ */
+function readIssues(count: number): FilenameIssue[] {
+  const messages = outTextParts(count, 2, 1);
+  const numbers = outWords();
+  const base = outAt(0);
+  const issues: FilenameIssue[] = new Array<FilenameIssue>(count);
+  for (let index = 0; index < count; index += 1) {
+    issues[index] = { kind: ISSUE_KINDS[numbers[base + index * 2]], message: messages[index] };
+  }
+  return issues;
+}
+
+/** Collect a list-shaped rule's arguments: a leading string, then the rest. */
+function withLeading(first: string, rest: Iterable<string>): string[] {
+  const parts = [first];
+  for (const item of rest) parts.push(item);
+  return parts;
+}
+
 /** True if `name` (sans extension) is a Windows-reserved device name. */
 export function isWindowsReservedName(name: string): boolean {
-  return rules().isWindowsReservedName(name);
+  return flatOps().isWindowsReservedName(writeInput(name)) !== 0;
 }
 
 /**
@@ -86,7 +169,12 @@ export function isWindowsReservedName(name: string): boolean {
  * boundary reuses it to heal peer-pushed names. Does not silently truncate.
  */
 export function sanitizeTitle(title: string): string {
-  return rules().sanitizeTitle(title);
+  if (title.length <= GUARD_LIMIT && IDENTITY_SAFE_TITLE_RE.test(title)) return title;
+  const cached = sanitized.get(title);
+  if (cached !== undefined) return cached;
+  // -1 means the rule changed nothing, so the string never crosses back.
+  const result = flatOps().sanitizeTitle(writeInput(title)) < 0 ? title : outText();
+  return sanitized.set(title, result);
 }
 
 /**
@@ -94,12 +182,29 @@ export function sanitizeTitle(title: string): string {
  * Does NOT modify the title — use sanitizeTitle() for that.
  */
 export function validateTitle(title: string): FilenameIssue[] {
-  return rules().validateTitle(title) as FilenameIssue[];
+  if (title.length <= GUARD_LIMIT && IDENTITY_SAFE_TITLE_RE.test(title)) return [];
+  const cached = validated.get(title);
+  const kinds = cached ?? validateTitleKinds(title);
+  // Fresh objects every time: `FilenameIssue[]` is a plain mutable array and
+  // callers may treat it as one, so the cache holds the kind indices only.
+  const issues: FilenameIssue[] = new Array<FilenameIssue>(kinds.length);
+  for (let index = 0; index < kinds.length; index += 1) issues[index] = titleIssue(kinds[index]);
+  return issues;
+}
+
+function validateTitleKinds(title: string): number[] {
+  const count = flatOps().validateTitle(writeInput(title));
+  const numbers = outWords();
+  const base = outAt(0);
+  const kinds: number[] = new Array<number>(count);
+  for (let index = 0; index < count; index += 1) kinds[index] = numbers[base + index];
+  return validated.set(title, kinds);
 }
 
 /** Convenience: returns true if the title has no validation issues. */
 export function isValidTitle(title: string): boolean {
-  return rules().isValidTitle(title);
+  if (title.length <= GUARD_LIMIT && IDENTITY_SAFE_TITLE_RE.test(title)) return true;
+  return flatOps().isValidTitle(writeInput(title)) !== 0;
 }
 
 /**
@@ -112,12 +217,12 @@ export function isValidTitle(title: string): boolean {
  * depth) that this single-name check does not have.
  */
 export function validateFolderName(name: string): FilenameIssue[] {
-  return rules().validateFolderName(name) as FilenameIssue[];
+  return readIssues(flatOps().validateFolderName(writeInput(name)));
 }
 
 /** Convenience: returns true if the folder name has no validation issues. */
 export function isValidFolderName(name: string): boolean {
-  return rules().isValidFolderName(name);
+  return flatOps().isValidFolderName(writeInput(name)) !== 0;
 }
 
 /**
@@ -131,7 +236,8 @@ export function hasCaseInsensitiveSiblingCollision(
   name: string,
   siblings: Iterable<string>,
 ): boolean {
-  return rules().hasCaseInsensitiveSiblingCollision(name, Array.from(siblings));
+  const parts = withLeading(name, siblings);
+  return flatOps().hasCaseInsensitiveSiblingCollision(writeInputList(parts), parts.length) !== 0;
 }
 
 /**
@@ -139,12 +245,12 @@ export function hasCaseInsensitiveSiblingCollision(
  * total depth doesn't exceed MAX_FOLDER_DEPTH, no `.` / `..` / empty.
  */
 export function validateFolderPath(relPath: string): FilenameIssue[] {
-  return rules().validateFolderPath(relPath) as FilenameIssue[];
+  return readIssues(flatOps().validateFolderPath(writeInput(relPath)));
 }
 
 /** Returns true if a relative folder path is valid. */
 export function isValidFolderPath(relPath: string): boolean {
-  return rules().isValidFolderPath(relPath);
+  return flatOps().isValidFolderPath(writeInput(relPath)) !== 0;
 }
 
 /**
@@ -154,5 +260,5 @@ export function isValidFolderPath(relPath: string): boolean {
  * filename is excluded from the count.
  */
 export function pathDepth(relPath: string): number {
-  return rules().pathDepth(relPath);
+  return flatOps().pathDepth(writeInput(relPath));
 }

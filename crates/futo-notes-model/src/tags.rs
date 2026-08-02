@@ -38,6 +38,12 @@ pub const TAG_REGEX_PATTERN: &str =
 /// JavaScript flags for [`TAG_REGEX_PATTERN`]: `g`lobal + `m`ultiline.
 pub const TAG_REGEX_FLAGS: &str = "gm";
 
+/// The character every tag match begins with. Published as data so a language
+/// projection can skip the scan entirely for a document that contains none —
+/// the common case for prose notes, and for every keystroke inside one.
+/// `a_document_without_a_hash_has_no_tags` below is the proof.
+pub const TAG_START: char = '#';
+
 /// One [`TAG_REGEX_PATTERN`] match: the captured name and where it sits.
 ///
 /// Offsets are **byte** offsets into the scanned `&str`. The TypeScript
@@ -304,6 +310,26 @@ pub fn tag_regex_matches(content: &str) -> Vec<String> {
 /// regex: the pattern needs a lookbehind, and running it through a
 /// backtracking engine over a ~900 KB note pegged a core for minutes.
 pub fn scan_tags(content: &str) -> Vec<TagMatch> {
+    scan_tag_spans(content)
+        .into_iter()
+        .map(|(start, end)| TagMatch {
+            // Names are ASCII, so `content[start + 1..end]` is a valid slice.
+            name: content[start + 1..end].to_string(),
+            start,
+            end,
+        })
+        .collect()
+}
+
+/// [`scan_tags`] without the names — the canonical form of the scan;
+/// `scan_tags` is the adapter that copies each name out.
+///
+/// Every name is exactly `content[start + 1..end]`
+/// (`tag_names_are_the_slice_between_their_offsets`), so a caller that already
+/// holds the document — the editor's live decorations, via the wasm
+/// projection — never needs the copy, and a 10 KB note stops allocating one
+/// `String` per tag on every keystroke.
+pub fn scan_tag_spans(content: &str) -> Vec<(usize, usize)> {
     let bytes = content.as_bytes();
     let n = bytes.len();
     let mut out = Vec::new();
@@ -330,12 +356,7 @@ pub fn scan_tags(content: &str) -> Vec<TagMatch> {
         }
         // (3) length 1..=50 AND right boundary is EOS / \s / terminator punct.
         if (j - name_start) <= MAX_TAG_LENGTH && tag_right_boundary_ok(content, j) {
-            // Names are ASCII, so `content[name_start..j]` is a valid str slice.
-            out.push(TagMatch {
-                start: i,
-                end: j,
-                name: content[name_start..j].to_string(),
-            });
+            out.push((i, j));
         }
         // No `#` lives inside a name run and the `#` at `i` is handled, so
         // resuming at `j` (the first non-name byte, always > `i`) skips no
@@ -371,8 +392,7 @@ fn tag_right_boundary_ok(s: &str, j: usize) -> bool {
     match s[j..].chars().next() {
         None => true, // end-of-string ($)
         Some(c) => {
-            c.is_whitespace()
-                || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | '}' | ']')
+            c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')' | '}' | ']')
         }
     }
 }
@@ -455,7 +475,8 @@ fn strip_code_regions_full(content: &str) -> String {
     for f in &fence_lines {
         if let Some(open) = open_fences.last() {
             // Closing fence: same char, at least as long, rest blank.
-            if f.marker_char == open.marker_char && f.marker_len >= open.marker_len && f.rest_blank {
+            if f.marker_char == open.marker_char && f.marker_len >= open.marker_len && f.rest_blank
+            {
                 regions.push((open.pos, f.end_of_line));
                 open_fences.pop();
                 continue;
@@ -874,5 +895,83 @@ mod tag_scan_tests {
             "tag extraction on a ~1 MB note must be fast (was {elapsed:?}); \
              a regression here means catastrophic backtracking is back"
         );
+    }
+
+    /// A deterministic corpus of tag-shaped documents, reused by the
+    /// projection-invariant tests below.
+    fn tag_scan_corpus() -> Vec<String> {
+        let mut out: Vec<String> = [
+            "",
+            "no tags here at all",
+            "#recipes #cooking",
+            "#123 #a1 #Z",
+            "#meal-prep #to_do",
+            "# heading\n## heading2",
+            "#tag\n#another",
+            "example.com#section foo#bar",
+            "\u{1f389} note body #alpha and \u{1f38a} #beta",
+            "caf\u{e9} #r\u{e9}sum\u{e9} #plain",
+            "`#code` #real ```\n#fenced\n``` #after",
+            "#a.b, #c; #d) #e]",
+            "#trailing",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        out.push(format!("#{} #ok", "x".repeat(MAX_TAG_LENGTH)));
+        out.push(format!("#{} #ok", "x".repeat(MAX_TAG_LENGTH + 1)));
+        out
+    }
+
+    /// The wasm projection returns tag OFFSETS only and lets JavaScript slice
+    /// the name out of the document it already holds — so the name has to be
+    /// exactly the text between the `#` and the match end, with no
+    /// normalization applied.
+    #[test]
+    fn tag_names_are_the_slice_between_their_offsets() {
+        for content in tag_scan_corpus() {
+            for m in scan_tags(&content) {
+                assert_eq!(&content[m.start + 1..m.end], m.name, "{content:?}");
+                assert_eq!(&content[m.start..m.start + 1], "#", "{content:?}");
+            }
+        }
+    }
+
+    /// The editor's fast-path guard skips the whole boundary when a document
+    /// contains no [`TAG_START`]. Sound because every match begins with one.
+    #[test]
+    fn a_document_without_a_hash_has_no_tags() {
+        assert!(TAG_REGEX_PATTERN.contains(TAG_START));
+        for content in tag_scan_corpus() {
+            if !content.contains(TAG_START) {
+                assert!(scan_tags(&content).is_empty(), "{content:?}");
+                assert!(extract_tags(&content).is_empty(), "{content:?}");
+            }
+            for m in scan_tags(&content) {
+                assert!(content[m.start..].starts_with(TAG_START), "{content:?}");
+            }
+        }
+        for content in ["", "plain prose", "a\nb\tc", "\u{1f389} emoji"] {
+            assert!(!content.contains(TAG_START));
+            assert!(scan_tags(content).is_empty());
+            assert!(extract_tags(content).is_empty());
+        }
+    }
+
+    /// `extractTags` crosses the boundary as one newline-joined block, which is
+    /// only unambiguous because a canonical tag is `#` plus name characters.
+    #[test]
+    fn extracted_tags_never_contain_a_newline() {
+        for content in tag_scan_corpus() {
+            for tag in extract_tags(&content) {
+                assert!(tag.starts_with('#'), "{tag:?}");
+                assert!(
+                    tag[1..]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+                    "{tag:?} is not spelled with tag-name characters"
+                );
+            }
+        }
     }
 }

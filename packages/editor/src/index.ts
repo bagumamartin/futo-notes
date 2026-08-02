@@ -20,6 +20,7 @@ export * from './toolbar';
 //
 // `initNoteRules()` MUST be awaited by every entry point before a rule runs.
 export { initNoteRules, noteRulesReady } from './wasm';
+export { clearRuleCaches } from './wasm/memo';
 export * from './filename';
 export * from './tags';
 export * from './preview';

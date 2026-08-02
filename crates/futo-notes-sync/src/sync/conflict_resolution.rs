@@ -301,7 +301,8 @@ async fn write_conflict_pair(
     current: &Object,
 ) -> Option<(String, ObjectState)> {
     let copy = create_conflict_copy(context, file, local).await?;
-    if try_adopt_remote_conflict_winner(context, file, remote, &remote_name, &copy, current).is_err()
+    if try_adopt_remote_conflict_winner(context, file, remote, &remote_name, &copy, current)
+        .is_err()
     {
         context.summary.failures.push(SyncFailure {
             filename: file.name.clone(),
