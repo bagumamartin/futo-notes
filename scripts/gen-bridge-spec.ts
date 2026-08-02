@@ -9,12 +9,8 @@
 // its generated enum, so adding a message makes the host fail to compile until
 // the handler becomes exhaustive.
 
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { emitGeneratedSpecs } from './generatedSpecs';
 import { BRIDGE_VERSION, OUTBOUND_MESSAGE_TYPES } from '../packages/editor/src/bridge';
-
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 function kotlinString(s: string): string {
   return `"${s.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
@@ -83,27 +79,4 @@ const TARGETS: Array<{ rel: string; render: () => string }> = [
   },
 ];
 
-const mode = process.argv.includes('--check') ? 'check' : 'write';
-let stale = false;
-
-for (const target of TARGETS) {
-  const abs = path.join(ROOT, target.rel);
-  const next = target.render();
-  const current = fs.existsSync(abs) ? fs.readFileSync(abs, 'utf8') : null;
-  if (current === next) {
-    console.log(`${target.rel}: up to date`);
-    continue;
-  }
-  if (mode === 'check') {
-    console.error(
-      `${target.rel} is STALE vs packages/editor/src/bridge.ts — run \`just bridge-spec\` and commit.`,
-    );
-    stale = true;
-  } else {
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, next);
-    console.log(`${target.rel}: written`);
-  }
-}
-
-if (stale) process.exit(1);
+emitGeneratedSpecs(TARGETS, 'packages/editor/src/bridge.ts', 'bridge-spec');
