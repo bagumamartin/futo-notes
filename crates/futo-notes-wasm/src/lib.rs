@@ -151,7 +151,11 @@ pub fn arena_reserve(bytes: u32, strings: u32) {
 /// the module entirely. The field names live here, in Rust, exactly as they
 /// did when this was a `#[derive(Serialize)]` struct.
 #[wasm_bindgen(js_name = ruleConstantsJson)]
-pub fn rule_constants_json() -> String {
+pub fn rule_constants_json() -> i32 {
+    arena::put_text(&build_rule_constants_json())
+}
+
+fn build_rule_constants_json() -> String {
     let mut out = String::with_capacity(2048);
     out.push('{');
     json_str(&mut out, "fallbackTitle", model::FALLBACK_TITLE);

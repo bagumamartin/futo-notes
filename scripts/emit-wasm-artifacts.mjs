@@ -66,11 +66,23 @@ writeFileSync(
 
 // ── constants.ts ────────────────────────────────────────────────────────────
 const glue = await import(pathToFileURL(join(outDir, 'futo_notes_wasm.js')).href);
-await glue.default({ module_or_path: wasmBytes });
-// The module publishes its constants as JSON rather than a JsValue: nothing
-// else in it needs serde, and serde-wasm-bindgen's externref shims were ~15 KB
-// of a module the editor downloads. See `ruleConstantsJson` in the crate.
-const constants = JSON.parse(glue.ruleConstantsJson());
+const exports = await glue.default({ module_or_path: wasmBytes });
+// The module publishes its constants as JSON through the same flat boundary
+// every rule uses (packages/editor/src/wasm/flat.ts), not as a JsValue: it is
+// read once, here, and keeping serde-wasm-bindgen and even a `String` return
+// out of the module was worth ~17 KB of something the editor downloads.
+const constants = JSON.parse(readFlatText(glue.ruleConstantsJson()));
+
+/**
+ * Decode the arena's text buffer. A 20-line copy of what `flat.ts` does,
+ * rather than an import, because this script must run on the freshly built
+ * glue in `generated/` before any TypeScript in the package can be loaded.
+ */
+function readFlatText(byteLength) {
+  const header = new Int32Array(exports.memory.buffer, glue.arenaHeader(), 8);
+  const bytes = new Uint8Array(exports.memory.buffer, header[6], byteLength);
+  return new TextDecoder().decode(bytes);
+}
 
 writeFileSync(
   join(outDir, 'constants.ts'),

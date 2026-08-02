@@ -11,22 +11,53 @@
 #   bytes.ts                 the module base64-encoded as a TS string
 #   constants.ts             the rule constants, read out of the module
 #
-# bytes.ts is why the editor needs no bundler wasm plugin and no runtime
-# fetch: the same import graph works under vitest, tsx (the conformance
-# generator), the main Vite build, and the vite-plugin-singlefile editor
-# bundle, where the wasm HAS to be inlined because there is only one file.
+# bytes.ts is what the SINGLE-FILE native editor bundle imports: there is
+# nowhere for it to fetch a .wasm from. The main app build imports the .wasm
+# instead, as a real asset the browser fetches and stream-compiles — see
+# packages/editor/src/wasm/index.ts and vite.config.ts.
+#
+# WHY NOT wasm-pack. It only knows cargo's `dev` and `release` profiles, and
+# this module wants neither: the desktop binary shares `release` and would pay
+# for `opt-level = "z"` plus fat LTO, which are worth double-digit kilobytes
+# here and nothing there. So the three steps wasm-pack wraps are spelled out
+# below against the dedicated `wasm-rules` profile in the workspace
+# Cargo.toml. wasm-pack is still the easiest way to GET the two tools, and it
+# caches them where this script looks.
 #
 #   scripts/build-wasm-rules.sh          release (default)
-#   scripts/build-wasm-rules.sh --dev    fast, unoptimized
+#   scripts/build-wasm-rules.sh --dev    fast, unoptimized, no wasm-opt
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="$ROOT/packages/editor/src/wasm/generated"
-PROFILE="--release"
-[ "${1:-}" = "--dev" ] && PROFILE="--dev"
+PROFILE="wasm-rules"
+TARGET_DIR="wasm-rules"
+[ "${1:-}" = "--dev" ] && { PROFILE="dev"; TARGET_DIR="debug"; }
 
-command -v wasm-pack >/dev/null 2>&1 || {
-  echo "wasm-pack not found. Install it with: cargo install wasm-pack" >&2
+# The CLI must match the `wasm-bindgen` crate version in Cargo.lock exactly; a
+# mismatch produces glue that silently disagrees with the module's ABI.
+WANT_BINDGEN=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p;q}' "$ROOT/Cargo.lock")
+
+# $1 = binary name, $2 = env override, $3 = glob under the wasm-pack cache.
+find_tool() {
+  if [ -n "${2:-}" ]; then echo "$2"; return; fi
+  if command -v "$1" >/dev/null 2>&1; then command -v "$1"; return; fi
+  ls -1 "$HOME"/.cache/.wasm-pack/$3 2>/dev/null | head -1 || true
+}
+
+WASM_BINDGEN_BIN=$(find_tool wasm-bindgen "${WASM_BINDGEN:-}" 'wasm-bindgen-*/wasm-bindgen')
+WASM_OPT_BIN=$(find_tool wasm-opt "${WASM_OPT:-}" 'wasm-opt-*/bin/wasm-opt')
+
+[ -n "$WASM_BINDGEN_BIN" ] || {
+  echo "wasm-bindgen CLI not found. Install it with:" >&2
+  echo "  cargo install wasm-bindgen-cli --version $WANT_BINDGEN" >&2
+  echo "(or set \$WASM_BINDGEN; 'cargo install wasm-pack' also caches one)" >&2
+  exit 1
+}
+HAVE_BINDGEN=$("$WASM_BINDGEN_BIN" --version | awk '{print $2}')
+[ "$HAVE_BINDGEN" = "$WANT_BINDGEN" ] || {
+  echo "wasm-bindgen CLI is $HAVE_BINDGEN but the crate is $WANT_BINDGEN." >&2
+  echo "They must match: cargo install wasm-bindgen-cli --version $WANT_BINDGEN" >&2
   exit 1
 }
 
@@ -35,21 +66,46 @@ rustup target list --installed | grep -qx wasm32-unknown-unknown || {
   exit 1
 }
 
-echo "==> wasm-pack build ($PROFILE)"
+# Panic locations put absolute source paths in the module: ~2 KB of a file the
+# editor downloads, and the build machine's home directory in a shipped
+# artifact. Remap them to short stable tokens — this is a rename, not a strip,
+# so a panic still says which file and line.
+export RUSTFLAGS="${RUSTFLAGS:-} \
+  --remap-path-prefix=$HOME/.cargo/registry/src=/crates \
+  --remap-path-prefix=$(rustc --print sysroot)=/rust \
+  --remap-path-prefix=$ROOT=/futo"
+
+echo "==> cargo build --profile $PROFILE --target wasm32-unknown-unknown"
+cargo build --manifest-path "$ROOT/Cargo.toml" \
+  --profile "$PROFILE" \
+  --target wasm32-unknown-unknown \
+  -p futo-notes-wasm
+
+echo "==> wasm-bindgen $HAVE_BINDGEN (--target web)"
+rm -rf "$OUT_DIR"
+mkdir -p "$OUT_DIR"
 # --target web: plain ESM with an explicit init, no bundler plugin required.
-# --no-pack/--no-typescript-tests: we consume the files directly, we do not
-# publish an npm package from them.
-wasm-pack build "$ROOT/crates/futo-notes-wasm" \
+"$WASM_BINDGEN_BIN" \
   --target web \
   --out-dir "$OUT_DIR" \
   --out-name futo_notes_wasm \
-  --no-pack \
-  $PROFILE
+  --remove-name-section \
+  --remove-producers-section \
+  "$ROOT/target/wasm32-unknown-unknown/$TARGET_DIR/futo_notes_wasm.wasm"
 
-# wasm-pack drops a .gitignore that would hide the directory from `git status`
-# even though our own .gitignore already covers it; remove it so there is one
-# place that decides.
-rm -f "$OUT_DIR/.gitignore"
+if [ "$PROFILE" = "wasm-rules" ]; then
+  [ -n "$WASM_OPT_BIN" ] || {
+    echo "wasm-opt not found. Install binaryen, set \$WASM_OPT, or pass --dev." >&2
+    echo "('cargo install wasm-pack' caches one under ~/.cache/.wasm-pack)" >&2
+    exit 1
+  }
+  echo "==> wasm-opt -Oz"
+  # -Oz over -Os over -O3: the editor downloads this before it can validate a
+  # keystroke, and the rules are microseconds of work either way.
+  "$WASM_OPT_BIN" -Oz \
+    --enable-bulk-memory --enable-nontrapping-float-to-int \
+    "$OUT_DIR/futo_notes_wasm_bg.wasm" -o "$OUT_DIR/futo_notes_wasm_bg.wasm"
+fi
 
 echo "==> emitting bytes.ts + constants.ts"
 node "$ROOT/scripts/emit-wasm-artifacts.mjs" "$OUT_DIR"
