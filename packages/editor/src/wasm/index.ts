@@ -25,9 +25,17 @@ import { WASM_BASE64 } from './generated/bytes';
 
 export { RULE_CONSTANTS } from './generated/constants';
 
-type Bindings = typeof bindings;
+export type Bindings = typeof bindings;
+
+/**
+ * The instantiated module's raw exports. Only `memory` is used — the flat call
+ * boundary (`flat.ts`) reads the arena straight out of linear memory — but
+ * wasm-bindgen hands the whole table back, so it is typed as what we need.
+ */
+type RawExports = { memory: WebAssembly.Memory };
 
 let loaded: Bindings | null = null;
+let raw: RawExports | null = null;
 let loading: Promise<void> | null = null;
 
 function base64ToBytes(base64: string): Uint8Array {
@@ -49,7 +57,8 @@ function base64ToBytes(base64: string): Uint8Array {
  */
 export async function initNoteRules(): Promise<void> {
   if (loaded) return;
-  loading ??= init({ module_or_path: base64ToBytes(WASM_BASE64) }).then(() => {
+  loading ??= init({ module_or_path: base64ToBytes(WASM_BASE64) }).then((exports) => {
+    raw = exports as unknown as RawExports;
     loaded = bindings;
   });
   await loading;
@@ -74,7 +83,7 @@ export async function initNoteRules(): Promise<void> {
 export function rules(): Bindings {
   if (loaded) return loaded;
   try {
-    initSync({ module: base64ToBytes(WASM_BASE64) });
+    raw = initSync({ module: base64ToBytes(WASM_BASE64) }) as unknown as RawExports;
   } catch (cause) {
     // `Error`'s `cause` option needs the ES2022 lib; this project targets
     // ES2020 (see the header), so the reason goes in the message.
@@ -87,6 +96,15 @@ export function rules(): Bindings {
   }
   loaded = bindings;
   return loaded;
+}
+
+/**
+ * The module's linear memory. The flat call boundary reads the arena header
+ * and the input/output buffers out of it directly — see `flat.ts`.
+ */
+export function wasmMemory(): WebAssembly.Memory {
+  if (raw === null) rules();
+  return (raw as RawExports).memory;
 }
 
 /** True once [`initNoteRules`] has completed. */

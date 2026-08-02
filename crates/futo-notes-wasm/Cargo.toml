@@ -17,8 +17,6 @@ crate-type = ["cdylib", "rlib"]
 # which compiles for wasm32-unknown-unknown.
 futo-notes-model = { path = "../futo-notes-model", default-features = false }
 wasm-bindgen = "0.2"
-serde = { version = "1", features = ["derive"] }
-serde-wasm-bindgen = "0.6"
 
 [package.metadata.wasm-pack.profile.release]
 # `-Os` over `-O3`: this module is downloaded before the editor mounts, so

@@ -71,3 +71,15 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.tantivy-tokenizer-api]
 opt-level = 3
+
+# The note-rules wasm module (crates/futo-notes-wasm), which the editor
+# downloads before it can validate a keystroke. Bytes matter more here than
+# the last few percent of throughput, and the settings that get them —
+# `opt-level = "z"` and fat LTO — would cost the desktop binary real speed, so
+# this cannot just be `release`. Driven by scripts/build-wasm-rules.sh.
+[profile.wasm-rules]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"

@@ -6,7 +6,8 @@
 // produces the sidebar preview by running the SAME code the Rust scan runs,
 // rather than a copy of it held in step by tests/conformance/preview.json.
 
-import { RULE_CONSTANTS, rules } from './wasm';
+import { RULE_CONSTANTS } from './wasm';
+import { flatOps, outText, writeInput } from './wasm/flat';
 
 /** Max preview length in Unicode scalar values (code points). */
 export const PREVIEW_MAX_CHARS: number = RULE_CONSTANTS.previewMaxChars;
@@ -25,5 +26,6 @@ export const PREVIEW_MAX_CHARS: number = RULE_CONSTANTS.previewMaxChars;
  * spent on visible content, not on whitespace that gets dropped.
  */
 export function makePreview(content: string): string {
-  return rules().makePreview(content);
+  flatOps().makePreview(writeInput(content));
+  return outText();
 }

@@ -268,8 +268,15 @@ fn flush_draft_projects_every_disposition() {
     };
     assert!(parked_id.starts_with("note (conflict "));
     assert_eq!(store.read(parked_id.clone()), "diverged");
-    assert_eq!(store.read("note".to_owned()), "draft", "diverged note untouched");
-    assert!(parked.mutation.is_some(), "a fresh park projects a mutation");
+    assert_eq!(
+        store.read("note".to_owned()),
+        "draft",
+        "diverged note untouched"
+    );
+    assert!(
+        parked.mutation.is_some(),
+        "a fresh park projects a mutation"
+    );
 
     // Park idempotency across the FFI: the identical draft reports the same
     // copy and mints nothing new.

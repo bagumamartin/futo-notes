@@ -67,7 +67,10 @@ writeFileSync(
 // ── constants.ts ────────────────────────────────────────────────────────────
 const glue = await import(pathToFileURL(join(outDir, 'futo_notes_wasm.js')).href);
 await glue.default({ module_or_path: wasmBytes });
-const constants = glue.ruleConstants();
+// The module publishes its constants as JSON rather than a JsValue: nothing
+// else in it needs serde, and serde-wasm-bindgen's externref shims were ~15 KB
+// of a module the editor downloads. See `ruleConstantsJson` in the crate.
+const constants = JSON.parse(glue.ruleConstantsJson());
 
 writeFileSync(
   join(outDir, 'constants.ts'),
