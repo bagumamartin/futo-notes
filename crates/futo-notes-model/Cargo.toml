@@ -17,10 +17,15 @@ host = ["futo-notes-core/host"]
 [dependencies]
 futo-notes-core = { path = "../futo-notes-core", default-features = false }
 serde = { version = "1", features = ["derive"] }
-# `regex` lacks lookaround; the tag grammar (`tags.ts` TAG_REGEX) uses a
-# lookbehind for whitespace-or-start and a lookahead for the terminator, so we
-# need `fancy-regex` (already in the tree via the inference tokenizer).
-fancy-regex = "0.14"
 
 [dev-dependencies]
 serde_json = "1"
+# TEST ONLY. Every pattern in `tags.rs` is published as a constant and
+# implemented as a hand-scan; these tests run the two against each other.
+# `fancy-regex` (over plain `regex`) because the tag grammar needs a lookbehind
+# and the inline-code grammar a backreference.
+#
+# It must stay OUT of `[dependencies]`: linking it costs ~1.5 MB in the
+# wasm32 build (`crates/futo-notes-wasm`), 95% of the module, which is the
+# difference between the web editor calling these rules and duplicating them.
+fancy-regex = "0.14"
