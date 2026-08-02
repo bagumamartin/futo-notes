@@ -4,6 +4,29 @@ use unicode_normalization::UnicodeNormalization;
 pub const MAX_TITLE_LENGTH: usize = 200;
 pub const FALLBACK_TITLE: &str = "Untitled";
 
+/// The visible (non-control) characters forbidden in a title. Locked to
+/// [`forbidden_title_character`] by `forbidden_char_constants_match_the_rule`.
+///
+/// Consumed by the native title-spec generator (`scripts/gen-title-spec.ts`)
+/// and by `packages/editor`, both through the wasm projection, so the list
+/// exists exactly once.
+pub const FORBIDDEN_TITLE_CHARS_VISIBLE: &str = "<>:\"/\\|?*";
+
+/// Human-readable rendering of [`FORBIDDEN_TITLE_CHARS_VISIBLE`] for UI copy.
+pub const FORBIDDEN_TITLE_CHARS_DISPLAY: &str = "< > : \" / \\ | ? *";
+
+/// [`forbidden_title_character`] expressed as a JavaScript regex source, so
+/// `packages/editor`'s `FORBIDDEN_CHARS_RE` is derived from this rule instead
+/// of rebuilt from a hand-listed control-character range.
+///
+/// `\p{Cc}` (needs the `u` flag) is precisely Rust's `char::is_control()`:
+/// Unicode general category Cc = U+0000–U+001F plus U+007F–U+009F.
+pub const FORBIDDEN_TITLE_CHARS_PATTERN: &str = r#"[<>:"/\\|?*\p{Cc}]"#;
+
+/// JavaScript flags required by [`FORBIDDEN_TITLE_CHARS_PATTERN`]: `g`lobal
+/// (callers use it with `.replace()`) plus `u`nicode (for `\p{Cc}`).
+pub const FORBIDDEN_TITLE_CHARS_FLAGS: &str = "gu";
+
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -152,6 +175,43 @@ mod tests {
         assert_eq!(
             validate_title(&"😀".repeat(MAX_TITLE_LENGTH / 2 + 1))[0].kind,
             FilenameIssueKind::TooLong
+        );
+    }
+
+    /// The published constants and the predicate that actually decides are two
+    /// statements of one rule, so pin them to each other over the whole
+    /// Unicode range. `FORBIDDEN_TITLE_CHARS_PATTERN` is checked structurally
+    /// (it is a JS regex, not runnable here); the TypeScript side proves it
+    /// behaves the same via the conformance fixtures.
+    #[test]
+    fn forbidden_char_constants_match_the_rule() {
+        for code in 0u32..=0x10FFFF {
+            let Some(character) = char::from_u32(code) else {
+                continue;
+            };
+            assert_eq!(
+                forbidden_title_character(character),
+                FORBIDDEN_TITLE_CHARS_VISIBLE.contains(character) || character.is_control(),
+                "U+{code:04X}"
+            );
+        }
+        // The JS pattern must list the same visible characters (backslash
+        // escaped for the character class) and defer to `\p{Cc}` for controls.
+        for character in FORBIDDEN_TITLE_CHARS_VISIBLE.chars() {
+            assert!(
+                FORBIDDEN_TITLE_CHARS_PATTERN.contains(character),
+                "{character:?} missing from FORBIDDEN_TITLE_CHARS_PATTERN"
+            );
+        }
+        assert!(FORBIDDEN_TITLE_CHARS_PATTERN.contains(r"\p{Cc}"));
+        assert!(FORBIDDEN_TITLE_CHARS_FLAGS.contains('u'), "\\p{{Cc}} needs /u");
+        assert_eq!(
+            FORBIDDEN_TITLE_CHARS_DISPLAY,
+            FORBIDDEN_TITLE_CHARS_VISIBLE
+                .chars()
+                .map(String::from)
+                .collect::<Vec<_>>()
+                .join(" ")
         );
     }
 

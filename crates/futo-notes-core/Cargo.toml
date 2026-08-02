@@ -3,20 +3,51 @@ name = "futo-notes-core"
 version = "0.1.0"
 edition = "2021"
 
+[features]
+default = ["host"]
+# Everything in this crate that needs a host: the filesystem (atomic writes,
+# blob files, parked backups, mtimes), the OS clock, or a CSPRNG (the E2EE
+# stack). Default-on, so every existing consumer is unchanged.
+#
+# Turning it OFF leaves the PORTABLE rule surface — `files::filenames`,
+# `files::paths`, `files::vault_lock`, `image` — which is exactly what the
+# per-keystroke note rules need and is the subset that compiles for
+# `wasm32-unknown-unknown`. `crates/futo-notes-wasm` is the only consumer that
+# does this; it exists so the TypeScript editor can call the canonical Rust
+# rules instead of keeping a hand-maintained second copy of them.
+host = [
+  "dep:sha2",
+  "dep:filetime",
+  "dep:diffy",
+  "dep:rand",
+  "dep:aes-gcm",
+  "dep:pbkdf2",
+  "dep:hmac",
+  "dep:base64",
+  "dep:hex",
+  "dep:thiserror",
+  "dep:time",
+]
+
 [dependencies]
-sha2 = "0.10"
+# Portable — needed by the rule surface itself.
 serde = { version = "1", features = ["derive"] }
-filetime = "0.2"
-diffy = "0.4"
-rand = "0.8"
-aes-gcm = "0.10"
-pbkdf2 = "0.12"
-hmac = "0.12"
-base64 = "0.22"
-hex = "0.4"
-thiserror = "1"
-time = "0.3"
 unicode-normalization = "0.1.25"
+
+# Host-only (see the `host` feature above). `rand`/`getrandom` is the hard
+# blocker for wasm32-unknown-unknown; the rest are gated with it so the
+# portable build has no reason to pull them.
+sha2 = { version = "0.10", optional = true }
+filetime = { version = "0.2", optional = true }
+diffy = { version = "0.4", optional = true }
+rand = { version = "0.8", optional = true }
+aes-gcm = { version = "0.10", optional = true }
+pbkdf2 = { version = "0.12", optional = true }
+hmac = { version = "0.12", optional = true }
+base64 = { version = "0.22", optional = true }
+hex = { version = "0.4", optional = true }
+thiserror = { version = "1", optional = true }
+time = { version = "0.3", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))'.dependencies]
 rustix = { version = "1", features = ["fs"] }
