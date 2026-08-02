@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "host")]
 use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_TITLE_LENGTH: usize = 200;
@@ -66,10 +67,23 @@ pub struct FilenameIssue {
     pub message: String,
 }
 
+/// The case- and NFC-folded key two filenames collide under.
+///
+/// `host`-gated even though it is pure. Only the durable side ever folds two
+/// names together — the store's unique-name search, the sync collision
+/// resolver, parked-backup recovery — and NFC drags in ~27 KB of Unicode
+/// tables the per-keystroke rule surface must never pay for. LTO already
+/// drops both from `crates/futo-notes-wasm` today (the module is the same
+/// size either way); the gate turns "the rule surface does not normalize"
+/// from a link-time accident into a compile error.
+#[cfg(feature = "host")]
 pub fn collision_key(filename: &str) -> String {
     filename.nfc().collect::<String>().to_lowercase()
 }
 
+/// True when `left` and `right` differ only by case or Unicode normalization.
+/// `host`-gated with [`collision_key`], which it is built on.
+#[cfg(feature = "host")]
 pub fn collides_but_differs(left: &str, right: &str) -> bool {
     left != right && collision_key(left) == collision_key(right)
 }
@@ -215,6 +229,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "host")]
     #[test]
     fn collision_key_folds_case() {
         assert_eq!(collision_key("welcome.md"), collision_key("Welcome.md"));
@@ -222,6 +237,7 @@ mod tests {
         assert_ne!(collision_key("note-a.md"), collision_key("note-b.md"));
     }
 
+    #[cfg(feature = "host")]
     #[test]
     fn collision_key_folds_nfc_nfd() {
         let nfc = "caf\u{00E9}.md";
@@ -230,6 +246,7 @@ mod tests {
         assert_eq!(collision_key(nfc), collision_key(nfd));
     }
 
+    #[cfg(feature = "host")]
     #[test]
     fn collides_but_differs_detects_case_and_norm_only() {
         assert!(collides_but_differs("note", "Note"));

@@ -16,6 +16,7 @@ default = ["host"]
 # does this; it exists so the TypeScript editor can call the canonical Rust
 # rules instead of keeping a hand-maintained second copy of them.
 host = [
+  "dep:unicode-normalization",
   "dep:sha2",
   "dep:filetime",
   "dep:diffy",
@@ -32,11 +33,19 @@ host = [
 [dependencies]
 # Portable — needed by the rule surface itself.
 serde = { version = "1", features = ["derive"] }
-unicode-normalization = "0.1.25"
 
 # Host-only (see the `host` feature above). `rand`/`getrandom` is the hard
 # blocker for wasm32-unknown-unknown; the rest are gated with it so the
 # portable build has no reason to pull them.
+#
+# `unicode-normalization` is the odd one out: it compiles for wasm perfectly
+# well, but its only caller (`files::collision_key`) is durable-side, so the
+# portable build has no reason to build it either. Gating it costs the wasm
+# module NOTHING today — LTO already drops the unreachable `collision_key`
+# and its ~27 KB of NFC tables with it (measured: 116,118 B both ways). The
+# gate is a GUARD, not an optimization: it makes "the rule surface does not
+# normalize" a compile error rather than something LTO happens to notice.
+unicode-normalization = { version = "0.1.25", optional = true }
 sha2 = { version = "0.10", optional = true }
 filetime = { version = "0.2", optional = true }
 diffy = { version = "0.4", optional = true }
