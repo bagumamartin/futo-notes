@@ -19,6 +19,7 @@ import { writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
+import { initNoteRules } from '../../packages/editor/src/wasm/index.ts';
 import {
   sanitizeTitle,
   validateTitle,
@@ -45,6 +46,11 @@ import {
   shortestUniqueSuffix,
   rewriteWikilinks,
 } from '../../src/shared/note/wikilinks.ts';
+
+// The rules are Rust compiled to WebAssembly and throw if called before the
+// module is instantiated. Every `expected` below is computed at module scope,
+// so this has to happen before the first group is built.
+await initNoteRules();
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 

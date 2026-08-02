@@ -1,16 +1,18 @@
-import { mount } from 'svelte';
+// App entry.
+//
+// The note rules are Rust compiled to WebAssembly (crates/futo-notes-wasm),
+// and the module has to be instantiated before anything can call one.
+// Instantiation is the ONLY thing mounting waits on, and the crash handler is
+// installed first so a failure during it is still reported.
+//
+// AGENTS.md M1 forbids gating render on slow async work. Instantiating is not
+// slow — it is a synchronous-in-practice decode plus WebAssembly.instantiate
+// of a ~116 KB module already inlined in this bundle, so there is no network,
+// no filesystem, and no IPC on this path.
+import { initNoteRules } from '@futo-notes/editor';
 import { installGlobalHandlers } from '$features/system/crashHandler';
-import App from './App.svelte';
-import './styles/app.css';
+import { startApp } from './startApp';
 
 installGlobalHandlers();
 
-if (import.meta.env.DEV) {
-  document.title = 'FUTO Notes (dev)';
-}
-
-const app = mount(App, {
-  target: document.getElementById('app')!,
-});
-
-export default app;
+void initNoteRules().then(startApp);

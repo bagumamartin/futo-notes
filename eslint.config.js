@@ -7,7 +7,13 @@ export default tseslint.config(
   ...tseslint.configs.recommended,
   prettier,
   {
-    ignores: ['dist/*', 'node_modules/*'],
+    ignores: [
+      'dist/*',
+      'node_modules/*',
+      // wasm-bindgen output (scripts/build-wasm-rules.sh) — generated, and not
+      // ours to style. See packages/editor/src/wasm/index.ts.
+      'packages/editor/src/wasm/generated/*',
+    ],
   },
   {
     rules: {

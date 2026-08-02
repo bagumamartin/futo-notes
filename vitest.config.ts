@@ -16,6 +16,9 @@ export default defineConfig({
       'tests/lib/**/*.test.mjs',
     ],
     mockReset: true,
+    // The note rules are wasm and must be instantiated before any test calls
+    // one — see packages/editor/src/wasm/index.ts.
+    setupFiles: ['./tests/setup/initNoteRules.ts'],
     // Newer Node releases install an experimental localStorage getter that
     // shadows jsdom and returns undefined without --localstorage-file. Disable
     // only that Node-owned global in workers so jsdom can install its storage.

@@ -1,39 +1,54 @@
 /**
- * Single source of truth for filename/title sanitization rules.
- * Used by both client and server.
+ * Filename/title sanitization rules.
+ *
+ * PROJECTION, NOT AN IMPLEMENTATION. Every function here forwards to the
+ * canonical Rust rule (`futo_notes_core::files::filenames` and
+ * `futo_notes_model::filename`) through the wasm module in
+ * `crates/futo-notes-wasm`; the constants are read out of that same module at
+ * build time. There is one implementation of these rules and it is not this
+ * file — see packages/editor/src/wasm/index.ts.
+ *
+ * The exported names, signatures, and behavior are unchanged, so callers
+ * (`src/lib/rules.ts`, `scripts/gen-title-spec.ts`, the tests beside this
+ * file) need no changes.
  */
+
+import { RULE_CONSTANTS, rules } from './wasm';
 
 /**
- * The visible (non-control) characters forbidden in a title. Exported so the
- * native title-spec generator (`scripts/gen-title-spec.ts`) can derive
- * `TitleSpec.swift` / `TitleSpec.kt` from the same source this file itself
- * builds `FORBIDDEN_PATTERN` from — one definition, no drift.
+ * The visible (non-control) characters forbidden in a title. The native
+ * title-spec generator (`scripts/gen-title-spec.ts`) derives
+ * `TitleSpec.swift` / `TitleSpec.kt` from this.
  */
-export const FORBIDDEN_TITLE_CHARS_VISIBLE = '<>:"/\\|?*';
+export const FORBIDDEN_TITLE_CHARS_VISIBLE: string = RULE_CONSTANTS.forbiddenTitleCharsVisible;
 
-const CONTROL_CHARS =
-  Array.from({ length: 32 }, (_, index) => String.fromCharCode(index)).join('') +
-  String.fromCharCode(127);
-// Escape the backslash in FORBIDDEN_TITLE_CHARS_VISIBLE for use inside a
-// regex character class; the other visible chars need no escaping there.
-const FORBIDDEN_PATTERN = `[${FORBIDDEN_TITLE_CHARS_VISIBLE.replace(/\\/g, '\\\\')}${CONTROL_CHARS}]`;
-
-/** Global regex for replacing forbidden characters (use with `.replace()`). */
-export const FORBIDDEN_CHARS_RE = new RegExp(FORBIDDEN_PATTERN, 'g');
-
-/** Non-global regex for testing if a string contains forbidden characters. */
-const FORBIDDEN_CHARS_TEST = new RegExp(FORBIDDEN_PATTERN);
+/**
+ * Global regex for replacing forbidden characters (use with `.replace()`).
+ *
+ * Built from the pattern Rust publishes beside the rule, so the two cannot
+ * drift. `\p{Cc}` under `/u` is exactly Rust's `char::is_control()`.
+ */
+export const FORBIDDEN_CHARS_RE = new RegExp(
+  RULE_CONSTANTS.forbiddenTitleCharsPattern,
+  RULE_CONSTANTS.forbiddenTitleCharsFlags,
+);
 
 /** Human-readable list of forbidden characters for UI messages. */
-export const FORBIDDEN_CHARS_DISPLAY = '< > : " / \\ | ? *';
+export const FORBIDDEN_CHARS_DISPLAY: string = RULE_CONSTANTS.forbiddenTitleCharsDisplay;
 
-/** Maximum title length (characters, before .md extension). */
-export const MAX_TITLE_LENGTH = 200;
+/** Maximum title length (UTF-16 code units, before .md extension). */
+export const MAX_TITLE_LENGTH: number = RULE_CONSTANTS.maxTitleLength;
 
 /** Fallback title when input is empty or all-invalid. */
-export const FALLBACK_TITLE = 'Untitled';
+export const FALLBACK_TITLE: string = RULE_CONSTANTS.fallbackTitle;
 
-/** Legacy replacement char retained for compatibility with existing imports. */
+/**
+ * Legacy replacement char retained for compatibility with existing imports.
+ *
+ * NOT a rule and not part of the Rust surface — nothing in the repo reads it.
+ * Left alone rather than deleted: removing an export is a separate decision
+ * from moving the rules.
+ */
 export const REPLACEMENT_CHAR = '-';
 
 export type FilenameIssueKind =
@@ -50,47 +65,16 @@ export type FilenameIssueKind =
  * Maximum folder nesting depth from the notes root. Reject create/move
  * operations that would exceed this. Matches §UI/Sidebar in the spec.
  */
-export const MAX_FOLDER_DEPTH = 10;
-
-/**
- * Windows reserved device names. Matched case-insensitively. We enforce
- * these on every platform so a vault created on macOS or Linux still
- * syncs cleanly to a Windows client without the OS blocking a write.
- */
-const WINDOWS_RESERVED_NAMES = new Set<string>([
-  'CON',
-  'PRN',
-  'AUX',
-  'NUL',
-  'COM1',
-  'COM2',
-  'COM3',
-  'COM4',
-  'COM5',
-  'COM6',
-  'COM7',
-  'COM8',
-  'COM9',
-  'LPT1',
-  'LPT2',
-  'LPT3',
-  'LPT4',
-  'LPT5',
-  'LPT6',
-  'LPT7',
-  'LPT8',
-  'LPT9',
-]);
-
-/** True if `name` (sans extension) is a Windows-reserved device name. */
-export function isWindowsReservedName(name: string): boolean {
-  const stem = name.includes('.') ? name.slice(0, name.indexOf('.')) : name;
-  return WINDOWS_RESERVED_NAMES.has(stem.toUpperCase());
-}
+export const MAX_FOLDER_DEPTH: number = RULE_CONSTANTS.maxFolderDepth;
 
 export interface FilenameIssue {
   kind: FilenameIssueKind;
   message: string;
+}
+
+/** True if `name` (sans extension) is a Windows-reserved device name. */
+export function isWindowsReservedName(name: string): boolean {
+  return rules().isWindowsReservedName(name);
 }
 
 /**
@@ -102,14 +86,7 @@ export interface FilenameIssue {
  * boundary reuses it to heal peer-pushed names. Does not silently truncate.
  */
 export function sanitizeTitle(title: string): string {
-  let result = title.replace(FORBIDDEN_CHARS_RE, '').trim();
-  result = result.replace(/^\.+|\.+$/g, '').trim();
-  if (!result) return FALLBACK_TITLE;
-  if (isWindowsReservedName(result)) {
-    const dot = result.indexOf('.');
-    return dot >= 0 ? `${result.slice(0, dot)}_${result.slice(dot)}` : `${result}_`;
-  }
-  return result;
+  return rules().sanitizeTitle(title);
 }
 
 /**
@@ -117,47 +94,12 @@ export function sanitizeTitle(title: string): string {
  * Does NOT modify the title — use sanitizeTitle() for that.
  */
 export function validateTitle(title: string): FilenameIssue[] {
-  const issues: FilenameIssue[] = [];
-
-  if (!title.trim()) {
-    issues.push({ kind: 'empty', message: 'Title cannot be empty' });
-    return issues;
-  }
-
-  if (FORBIDDEN_CHARS_TEST.test(title)) {
-    issues.push({
-      kind: 'forbidden_chars',
-      message: "That character can't be used in a note title",
-    });
-  }
-
-  if (/^\./.test(title)) {
-    issues.push({
-      kind: 'leading_dots',
-      message: 'Title cannot start with a dot',
-    });
-  }
-
-  if (/\.$/.test(title)) {
-    issues.push({
-      kind: 'trailing_dots',
-      message: 'Title cannot end with a dot',
-    });
-  }
-
-  if (title.length > MAX_TITLE_LENGTH) {
-    issues.push({
-      kind: 'too_long',
-      message: `Title cannot exceed ${MAX_TITLE_LENGTH} characters`,
-    });
-  }
-
-  return issues;
+  return rules().validateTitle(title) as FilenameIssue[];
 }
 
 /** Convenience: returns true if the title has no validation issues. */
 export function isValidTitle(title: string): boolean {
-  return validateTitle(title).length === 0;
+  return rules().isValidTitle(title);
 }
 
 /**
@@ -170,19 +112,12 @@ export function isValidTitle(title: string): boolean {
  * depth) that this single-name check does not have.
  */
 export function validateFolderName(name: string): FilenameIssue[] {
-  const issues = validateTitle(name);
-  if (isWindowsReservedName(name)) {
-    issues.push({
-      kind: 'reserved_name',
-      message: `"${name}" is reserved on Windows and cannot be used as a folder name`,
-    });
-  }
-  return issues;
+  return rules().validateFolderName(name) as FilenameIssue[];
 }
 
 /** Convenience: returns true if the folder name has no validation issues. */
 export function isValidFolderName(name: string): boolean {
-  return validateFolderName(name).length === 0;
+  return rules().isValidFolderName(name);
 }
 
 /**
@@ -196,11 +131,7 @@ export function hasCaseInsensitiveSiblingCollision(
   name: string,
   siblings: Iterable<string>,
 ): boolean {
-  const lower = name.toLowerCase();
-  for (const sibling of siblings) {
-    if (sibling.toLowerCase() === lower) return true;
-  }
-  return false;
+  return rules().hasCaseInsensitiveSiblingCollision(name, Array.from(siblings));
 }
 
 /**
@@ -208,37 +139,12 @@ export function hasCaseInsensitiveSiblingCollision(
  * total depth doesn't exceed MAX_FOLDER_DEPTH, no `.` / `..` / empty.
  */
 export function validateFolderPath(relPath: string): FilenameIssue[] {
-  const issues: FilenameIssue[] = [];
-  const trimmed = relPath.replace(/^\/+|\/+$/g, '');
-  if (!trimmed) {
-    issues.push({ kind: 'empty', message: 'Folder path cannot be empty' });
-    return issues;
-  }
-  const components = trimmed.split('/');
-  if (components.length > MAX_FOLDER_DEPTH) {
-    issues.push({
-      kind: 'depth_exceeded',
-      message: `Folder depth cannot exceed ${MAX_FOLDER_DEPTH}`,
-    });
-  }
-  for (const component of components) {
-    if (component === '' || component === '.' || component === '..') {
-      issues.push({
-        kind: 'forbidden_chars',
-        message: 'Folder path contains an invalid component',
-      });
-      continue;
-    }
-    for (const issue of validateFolderName(component)) {
-      issues.push(issue);
-    }
-  }
-  return issues;
+  return rules().validateFolderPath(relPath) as FilenameIssue[];
 }
 
 /** Returns true if a relative folder path is valid. */
 export function isValidFolderPath(relPath: string): boolean {
-  return validateFolderPath(relPath).length === 0;
+  return rules().isValidFolderPath(relPath);
 }
 
 /**
@@ -248,9 +154,5 @@ export function isValidFolderPath(relPath: string): boolean {
  * filename is excluded from the count.
  */
 export function pathDepth(relPath: string): number {
-  const trimmed = relPath.replace(/^\/+|\/+$/g, '');
-  if (!trimmed) return 0;
-  const components = trimmed.split('/');
-  // depth = number of folders above the leaf
-  return Math.max(0, components.length - 1);
+  return rules().pathDepth(relPath);
 }
