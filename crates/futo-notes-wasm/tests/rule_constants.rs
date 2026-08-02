@@ -37,10 +37,7 @@ fn rule_constants() -> serde_json::Value {
         "forbiddenTitleCharsDisplay": model::FORBIDDEN_TITLE_CHARS_DISPLAY,
         "forbiddenTitleCharsPattern": model::FORBIDDEN_TITLE_CHARS_PATTERN,
         "forbiddenTitleCharsFlags": model::FORBIDDEN_TITLE_CHARS_FLAGS,
-        "identitySafeTitlePattern": model::IDENTITY_SAFE_TITLE_PATTERN,
-        "identitySafeTitleFlags": model::IDENTITY_SAFE_TITLE_FLAGS,
         "tagRegexPattern": model::TAG_REGEX_PATTERN,
-        "tagStart": model::TAG_START,
         "tagRegexFlags": model::TAG_REGEX_FLAGS,
         "wikilinkRegexPattern": model::WIKILINK_REGEX_PATTERN,
         "wikilinkRegexFlags": model::WIKILINK_REGEX_FLAGS,
@@ -62,7 +59,7 @@ fn rule_constants_are_publishable() {
     // The two values most likely to break a writer: regex sources full of
     // backslashes and quotes.
     assert!(payload.contains(r#""forbiddenTitleCharsVisible": "<>:\"/\\|?*""#));
-    assert!(payload.contains(r#""identitySafeTitleFlags": "i""#));
+    assert!(payload.contains(r#"(?<=\\s)"#));
     // Every title issue must carry the message a Rust caller would receive.
     for issue in model::TITLE_ISSUE_KINDS.map(model::title_issue) {
         assert!(payload.contains(&issue.message), "{:?}", issue.kind);

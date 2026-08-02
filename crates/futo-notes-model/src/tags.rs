@@ -38,10 +38,10 @@ pub const TAG_REGEX_PATTERN: &str =
 /// JavaScript flags for [`TAG_REGEX_PATTERN`]: `g`lobal + `m`ultiline.
 pub const TAG_REGEX_FLAGS: &str = "gm";
 
-/// The character every tag match begins with. Published as data so a language
-/// projection can skip the scan entirely for a document that contains none —
-/// the common case for prose notes, and for every keystroke inside one.
-/// `a_document_without_a_hash_has_no_tags` below is the proof.
+/// The character every tag match begins with — the one thing
+/// [`TAG_REGEX_PATTERN`] and [`scan_tags`] must agree on before an offset can
+/// mean anything. `a_document_without_a_hash_has_no_tags` below holds them to
+/// it.
 pub const TAG_START: char = '#';
 
 /// One [`TAG_REGEX_PATTERN`] match: the captured name and where it sits.
@@ -937,8 +937,9 @@ mod tag_scan_tests {
         }
     }
 
-    /// The editor's fast-path guard skips the whole boundary when a document
-    /// contains no [`TAG_START`]. Sound because every match begins with one.
+    /// Every match begins with a [`TAG_START`], and the offsets the projection
+    /// hands JavaScript point AT one — so a document containing none has no
+    /// tags at all.
     #[test]
     fn a_document_without_a_hash_has_no_tags() {
         assert!(TAG_REGEX_PATTERN.contains(TAG_START));

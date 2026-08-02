@@ -33,57 +33,6 @@ const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
 
-/// The [`WINDOWS_RESERVED_NAMES`] alternation as a JavaScript regex source
-/// (no anchors, no group). Spelled out once here and asserted to be a
-/// substring of [`IDENTITY_SAFE_TITLE_PATTERN`] by
-/// `identity_safe_pattern_states_the_same_rule`, so the guard's device-name
-/// branch and this list cannot drift apart unnoticed.
-#[cfg(test)]
-const WINDOWS_RESERVED_ALTERNATION: &str = "CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]";
-
-/// A JavaScript regex source that matches a title ONLY IF both title rules
-/// leave it completely alone: `sanitize_title(s) == s` **and**
-/// `validate_title(s)` reports nothing.
-///
-/// This is a fast-path GUARD, published as data so the editor can skip the
-/// language boundary on the common case without restating the rule. It is
-/// deliberately CONSERVATIVE in one direction only: a title that matches is
-/// provably untouched, a title that does not match may still be untouched and
-/// simply pays for the real call. [`identity_safe_title`] is the same
-/// predicate written in Rust and is what the tests below hold the pattern to;
-/// `packages/editor/src/wasm/guards.test.ts` proves the JavaScript engine
-/// agrees with it over the fixture corpus plus a seeded fuzz corpus.
-///
-/// Reading it left to right:
-///   1. `(?!(?:CON|…)(?:\.|$))` — the stem is not a Windows device name, so
-///      `sanitize_title` will not append `_`.
-///   2. a first character that is neither forbidden, nor `.`, nor whitespace
-///      (else `sanitize_title`'s `trim`/`trim_matches('.')` would bite, or
-///      `validate_title` would report `leading_dots`/`empty`).
-///   3. up to 198 more characters that are merely not forbidden.
-///   4. a last character under the same restriction as the first.
-///
-/// Steps 2–4 also bound the length at 200 UTF-16 units, which is exactly what
-/// `validate_title`'s `too_long` check counts.
-///
-/// NOTE the `u` flag is deliberately absent: without it a JavaScript quantifier
-/// counts UTF-16 code units (matching `encode_utf16().count()`), and `\p{Cc}`
-/// — which needs `u` — is spelled out as the two Cc ranges instead.
-///
-/// The one place the two spellings are not identical is whitespace, and it
-/// falls the safe way: JavaScript's `\s` covers every Unicode `White_Space`
-/// character this rule cares about PLUS U+FEFF, so a title bounded by a
-/// byte-order mark is declined by the pattern and accepted by
-/// [`identity_safe_title`]. Declining costs a call; admitting wrongly would
-/// cost a wrong answer. (`\s` also omits U+0085, which the character class
-/// already excludes as a C1 control.) `guards.test.ts` asserts both the
-/// implication and that U+FEFF is the only disagreement.
-pub const IDENTITY_SAFE_TITLE_PATTERN: &str = r#"^(?!(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$))[^<>:"/\\|?*\x00-\x1F\x7F-\x9F.\s](?:[^<>:"/\\|?*\x00-\x1F\x7F-\x9F]{0,198}[^<>:"/\\|?*\x00-\x1F\x7F-\x9F.\s])?$"#;
-
-/// JavaScript flags for [`IDENTITY_SAFE_TITLE_PATTERN`]: `i` only, for the
-/// device-name alternation. See the pattern's note on why `u` is absent.
-pub const IDENTITY_SAFE_TITLE_FLAGS: &str = "i";
-
 /// True when [`sanitize_title`] would hand `title` straight back.
 ///
 /// Cheap and allocation-free, unlike running the rule and comparing: the
@@ -106,17 +55,6 @@ pub fn sanitize_title_is_identity(title: &str) -> bool {
         return false;
     }
     !is_windows_reserved_name(title)
-}
-
-/// [`IDENTITY_SAFE_TITLE_PATTERN`] as a Rust predicate — the statement of the
-/// guard that the tests can actually execute. Kept beside the pattern for the
-/// same reason [`forbidden_title_character`] is kept beside
-/// [`FORBIDDEN_TITLE_CHARS_PATTERN`].
-///
-/// It is [`sanitize_title_is_identity`] plus the one thing `validate_title`
-/// checks that `sanitize_title` does not: the length cap.
-pub fn identity_safe_title(title: &str) -> bool {
-    sanitize_title_is_identity(title) && utf16_length(title, title.is_ascii()) <= MAX_TITLE_LENGTH
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,8 +368,8 @@ mod tests {
     }
 
     /// Deterministic probe corpus: every interesting title shape crossed with
-    /// the characters the rules care about. Shared by the catalog and
-    /// identity-guard tests below.
+    /// the characters the rules care about. Shared by the catalog, identity
+    /// and reserved-name tests below.
     fn identity_probe_corpus() -> Vec<String> {
         // One representative per equivalence class the rules distinguish,
         // plus a few that only length or device-name handling reaches.
@@ -459,48 +397,13 @@ mod tests {
         out
     }
 
-    /// SOUNDNESS of the editor's fast-path guard: whenever
-    /// `identity_safe_title` says yes, BOTH title rules must be no-ops.
-    /// Exhaustive over every single character, over that character embedded at
-    /// each edge and in the middle of a word, and over the shape corpus. The
-    /// converse is deliberately not asserted — the guard is allowed to say no
-    /// about a title the rules would have left alone.
-    #[test]
-    fn identity_safe_titles_are_untouched_by_both_title_rules() {
-        let check = |title: &str| {
-            if identity_safe_title(title) {
-                assert_eq!(
-                    sanitize_title(title),
-                    title,
-                    "guard admitted a title sanitize_title rewrites: {title:?}"
-                );
-                assert!(
-                    validate_title(title).is_empty(),
-                    "guard admitted a title validate_title rejects: {title:?} -> {:?}",
-                    validate_title(title)
-                );
-            }
-        };
-        for code in 0u32..=0x10FFFF {
-            let Some(character) = char::from_u32(code) else {
-                continue;
-            };
-            let mut buffer = [0u8; 4];
-            let c = &*character.encode_utf8(&mut buffer);
-            check(c);
-            check(&format!("{c}note"));
-            check(&format!("note{c}"));
-            check(&format!("no{c}te"));
-            check(&format!("CO{c}"));
-        }
-        for probe in identity_probe_corpus() {
-            check(&probe);
-        }
-    }
-
-    /// The cheaper half of the guard, used by the wasm projection to answer
-    /// "sanitize changed nothing" without allocating: whenever it says yes,
-    /// `sanitize_title` must be the identity. Same exhaustive sweep.
+    /// SOUNDNESS of the shortcut the wasm projection takes to answer "sanitize
+    /// changed nothing" without allocating: whenever `sanitize_title_is_identity`
+    /// says yes, `sanitize_title` must be the identity. Exhaustive over every
+    /// single character, over that character embedded at each edge and in the
+    /// middle of a word, and over the shape corpus. The converse is deliberately
+    /// not asserted — it is allowed to say no about a title the rule would have
+    /// left alone.
     #[test]
     fn sanitize_identity_titles_survive_the_rule() {
         let check = |title: &str| {
@@ -527,46 +430,18 @@ mod tests {
         for probe in identity_probe_corpus() {
             check(&probe);
         }
-        // The two differ on exactly one thing: the length cap.
+        // The rule is length-blind: a title past the cap is still one
+        // `sanitize_title` hands straight back (`validate_title` is what
+        // reports `too_long`).
         let long = "a".repeat(MAX_TITLE_LENGTH + 1);
         assert!(sanitize_title_is_identity(&long));
-        assert!(!identity_safe_title(&long));
     }
 
-    /// The guard's JavaScript spelling is checked structurally here (it is a
-    /// regex source, not runnable in Rust); `packages/editor`'s
-    /// `guards.test.ts` runs it against `identity_safe_title` itself over the
-    /// fixtures and a seeded fuzz corpus.
-    #[test]
-    fn identity_safe_pattern_states_the_same_rule() {
-        assert!(IDENTITY_SAFE_TITLE_PATTERN.contains(WINDOWS_RESERVED_ALTERNATION));
-        for character in FORBIDDEN_TITLE_CHARS_VISIBLE.chars() {
-            assert!(
-                IDENTITY_SAFE_TITLE_PATTERN.contains(character),
-                "{character:?} missing from IDENTITY_SAFE_TITLE_PATTERN"
-            );
-        }
-        // Cc spelled out as ranges, because the pattern cannot use `\p{Cc}`
-        // without the `u` flag it deliberately omits.
-        assert!(IDENTITY_SAFE_TITLE_PATTERN.contains(r"\x00-\x1F\x7F-\x9F"));
-        assert!(
-            !IDENTITY_SAFE_TITLE_FLAGS.contains('u'),
-            "{{n,m}} must count UTF-16 units"
-        );
-        assert!(
-            IDENTITY_SAFE_TITLE_FLAGS.contains('i'),
-            "device names fold case"
-        );
-        // The interior quantifier plus the two mandatory edge characters is
-        // exactly the length `validate_title` allows.
-        assert!(IDENTITY_SAFE_TITLE_PATTERN.contains(&format!("{{0,{}}}", MAX_TITLE_LENGTH - 2)));
-    }
-
-    /// The guard's device-name lookahead is an ASCII, case-insensitive
-    /// alternation, while the rule uppercases with full Unicode. That is only
-    /// equivalent because no non-ASCII character uppercases into the alphabet
-    /// the reserved names are spelled with — so no reserved stem can contain
-    /// one. Exhaustive over the whole Unicode range.
+    /// [`is_windows_reserved_name`] rejects a non-ASCII stem outright instead
+    /// of uppercasing it with full Unicode. That is only equivalent because no
+    /// non-ASCII character uppercases into the alphabet the reserved names are
+    /// spelled with — so no reserved stem can contain one. Exhaustive over the
+    /// whole Unicode range.
     #[test]
     fn only_ascii_can_spell_a_windows_reserved_name() {
         let alphabet: Vec<char> = WINDOWS_RESERVED_NAMES

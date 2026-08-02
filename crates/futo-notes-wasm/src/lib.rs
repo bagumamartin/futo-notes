@@ -11,10 +11,9 @@
 //!      CodeMirror document positions) are UTF-16 code units. See
 //!      [`Utf16Offsets`].
 //!
-//! The rule CONSTANTS — including the fast-path guard patterns JavaScript is
-//! allowed to act on without calling in at all — are compile-time values, so
-//! they never enter the module: `examples/rule_constants.rs` writes them
-//! straight to `packages/editor/src/wasm/generated/constants.ts` on the host.
+//! The rule CONSTANTS are compile-time values, so they never enter the module:
+//! `examples/rule_constants.rs` writes them straight to
+//! `packages/editor/src/wasm/generated/constants.ts` on the host.
 //!
 //! It exists so `packages/editor` can stop carrying a hand-maintained second
 //! implementation of the per-keystroke rules. Everything is synchronous once
@@ -172,11 +171,6 @@ macro_rules! issue_rules {
 
 number_rules! {
     "isValidTitle" is_valid_title = model::is_valid_title;
-    /// The Rust statement of the editor's identity fast-path guard. Not on any
-    /// hot path — it is here so `guards.test.ts` can hold the published
-    /// JavaScript pattern to the predicate the Rust soundness tests prove
-    /// things about.
-    "identitySafeTitle" identity_safe_title = model::identity_safe_title;
     "isWindowsReservedName" is_windows_reserved_name = model::is_windows_reserved_name;
     "isValidFolderName" is_valid_folder_name = model::is_valid_folder_name;
     "isValidFolderPath" is_valid_folder_path = model::is_valid_folder_path;
@@ -210,7 +204,8 @@ pub fn sanitize_title(len: u32) -> i32 {
     let title = arena::input(len);
     // The identity case is the common one and `sanitize_title` would allocate
     // twice to discover it, so ask the allocation-free predicate first
-    // (`sanitize_identity_titles_survive_the_rule` proves the implication).
+    // (`sanitize_identity_titles_survive_the_rule` in `futo-notes-core` proves
+    // the implication over every Unicode scalar).
     if model::sanitize_title_is_identity(title) {
         return -1;
     }

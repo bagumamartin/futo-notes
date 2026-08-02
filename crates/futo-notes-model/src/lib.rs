@@ -23,11 +23,10 @@ pub mod wikilinks;
 // Re-export the title primitives reused from core so consumers have one import
 // surface for "the rules" regardless of which crate implements each rule.
 pub use futo_notes_core::files::{
-    identity_safe_title, is_valid_title, sanitize_title, sanitize_title_is_identity, title_issue,
-    validate_title, FilenameIssue, FilenameIssueKind, FALLBACK_TITLE, FILENAME_ISSUE_KINDS,
+    is_valid_title, sanitize_title, sanitize_title_is_identity, title_issue, validate_title,
+    FilenameIssue, FilenameIssueKind, FALLBACK_TITLE, FILENAME_ISSUE_KINDS,
     FORBIDDEN_TITLE_CHARS_DISPLAY, FORBIDDEN_TITLE_CHARS_FLAGS, FORBIDDEN_TITLE_CHARS_PATTERN,
-    FORBIDDEN_TITLE_CHARS_VISIBLE, IDENTITY_SAFE_TITLE_FLAGS, IDENTITY_SAFE_TITLE_PATTERN,
-    MAX_FOLDER_DEPTH, MAX_TITLE_LENGTH, TITLE_ISSUE_KINDS,
+    FORBIDDEN_TITLE_CHARS_VISIBLE, MAX_FOLDER_DEPTH, MAX_TITLE_LENGTH, TITLE_ISSUE_KINDS,
 };
 
 pub use filename::{
@@ -42,7 +41,7 @@ pub use note::{
 pub use tags::{
     extract_header_tag_block, extract_tags, is_valid_tag_name, normalize_tag_name, scan_tag_spans,
     scan_tags, tag_regex_matches, HeaderTagBlock, TagMatch, MAX_TAG_LENGTH, TAG_REGEX_FLAGS,
-    TAG_REGEX_PATTERN, TAG_START,
+    TAG_REGEX_PATTERN,
 };
 pub use wikilinks::{
     extract_wikilinks, find_wikilinks, note_id_leaf, resolve_wikilink, resolve_wikilink_index,
