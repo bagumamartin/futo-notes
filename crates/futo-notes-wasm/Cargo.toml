@@ -1,0 +1,26 @@
+[package]
+name = "futo-notes-wasm"
+version = "0.1.0"
+edition = "2021"
+description = "WebAssembly projection of the canonical note rules for the web editor."
+
+[lib]
+name = "futo_notes_wasm"
+# `cdylib` is the wasm artifact; `rlib` keeps `cargo test -p futo-notes-wasm`
+# and `cargo check --workspace` working on the host, where the offset-mapping
+# unit tests below run.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# `default-features = false` drops `futo-notes-core/host` — the filesystem,
+# clock, and CSPRNG half of core, none of which the rules need and none of
+# which compiles for wasm32-unknown-unknown.
+futo-notes-model = { path = "../futo-notes-model", default-features = false }
+wasm-bindgen = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde-wasm-bindgen = "0.6"
+
+[package.metadata.wasm-pack.profile.release]
+# `-Os` over `-O3`: this module is downloaded before the editor mounts, so
+# bytes cost more than the last few percent of throughput.
+wasm-opt = ["-Os", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]

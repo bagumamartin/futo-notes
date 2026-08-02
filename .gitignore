@@ -123,3 +123,9 @@ apps/tauri/src-tauri/redist/
 
 # Agent-tooling skill mirror (synced into the worktree by session tooling)
 .agents/
+
+# Note-rules wasm build output (scripts/build-wasm-rules.sh). Generated from
+# crates/futo-notes-wasm — the wasm-bindgen glue, the module itself, and the
+# base64/constants TypeScript emitted from it. Build artifact, not source, so
+# it is ignored like the UniFFI bindings and jniLibs (AGENTS.md M8/M16).
+packages/editor/src/wasm/generated/
