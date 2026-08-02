@@ -19,6 +19,34 @@ use fancy_regex::Regex;
 /// Maximum length of a tag name (after the `#`). Matches TS `MAX_TAG_LENGTH`.
 pub const MAX_TAG_LENGTH: usize = 50;
 
+/// The canonical *spec* of the tag grammar as a JavaScript-compatible regex
+/// source. [`scan_tags`] is the *implementation* it is equivalent to (linear,
+/// non-backtracking — see that function's docs for why the pattern is never
+/// executed on a hot path). `packages/editor` builds its `TAG_REGEX` constant
+/// from this string, so the constant is derived from Rust instead of retyped.
+///
+/// `tag_regex_pattern_agrees_with_scan` below locks the two together.
+pub const TAG_REGEX_PATTERN: &str =
+    r"(?:^|(?<=\s))#([a-zA-Z][a-zA-Z0-9_-]{0,49})(?=$|\s|[.,;:!?)}\]])";
+
+/// JavaScript flags for [`TAG_REGEX_PATTERN`]: `g`lobal + `m`ultiline.
+pub const TAG_REGEX_FLAGS: &str = "gm";
+
+/// One [`TAG_REGEX_PATTERN`] match: the captured name and where it sits.
+///
+/// Offsets are **byte** offsets into the scanned `&str`. The TypeScript
+/// projection converts them to UTF-16 code-unit offsets, which is the unit
+/// CodeMirror document positions are measured in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagMatch {
+    /// Byte offset of the `#`.
+    pub start: usize,
+    /// Byte offset just past the last name byte (exclusive).
+    pub end: usize,
+    /// Captured name WITHOUT the `#` (regex capture group 1).
+    pub name: String,
+}
+
 /// A line consisting only of tags and whitespace. Matches TS `TAG_LINE_RE`.
 fn tag_line_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -68,6 +96,21 @@ fn fence_line_regex() -> &'static Regex {
 /// `\s` is Unicode White_Space (`char::is_whitespace()`), which is what the
 /// `regex`/`fancy-regex` `\s` resolved to.
 pub fn tag_regex_matches(content: &str) -> Vec<String> {
+    scan_tags(content).into_iter().map(|m| m.name).collect()
+}
+
+/// Every [`TAG_REGEX_PATTERN`] match — name **and byte position** — in
+/// document order. [`tag_regex_matches`] is this with the positions dropped.
+///
+/// The editor needs the positions to place its live tag decorations, so this
+/// is the function the wasm projection exposes as `scanTags`; keeping the
+/// positions here (rather than re-deriving them in TypeScript) is what lets
+/// the decoration path share this one implementation.
+///
+/// See [`tag_regex_matches`]'s history for why this is a hand-scan and not a
+/// regex: the pattern needs a lookbehind, and running it through a
+/// backtracking engine over a ~900 KB note pegged a core for minutes.
+pub fn scan_tags(content: &str) -> Vec<TagMatch> {
     let bytes = content.as_bytes();
     let n = bytes.len();
     let mut out = Vec::new();
@@ -95,7 +138,11 @@ pub fn tag_regex_matches(content: &str) -> Vec<String> {
         // (3) length 1..=50 AND right boundary is EOS / \s / terminator punct.
         if (j - name_start) <= MAX_TAG_LENGTH && tag_right_boundary_ok(content, j) {
             // Names are ASCII, so `content[name_start..j]` is a valid str slice.
-            out.push(content[name_start..j].to_string());
+            out.push(TagMatch {
+                start: i,
+                end: j,
+                name: content[name_start..j].to_string(),
+            });
         }
         // No `#` lives inside a name run and the `#` at `i` is handled, so
         // resuming at `j` (the first non-name byte, always > `i`) skips no
@@ -398,6 +445,58 @@ mod tag_scan_tests {
 
     fn names(s: &str) -> Vec<String> {
         tag_regex_matches(s)
+    }
+
+    /// `TAG_REGEX_PATTERN` is published as the canonical spec of the tag
+    /// grammar and is what `packages/editor` builds its `TAG_REGEX` from, so
+    /// it must stay equivalent to the hand-scan that actually implements it.
+    /// Executed here through `fancy-regex` (small inputs only — this is
+    /// exactly the backtracking engine the hot path avoids).
+    #[test]
+    fn tag_regex_pattern_agrees_with_scan() {
+        assert_eq!(TAG_REGEX_FLAGS, "gm");
+        // `g` is iteration (captures_iter) and `m` is the inline `(?m)`.
+        let re = Regex::new(&format!("(?m){TAG_REGEX_PATTERN}"))
+            .expect("TAG_REGEX_PATTERN must be a valid regex");
+        for input in [
+            "#recipes #cooking",
+            "#123 #a1 #Z",
+            "#meal-prep #to_do",
+            "# heading\n## heading2",
+            "#tag\n#another",
+            "example.com#section foo#bar",
+            "(#tag)",
+            "#tag.",
+            "#tag@x",
+            "word#tag",
+            "a\u{00a0}#tag\u{00a0}b",
+            &format!("#{} ", "a".repeat(50)),
+            &format!("#{} ", "a".repeat(51)),
+        ] {
+            let via_regex: Vec<String> = re
+                .captures_iter(input)
+                .flatten()
+                .map(|c| c.get(1).expect("group 1").as_str().to_string())
+                .collect();
+            assert_eq!(
+                tag_regex_matches(input),
+                via_regex,
+                "scan and TAG_REGEX_PATTERN disagree on {input:?}"
+            );
+        }
+    }
+
+    /// `scan_tags` positions must actually bracket the captured name, since
+    /// the editor turns them into CodeMirror decoration ranges.
+    #[test]
+    fn scan_tags_offsets_bracket_the_name() {
+        let content = "intro #alpha then #beta-2, done";
+        let matches = scan_tags(content);
+        assert_eq!(matches.len(), 2);
+        for m in &matches {
+            assert_eq!(&content[m.start..m.start + 1], "#");
+            assert_eq!(&content[m.start + 1..m.end], m.name);
+        }
     }
 
     #[test]

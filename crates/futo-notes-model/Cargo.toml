@@ -6,9 +6,16 @@ edition = "2021"
 [lib]
 name = "futo_notes_model"
 
+[features]
+default = ["host"]
+# Forwards `futo-notes-core/host`. Every rule in THIS crate is already
+# portable, so `default-features = false` yields a note-domain that builds for
+# wasm32-unknown-unknown — what `crates/futo-notes-wasm` compiles.
+host = ["futo-notes-core/host"]
+
 # Pure note-domain decisions shared by the durable store and every shell.
 [dependencies]
-futo-notes-core = { path = "../futo-notes-core" }
+futo-notes-core = { path = "../futo-notes-core", default-features = false }
 serde = { version = "1", features = ["derive"] }
 # `regex` lacks lookaround; the tag grammar (`tags.ts` TAG_REGEX) uses a
 # lookbehind for whitespace-or-start and a lookahead for the terminator, so we

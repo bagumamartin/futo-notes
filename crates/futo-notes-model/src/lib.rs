@@ -24,7 +24,9 @@ pub mod wikilinks;
 // surface for "the rules" regardless of which crate implements each rule.
 pub use futo_notes_core::files::{
     is_valid_title, sanitize_title, validate_title, FilenameIssue, FilenameIssueKind,
-    FALLBACK_TITLE, MAX_FOLDER_DEPTH, MAX_TITLE_LENGTH,
+    FALLBACK_TITLE, FORBIDDEN_TITLE_CHARS_DISPLAY, FORBIDDEN_TITLE_CHARS_FLAGS,
+    FORBIDDEN_TITLE_CHARS_PATTERN, FORBIDDEN_TITLE_CHARS_VISIBLE, MAX_FOLDER_DEPTH,
+    MAX_TITLE_LENGTH,
 };
 
 pub use filename::{
@@ -37,10 +39,11 @@ pub use note::{
     WELCOME_NOTE, WELCOME_NOTE_ID,
 };
 pub use tags::{
-    extract_header_tag_block, extract_tags, is_valid_tag_name, normalize_tag_name, HeaderTagBlock,
-    MAX_TAG_LENGTH,
+    extract_header_tag_block, extract_tags, is_valid_tag_name, normalize_tag_name, scan_tags,
+    tag_regex_matches, HeaderTagBlock, TagMatch, MAX_TAG_LENGTH, TAG_REGEX_FLAGS,
+    TAG_REGEX_PATTERN,
 };
 pub use wikilinks::{
     extract_wikilinks, find_wikilinks, note_id_leaf, resolve_wikilink, rewrite_wikilinks,
-    shortest_unique_suffix, WikilinkOccurrence,
+    shortest_unique_suffix, WikilinkOccurrence, WIKILINK_REGEX_FLAGS, WIKILINK_REGEX_PATTERN,
 };

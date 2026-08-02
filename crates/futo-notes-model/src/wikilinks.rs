@@ -11,6 +11,15 @@
 //! inside the inner text. The port follows TS verbatim; the conformance
 //! fixture `tests/conformance/wikilinks.json` locks both sides together.
 
+/// The `WIKILINK_RE` grammar as a JavaScript regex source. [`find_wikilinks`]
+/// is the implementation; this string is the spec it ports, and
+/// `packages/editor` builds its `WIKILINK_RE` constant from it so the pattern
+/// is written once.
+pub const WIKILINK_REGEX_PATTERN: &str = r"\[\[((?:(?!\]\])[^\n])+)\]\]";
+
+/// JavaScript flags for [`WIKILINK_REGEX_PATTERN`]: `g`lobal.
+pub const WIKILINK_REGEX_FLAGS: &str = "g";
+
 /// Extract wikilink targets from `content`. An empty target (`[[]]` or
 /// `[[ |x]]`) is skipped. Matches the resolution the TS `wikilinks.ts` uses
 /// (target = text before the first `|`, trimmed).
