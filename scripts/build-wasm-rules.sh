@@ -17,12 +17,12 @@
 # packages/editor/src/wasm/index.ts and vite.config.ts.
 #
 # WHY NOT wasm-pack. It only knows cargo's `dev` and `release` profiles, and
-# this module wants neither: the desktop binary shares `release` and would pay
-# for `opt-level = "z"` plus fat LTO, which are worth double-digit kilobytes
-# here and nothing there. So the three steps wasm-pack wraps are spelled out
-# below against the dedicated `wasm-rules` profile in the workspace
-# Cargo.toml. wasm-pack is still the easiest way to GET the two tools, and it
-# caches them where this script looks.
+# this module wants its own: `release` is the desktop binary's, which must not
+# be stripped as hard as a downloaded artifact can be, and the module wants
+# `wasm-opt` and panic-path remapping that wasm-pack does not expose. So the
+# three steps it wraps are spelled out below against the `wasm-rules` profile
+# in the workspace Cargo.toml. wasm-pack is still the easiest way to GET the
+# two tools, and it caches them where this script looks.
 #
 #   scripts/build-wasm-rules.sh          release (default)
 #   scripts/build-wasm-rules.sh --dev    fast, unoptimized, no wasm-opt
@@ -100,8 +100,10 @@ if [ "$PROFILE" = "wasm-rules" ]; then
     exit 1
   }
   echo "==> wasm-opt -Oz"
-  # -Oz over -Os over -O3: the editor downloads this before it can validate a
-  # keystroke, and the rules are microseconds of work either way.
+  # -Oz over -Os: 838 B smaller raw for no measurable change in any rule
+  # (unlike cargo's `opt-level`, where "z" costs 2x — see the profile in the
+  # workspace Cargo.toml). Raw bytes are what the single-file native editor
+  # pays for, since it carries the module as base64.
   "$WASM_OPT_BIN" -Oz \
     --enable-bulk-memory --enable-nontrapping-float-to-int \
     "$OUT_DIR/futo_notes_wasm_bg.wasm" -o "$OUT_DIR/futo_notes_wasm_bg.wasm"

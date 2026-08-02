@@ -12,9 +12,11 @@
 // It is deliberately NOT a general memoizer:
 //   * bounded — oldest entry evicted first, so a long editing session cannot
 //     grow it without limit;
-//   * value-only — a cached ARRAY is never handed out, because the rules'
-//     contract is a plain mutable array and a caller is entitled to mutate it.
-//     Callers rebuild from the cached parts (see `copyOut` at each use site);
+//   * copy-on-read — a cached ARRAY is never handed out, because the rules'
+//     contract is a plain mutable array and a caller is entitled to push to
+//     it, sort it, or truncate it. Each use site copies (`scanTags` returns
+//     `.slice()` of frozen matches; `validateTitle` rebuilds its issue
+//     objects from cached kind indices);
 //   * clearable — `clearRuleCaches()` exists so tests, and the benchmark's
 //     cold pass, can measure the uncached path.
 
@@ -29,23 +31,25 @@ const registry: Array<Map<string, unknown>> = [];
  * would cost a delete plus an insert on the hot path to buy a better eviction
  * order for a cache this small.
  */
-export function boundedCache<T>(limit: number): {
-  get: (key: string) => T | undefined;
-  set: (key: string, value: T) => T;
-} {
-  const entries = new Map<string, T>();
-  registry.push(entries as Map<string, unknown>);
-  return {
-    get: (key) => entries.get(key),
-    set: (key, value) => {
-      if (entries.size >= limit) {
-        const oldest = entries.keys().next();
-        if (!oldest.done) entries.delete(oldest.value);
-      }
-      entries.set(key, value);
-      return value;
-    },
-  };
+export class BoundedCache<T> {
+  private readonly entries = new Map<string, T>();
+
+  constructor(private readonly limit: number) {
+    registry.push(this.entries as Map<string, unknown>);
+  }
+
+  get(key: string): T | undefined {
+    return this.entries.get(key);
+  }
+
+  set(key: string, value: T): T {
+    if (this.entries.size >= this.limit) {
+      const oldest = this.entries.keys().next();
+      if (!oldest.done) this.entries.delete(oldest.value);
+    }
+    this.entries.set(key, value);
+    return value;
+  }
 }
 
 /**

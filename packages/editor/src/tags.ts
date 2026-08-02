@@ -29,7 +29,7 @@
 
 import { RULE_CONSTANTS } from './wasm';
 import { flatOps, outAt, outText, outTextParts, outWords, writeInput } from './wasm/flat';
-import { boundedCache } from './wasm/memo';
+import { BoundedCache } from './wasm/memo';
 
 /**
  * The fast-path guard for the two scanning rules. Every tag match contains a
@@ -59,7 +59,7 @@ function hasNoTagStart(content: string): boolean {
  * a few times over" — the editor re-scans unchanged lines on every keystroke.
  * See `wasm/memo.ts`.
  */
-const scanned = boundedCache<TagMatch[]>(512);
+const scanned = new BoundedCache<readonly TagMatch[]>(512);
 
 /** Maximum length of a tag name (after the #) */
 export const MAX_TAG_LENGTH: number = RULE_CONSTANTS.maxTagLength;
@@ -110,19 +110,15 @@ export interface TagMatch {
 export function scanTags(content: string): TagMatch[] {
   if (hasNoTagStart(content)) return [];
   const cached = scanned.get(content);
-  const matches = cached ?? scanTagsUncached(content);
-  // Fresh objects every time: `TagMatch[]` is a plain mutable array and a
-  // caller is entitled to treat it as one. Copying is still far cheaper than
-  // re-slicing every name out of the document.
-  const out: TagMatch[] = new Array<TagMatch>(matches.length);
-  for (let index = 0; index < matches.length; index += 1) {
-    const match = matches[index];
-    out[index] = { start: match.start, end: match.end, name: match.name };
-  }
-  return out;
+  // A fresh ARRAY every time — callers get one they may push to, sort, or
+  // truncate. The matches inside it are shared and frozen: they are value
+  // objects, and freezing turns "someone mutated a result" from silent
+  // corruption of a later scan into an immediate error. `guards.test.ts`
+  // asserts both halves.
+  return (cached ?? scanTagsUncached(content)).slice();
 }
 
-function scanTagsUncached(content: string): TagMatch[] {
+function scanTagsUncached(content: string): readonly TagMatch[] {
   const count = flatOps().scanTags(writeInput(content));
   const offsets = outWords();
   const base = outAt(0);
@@ -132,7 +128,7 @@ function scanTagsUncached(content: string): TagMatch[] {
     const end = offsets[base + index * 2 + 1];
     // The name is exactly the text between the `#` and the match end, so it
     // never crosses the boundary — see the Rust `scanTags` doc comment.
-    matches[index] = { start, end, name: content.slice(start + 1, end) };
+    matches[index] = Object.freeze({ start, end, name: content.slice(start + 1, end) });
   }
   return scanned.set(content, matches);
 }

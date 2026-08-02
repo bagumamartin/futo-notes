@@ -23,7 +23,7 @@ import {
   writeInput,
   writeInputList,
 } from './wasm/flat';
-import { boundedCache } from './wasm/memo';
+import { BoundedCache } from './wasm/memo';
 
 /**
  * The visible (non-control) characters forbidden in a title. The native
@@ -78,8 +78,8 @@ const GUARD_LIMIT = 64;
  * for why this is the last lever rather than the first; the sizes are "more
  * than a session's worth of distinct titles", not tuned.
  */
-const sanitized = boundedCache<string>(256);
-const validated = boundedCache<number[]>(256);
+const sanitized = new BoundedCache<string>(256);
+const validated = new BoundedCache<number[]>(256);
 
 /** Human-readable list of forbidden characters for UI messages. */
 export const FORBIDDEN_CHARS_DISPLAY: string = RULE_CONSTANTS.forbiddenTitleCharsDisplay;
