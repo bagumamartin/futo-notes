@@ -379,6 +379,12 @@ test-desktop-smoke:
 test-rust:
   cargo test -p futo-notes-model --test conformance
 
+# Rewrite tests/conformance/*.json from the Rust rules, for an INTENTIONAL rule
+# change. The fixture files own the case inputs; only the expectations are
+# recomputed. `just test-rust` is the staleness check. Review the diff.
+conformance-fixtures:
+  FUTO_UPDATE_CONFORMANCE=1 cargo test -p futo-notes-model --test conformance fixtures_are_current
+
 test-rust-full:
   mkdir -p dist
   cargo test --workspace

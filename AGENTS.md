@@ -117,8 +117,8 @@ tests/, markdown-spec/, factory/   E2E + sync harness, editor fixtures, Obsidian
   else backgrounds.
 
 **Single source:** **M6** don't reimplement a note rule in TS/Swift/Kotlin · **M7** a rule change
-touches canonical TS (`packages/editor`) AND Rust (`futo-notes-model`) + regenerates fixtures
-(`tests/conformance/generate.mjs`) · **M8** edit sources, not generated files (`GAPS.md`,
+lands in Rust (`futo-notes-model`), rebuilds the wasm (`just wasm-rules`) and rewrites the fixtures
+(`just conformance-fixtures`) · **M8** edit sources, not generated files (`GAPS.md`,
 `ToolbarSpec.*`, `TitleSpec.swift`/`TitleSpec.kt`, `Sources/Generated`, uniffi bindings + `jniLibs`,
 the **bundled** `editor.html` — the root `editor.html` is the hand-written source), then regenerate
 (`just spec-gaps` / `just toolbar-spec` / `just title-spec` / `scripts/build-rust-{ios,android}.sh` /
@@ -161,8 +161,8 @@ Every logic change ships a test; a bug fix's regression test fails before the fi
 Run `just build` first — it truncates `tsc`/`vite build` under `pipefail`, so never hand-pipe them
 through `head`/`tail` yourself, which swallows the exit code. Then the chain for your layer,
 reporting commands + results:
-- **Note rule** (filename/tag/image/preview/wikilink) → canonical TS + Rust,
-  `pnpm exec tsx tests/conformance/generate.mjs`, then `pnpm run test:editor:minimal` + `just test-rust`.
+- **Note rule** (filename/tag/image/preview/wikilink) → Rust + `just wasm-rules`, then
+  `pnpm run test:editor:minimal` + `just test-rust` (`just conformance-fixtures` if intentional).
 - UI/Svelte → `just build` + the targeted Playwright spec. Editor (CM6) → `just test-markdown-spec` +
   a `markdown-spec/` YAML case. Rust/Tauri command → `_impl` unit test + `just test-rust[-full]`,
   register in `generate_handler!` + the TS shim, watcher suppression before writes, dep-guard intact

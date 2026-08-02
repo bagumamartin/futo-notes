@@ -65,15 +65,11 @@
           "kind": "fixture"
         },
         {
-          "path": "tests/conformance/generate.mjs",
-          "kind": "generator"
-        },
-        {
           "path": "crates/futo-notes-model/tests/conformance.rs",
           "kind": "test"
         }
       ],
-      "note": "REDUCED, not removed. Before: two full implementations held bit-for-bit by the fixtures (AGENTS.md M6/M7 — 'the only rule allowed to live in two places'). Now: one implementation in Rust plus a hand-written TS type/signature surface over it. Regenerating tests/conformance/*.json from the wasm-backed exports produced byte-identical fixtures, which is the behavior-preservation proof for that move. If a rule BODY reappears in the TS copies (anything beyond `return rules().x(...)` plus a cast), the duplicate is back."
+      "note": "REDUCED, not removed. Before: two full implementations held bit-for-bit by the fixtures (AGENTS.md M6/M7 — 'the only rule allowed to live in two places'). Now: one implementation in Rust plus a hand-written TS type/signature surface over it. Regenerating tests/conformance/*.json from the wasm-backed exports produced byte-identical fixtures, which is the behavior-preservation proof for that move; the fixtures are now rewritten FROM Rust by `just conformance-fixtures`. If a rule BODY reappears in the TS copies (anything beyond `return rules().x(...)` plus a cast), the duplicate is back."
     },
     {
       "concept": "rule-pattern-vs-handscan",
