@@ -1,45 +1,44 @@
 export const meta = {
   name: 'conformance-check',
   description:
-    'Verify the note rules (filename/tag/image) match bit-for-bit across TS and Rust, then adversarially fuzz for new divergences.',
+    'Verify the note rules (filename/tag/image) match bit-for-bit between native Rust and the wasm projection the web editor calls, then adversarially fuzz for new divergences.',
   whenToUse:
-    'Run on every change to packages/editor/src/{filename,tags,preview,images}.ts or crates/futo-notes-model. Proves the single-source rule port has not drifted.',
+    'Run on every change to crates/futo-notes-model, crates/futo-notes-wasm, or the packages/editor wrappers over them. Proves the projection has not drifted from the rules.',
   phases: [
-    { title: 'Verify', detail: 'fixtures fresh + TS + Rust conformance suites green' },
-    { title: 'Fuzz', detail: 'adversarial inputs diffed Rust-vs-TS, one agent per landmine' },
+    { title: 'Verify', detail: 'wasm + Rust conformance suites green against the fixtures' },
+    { title: 'Fuzz', detail: 'adversarial inputs diffed wasm-vs-native, one agent per landmine' },
   ],
 };
 
 // ── Phase 1: deterministic conformance ──────────────────────────────────
 //
-// The golden fixtures in tests/conformance/*.json are generated from the TS
-// reference; both Vitest and the Rust model crate read them. This phase
-// confirms (a) the fixtures aren't stale vs the TS source and (b) both
-// language suites pass.
+// The golden fixtures in tests/conformance/*.json are the committed contract,
+// rewritten from Rust by `just conformance-fixtures`. Vitest asserts the wasm
+// projection against them and the Rust model crate asserts the rules against
+// them (including a whole-file staleness check). This phase runs both.
 phase('Verify');
 const VERIFY_SCHEMA = {
   type: 'object',
-  required: ['fixturesFresh', 'tsPass', 'rustPass', 'notes'],
+  required: ['tsPass', 'rustPass', 'notes'],
   properties: {
-    fixturesFresh: { type: 'boolean', description: 'generate.mjs --check exits 0' },
     tsPass: { type: 'boolean', description: 'pnpm run test:editor:minimal passes' },
-    rustPass: { type: 'boolean', description: 'just test-rust passes' },
+    rustPass: {
+      type: 'boolean',
+      description: 'just test-rust passes (rules + fixture staleness)',
+    },
     notes: { type: 'string' },
   },
 };
 const verify = await agent(
-  `From the repo root, run these three commands and report the result of each as a boolean:
-   1. \`pnpm exec tsx tests/conformance/generate.mjs --check\`  (fixturesFresh = exit 0)
-   2. \`pnpm run test:editor:minimal\`  (tsPass = all tests pass)
-   3. \`just test-rust\`  (rustPass = conformance tests pass)
+  `From the repo root, run these two commands and report the result of each as a boolean:
+   1. \`pnpm run test:editor:minimal\`  (tsPass = all tests pass)
+   2. \`just test-rust\`  (rustPass = conformance tests pass)
    Do NOT modify any files. Summarize failures verbatim in notes.`,
   { label: 'verify:conformance', phase: 'Verify', schema: VERIFY_SCHEMA },
 );
 
-if (verify && (!verify.fixturesFresh || !verify.tsPass || !verify.rustPass)) {
-  log(
-    `⚠ conformance FAILED — fixturesFresh=${verify.fixturesFresh} ts=${verify.tsPass} rust=${verify.rustPass}`,
-  );
+if (verify && (!verify.tsPass || !verify.rustPass)) {
+  log(`⚠ conformance FAILED — ts=${verify.tsPass} rust=${verify.rustPass}`);
   log(verify.notes || '');
   return { verify, fuzz: [], verdict: 'fail' };
 }
@@ -47,10 +46,10 @@ log('✓ deterministic conformance green; running adversarial fuzz');
 
 // ── Phase 2: adversarial fuzz (one agent per landmine) ───────────────────
 //
-// Each agent invents fresh inputs in its category, computes the TS reference
-// output (via tsx against packages/editor), computes the Rust output (via a
-// throwaway `cargo test`-style call into futo-notes-model), and reports any
-// divergence. Inputs that legitimately differ by representation
+// Each agent invents fresh inputs in its category, computes the wasm-projection
+// output (via tsx against packages/editor), computes the native Rust output
+// (via a throwaway `cargo test`-style call into futo-notes-model), and reports
+// any divergence. Inputs that legitimately differ by representation
 // (extractHeaderTagBlock byte vs UTF-16 offset on NON-ASCII) must compare
 // `tags` + `remainder` only — call that out, don't flag it.
 phase('Fuzz');
@@ -107,12 +106,13 @@ const fuzz = await parallel(
       agent(
         `Adversarially fuzz the FUTO Notes rules for the "${m.key}" landmine: ${m.focus}.
        Invent ~15 fresh inputs (not already in tests/conformance/*.json). For each:
-         - Compute the TS reference output by importing from packages/editor/src
-           ({filename,tags,preview,images}.ts) and running it with \`pnpm exec tsx\`.
-         - Compute the Rust output from crates/futo-notes-model (write a temporary
+         - Compute the wasm-projection output by importing from packages/editor/src
+           ({filename,tags,preview,images}.ts) and running it with \`pnpm exec tsx\`
+           (await initNoteRules() first).
+         - Compute the native Rust output from crates/futo-notes-model (write a temporary
            #[test] or a tiny example that prints the result, run with cargo, then
            remove it — leave the tree clean).
-         - Diff them. A divergence where TS and Rust differ ONLY because of a
+         - Diff them. A divergence where wasm and native Rust differ ONLY because of a
            documented UTF-16-vs-UTF-8 byte-offset (extractHeaderTagBlock.endOffset
            on non-ASCII) is NOT a real bug (isRealBug=false) — compare tags+remainder.
        Report every divergence with input, ts, rust, and isRealBug. Do not modify
@@ -130,7 +130,7 @@ const realBugs = fuzz
 
 log(
   realBugs.length === 0
-    ? '✓ fuzz found no real Rust↔TS divergences'
+    ? '✓ fuzz found no real wasm↔Rust divergences'
     : `✗ fuzz found ${realBugs.length} real divergence(s) — rules have drifted`,
 );
 

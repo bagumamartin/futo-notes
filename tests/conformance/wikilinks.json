@@ -1,5 +1,5 @@
 {
-  "_generated": "tests/conformance/generate.mjs",
+  "_generated": "just conformance-fixtures (crates/futo-notes-model/tests/conformance.rs)",
   "description": "Wikilink resolution / display-suffix / rewrite rules (wikilinks.ts).",
   "groups": [
     {

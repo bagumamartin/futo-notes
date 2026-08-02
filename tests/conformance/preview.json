@@ -1,5 +1,5 @@
 {
-  "_generated": "tests/conformance/generate.mjs",
+  "_generated": "just conformance-fixtures (crates/futo-notes-model/tests/conformance.rs)",
   "description": "Note list-preview rule (preview.ts ↔ Rust make_preview).",
   "groups": [
     {
