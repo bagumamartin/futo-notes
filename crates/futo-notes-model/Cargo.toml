@@ -19,7 +19,9 @@ futo-notes-core = { path = "../futo-notes-core", default-features = false }
 serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
-serde_json = "1"
+# `raw_value` lets the conformance updater copy each case's `input` through
+# verbatim, so rewriting the expectations can never perturb an input.
+serde_json = { version = "1", features = ["raw_value"] }
 # TEST ONLY. Every pattern in `tags.rs` is published as a constant and
 # implemented as a hand-scan; these tests run the two against each other.
 # `fancy-regex` (over plain `regex`) because the tag grammar needs a lookbehind
