@@ -57,9 +57,6 @@
   padding-left: calc(var(--macos-traffic-lights-width, 0px) + 11px);
   padding-right: 11px;
   background-color: var(--color-surface, var(--color-bg));
-  /* No seam at the right edge, and the bottom one has to cross it, so it goes
-     to 0 rather than transparent. The editor runs the full width underneath,
-     so the band's seam does too. */
   border-right-width: 0;
   box-shadow: inset 0 -1px 0 var(--color-border);
 }
