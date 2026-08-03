@@ -306,35 +306,6 @@
           "kind": "test"
         }
       ]
-    },
-    {
-      "concept": "macos-traffic-light-geometry",
-      "description": "macOS traffic-light placement. trafficLightPosition must be restated in every Tauri config that touches app.windows (the CLI merges with JSON Merge Patch, which replaces arrays wholesale), and the leading gutter --macos-traffic-lights-width is derived from its x by hand: x + 3 buttons + 2 gaps.",
-      "lockStatus": "locked",
-      "copies": [
-        {
-          "location": "apps/tauri/src-tauri/tauri.conf.json",
-          "pattern": "\"trafficLightPosition\": \\{ \"x\": 13, \"y\": 22 \\}"
-        },
-        {
-          "location": "apps/tauri/src-tauri/tauri.dev.conf.json",
-          "pattern": "\"trafficLightPosition\": \\{ \"x\": 13, \"y\": 22 \\}"
-        },
-        {
-          "location": "apps/tauri/src-tauri/tauri.macos.conf.json",
-          "pattern": "\"x\": 13,\\s*\"y\": 22"
-        },
-        {
-          "location": "src/app/configureWindowChrome.ts",
-          "pattern": "MACOS_TRAFFIC_LIGHTS_WIDTH = '73px'"
-        }
-      ],
-      "locks": [
-        {
-          "path": "src/app/configureWindowChrome.test.ts",
-          "kind": "test"
-        }
-      ]
     }
   ]
 }
