@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
+import android.webkit.WebSettings
 import android.webkit.WebView
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -44,39 +45,49 @@ import com.futo.notes.ui.theme.FutoType
  */
 const val MIN_SUPPORTED_WEBVIEW_MAJOR = 80
 
-/**
- * Chromium major version from a WebView versionName like "83.0.4103.106" → 83;
- * null when absent or unparseable. Pure seam, unit-tested in
- * LegacyWebViewNoticeTest without a device.
- */
-fun parseChromiumMajor(versionName: String?): Int? =
-    versionName?.substringBefore('.')?.toIntOrNull()
+private val CHROMIUM_MAJOR_USER_AGENT_TOKEN = Regex("""\bChrome/(\d+)\.""")
 
 /**
- * Whether a WebView versionName is new enough to run the editor. An unknown
- * version (null / unparseable) is treated as supported so a parsing quirk never
- * hides a working editor behind the notice.
+ * Chromium major version from a default WebView user agent's `Chrome/NN.`
+ * token prefix, or null when absent or unparseable. Vendor WebViews such as
+ * Huawei's use their own package version scheme, while this token carries the
+ * real engine version (github#19).
  */
-fun isSupportedWebViewVersion(versionName: String?): Boolean {
-    val major = parseChromiumMajor(versionName) ?: return true
+fun parseChromiumMajor(userAgent: String?): Int? =
+    userAgent
+        ?.let { CHROMIUM_MAJOR_USER_AGENT_TOKEN.find(it) }
+        ?.groupValues
+        ?.get(1)
+        ?.toIntOrNull()
+
+/**
+ * Whether a default WebView user agent reports an engine new enough to run the
+ * editor. An unknown version (null / unparseable) is treated as supported so a
+ * parsing quirk never hides a working editor behind the notice.
+ */
+fun isSupportedWebViewUserAgent(userAgent: String?): Boolean {
+    val major = parseChromiumMajor(userAgent) ?: return true
     return major >= MIN_SUPPORTED_WEBVIEW_MAJOR
 }
 
-/** The active System WebView's Chromium major version (e.g. 83), or null when
- *  it can't be read. */
-fun webViewChromiumMajor(): Int? =
-    parseChromiumMajor(WebView.getCurrentWebViewPackage()?.versionName)
+fun webViewChromiumMajor(context: Context): Int? =
+    parseChromiumMajor(WebSettings.getDefaultUserAgent(context))
 
 /**
  * True when the editor can't run in the current System WebView: either there is
  * no provider at all (`getCurrentWebViewPackage()` null — the WebView can't even
- * be constructed) or the provider is below the floor. A provider whose version
- * string is merely unparseable is treated as supported, so a parse quirk never
- * hides a working editor behind the notice.
+ * be constructed) or the user agent's engine version is below the floor. A
+ * provider whose user agent is merely unreadable or unparseable is treated as
+ * supported, so a vendor quirk never hides a working editor behind the notice.
  */
-fun isWebViewTooOldForEditor(): Boolean {
-    val provider = WebView.getCurrentWebViewPackage() ?: return true
-    return !isSupportedWebViewVersion(provider.versionName)
+fun isWebViewTooOldForEditor(context: Context): Boolean {
+    if (WebView.getCurrentWebViewPackage() == null) return true
+
+    return try {
+        !isSupportedWebViewUserAgent(WebSettings.getDefaultUserAgent(context))
+    } catch (_: Exception) {
+        false
+    }
 }
 
 /**
@@ -89,7 +100,11 @@ fun isWebViewTooOldForEditor(): Boolean {
 fun LegacyWebViewNotice(modifier: Modifier = Modifier) {
     val c = FutoTheme.colors
     val context = LocalContext.current
-    val current = webViewChromiumMajor()
+    val current = try {
+        webViewChromiumMajor(context)
+    } catch (_: Exception) {
+        null
+    }
 
     Column(
         modifier = modifier.fillMaxSize().padding(horizontal = 32.dp),
