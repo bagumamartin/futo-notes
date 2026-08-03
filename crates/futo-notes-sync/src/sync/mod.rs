@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use crate::checkpoint::{self, ConnectedState};
@@ -18,7 +19,6 @@ mod transfer_retry;
 mod vault;
 mod vault_fs;
 
-#[cfg(test)]
 use outcome::combine;
 pub(super) use outcome::SyncPhase;
 pub(crate) use outcome::{decision, ReconcileDecision};
@@ -28,11 +28,7 @@ pub use outcome::{
 };
 pub(crate) use pull::pull;
 pub(crate) use push::push;
-#[cfg(test)]
-use transfer::needs_bootstrap;
-
 use crate::journal::{elapsed_ms, PhaseTimings, SyncRunJournal};
-
 pub(crate) type SaveCheckpoint = dyn Fn(&Path, &ConnectedState) -> Result<(), String> + Send + Sync;
 
 pub(crate) struct CycleFailure {
@@ -71,8 +67,87 @@ pub(crate) async fn cycle_with_checkpoint(
     save_checkpoint: &SaveCheckpoint,
     run_journal: &SyncRunJournal,
 ) -> Result<(SyncSummary, ConnectedState), CycleFailure> {
-    let _ = run_journal;
-    transfer::execute_cycle(state, root, progress, pre_write, save_checkpoint).await
+    let cycle_started = std::time::Instant::now();
+    let mut phases = PhaseTimings::default();
+    let abandon = |kind: SyncErrorKind, reached: &ConnectedState, phases: PhaseTimings| {
+        run_journal.record(
+            state,
+            reached,
+            PhaseTimings {
+                total_ms: elapsed_ms(cycle_started),
+                ..phases
+            },
+            Err(&kind),
+        );
+        CycleFailure {
+            kind,
+            state: reached.clone(),
+        }
+    };
+
+    let (bootstrap, ready) = if needs_bootstrap(state) {
+        let started = std::time::Instant::now();
+        let bootstrapped =
+            pull::pull_with_checkpoint(state, root, 0, progress, pre_write, save_checkpoint).await;
+        phases.bootstrap_ms = elapsed_ms(started);
+        match bootstrapped {
+            Ok(bootstrapped) => bootstrapped,
+            Err(kind) => return Err(abandon(kind, state, phases)),
+        }
+    } else {
+        (SyncSummary::default(), state.clone())
+    };
+    let pull_since = ready.pull_cursor;
+    let started = std::time::Instant::now();
+    let pushed =
+        push::push_with_checkpoint(&ready, root, progress, pre_write, save_checkpoint).await;
+    phases.push_ms = elapsed_ms(started);
+    let (pushed, after_push) = match pushed {
+        Ok(pushed) => pushed,
+        Err(CycleFailure {
+            kind,
+            state: reached,
+        }) => return Err(abandon(kind, &reached, phases)),
+    };
+
+    let protected_paths = dirty_mapped_paths(&after_push, root);
+    let started = std::time::Instant::now();
+    let pulled = pull::pull_with_checkpoint_protected(
+        &after_push,
+        root,
+        pull_since,
+        progress,
+        pre_write,
+        save_checkpoint,
+        &protected_paths,
+    )
+    .await;
+    phases.pull_ms = elapsed_ms(started);
+    let (pulled, after_pull) = match pulled {
+        Ok(pulled) => pulled,
+        Err(kind) => return Err(abandon(kind, &after_push, phases)),
+    };
+
+    phases.total_ms = elapsed_ms(cycle_started);
+    let summary = combine(bootstrap, combine(pushed, pulled));
+    run_journal.record(state, &after_pull, phases, Ok(&summary));
+    Ok((summary, after_pull))
+}
+
+fn dirty_mapped_paths(state: &ConnectedState, root: &Path) -> HashSet<String> {
+    state
+        .object_map
+        .iter()
+        .filter_map(|(name, entry)| {
+            let expected = entry.hash.as_deref()?;
+            let current = vault::content_hash(root, name);
+            (current.as_deref() != Some(expected)).then(|| name.clone())
+        })
+        .collect()
+}
+
+fn needs_bootstrap(state: &ConnectedState) -> bool {
+    state.object_map.is_empty() && state.pending_creates.is_empty() && state.max_version == 0
 }
 
 #[cfg(test)]
