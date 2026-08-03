@@ -30,8 +30,38 @@ below.
   delete/reorder cases. Live serialization uses immutable ProseMirror block
   identity so a tail edit fingerprints and serializes only the changed block;
   opening lexes Markdown once and shares that token stream with the exact-source
-  sidecar. Verified on macOS 2026-07-16. →
-  `tiptap/sourceAnchors.ts`, `tiptap/localizedMarkdown.ts`
+  sidecar. Byte preservation OUTSIDE the edited block is measured, not assumed:
+  an edit at the first and last text offset of every top-level block of all 268
+  corpus cases (594 edits) changes no byte before or after that block. Verified
+  on macOS 2026-08-04. → `tiptap/sourceAnchors.ts`,
+  `tiptap/localizedMarkdown.ts`, `tiptap/localizedMarkdownEditSweep.test.ts`
+- An edited block's OWN Markdown is re-serialized, so its source may change
+  beyond what was typed: a bare autolink becomes an inline link, a table
+  re-pads, an emphasis marker normalizes. Across every block of every note in a
+  2,608-note vault (11,131 edits) 80.7% of edits changed only the inserted text
+  and 18.9% also rewrote the edited block. → `tiptap/localizedMarkdown.ts`
+- Every re-serialized block is reparsed and compared to the block the editor
+  holds; a mismatch fails the whole save closed rather than writing it. This is
+  what keeps TipTap's Markdown serializer from silently losing escapes and
+  delimiters — a double-backtick code span collapsing to one backtick, an escaped
+  table pipe splitting its cell, `\#` becoming a heading, a four-backtick fence
+  dropping to three, mismatched emphasis losing literal asterisks. 0.5% of real
+  vault edits refuse; 1.5% of notes contain at least one block that refuses. →
+  `tiptap/localizedMarkdown.ts`, `tiptap/localizedMarkdownEditSweep.test.ts`
+
+  > **Gap:** refusing to save is a symptom, not the intended end state — TipTap's
+  > Markdown serializer cannot re-emit these shapes faithfully, so the editor
+  > declines and sends the user to source mode instead of round-tripping
+  > correctly. Closing it needs escaping fixes upstream of the sidecar. Two
+  > measured scopes (2026-08-04, 2,608-note reference vault): per-block refusal
+  > hits 0.5% of edits and 1.5% of notes; and a note whose block map cannot be
+  > built at all opens in `exact-only` mode where every edit anywhere in it
+  > fails closed — 5 notes (0.19%), of which 4 have one Markdown list mixing task
+  > items with plain items (marked emits one `list` token where TipTap parses two
+  > nodes) and 1 has a whitespace-only line lexed as a paragraph token that does
+  > not survive as a node. `LocalizedMarkdownSession.preservationBlocker` names
+  > which.
+
 - Wikilinks are semantic inline nodes. Full, collapsed, and shortcut
   reference links retain their original reference form, and reference
   definitions retain their exact source bytes even when nearby text changes
@@ -39,8 +69,12 @@ below.
   inline nodes rather than disappearing. → `tiptap/Wikilink.ts`,
   `tiptap/MarkdownLink.ts`, `tiptapMarkdownAdapter.test.ts`
 - If a changed block contains syntax the TipTap model does not safely own
-  (currently HTML and footnote-like syntax), saving fails closed and the stored
-  note remains untouched. The semantic draft is persisted synchronously in
+  (a raw HTML block, or inline HTML in prose — TipTap re-emits a tag
+  entity-escaped, which the round-trip check cannot detect because the entities
+  decode back to the same text), saving fails closed and the stored note remains
+  untouched. Tag-shaped text inside a fenced or indented code block or an inline
+  code span does NOT fail closed: those round-trip byte-exactly, and treating
+  them as unowned was the single largest cause of un-editable vault notes. The semantic draft is persisted synchronously in
   WebView storage, falls back to IndexedDB on quota exhaustion, and on Tauri is
   also written below the app-data boundary so a full process kill cannot erase
   it. Recovery follows explicit note renames and moves without being reassigned
@@ -86,7 +120,13 @@ below.
 > **Gap:** the TipTap opt-in editor's initial Markdown parse is still too slow
 > for a default release on very large notes: the adversarial 10 MB fixture takes
 > about 21 seconds to open (5 MB about 6 seconds), even though typing and saving
-> are responsive once mounted. The rollout must remain opt-in until large-note
+> are responsive once mounted. The cost is SUPER-LINEAR, not a constant factor —
+> 98-100% of open time is the initial marked parse, and 2026-08-04 load-stat
+> measurements put it at 73 ms for 1k lines, 5.5 s for 10k, and 210 s for 50k.
+> One note of 2,608 in the reference vault already exceeds the 1 s budget (4.6 s
+> at 13.9k lines). A fix needs incremental parsing AND incremental block-map
+> construction together, because the exact-source sidecar needs the whole token
+> stream. The rollout must remain opt-in until large-note
 > opening has a product decision (faster parser, worker/progressive load, or an
 > explicit source-mode threshold). → `tiptap-large-note-performance.spec.ts`
 

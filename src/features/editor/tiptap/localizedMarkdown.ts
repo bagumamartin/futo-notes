@@ -181,13 +181,28 @@ function consumeExactTokenRaw(
   return { raw: source.slice(offset, sourceOffset), nextOffset: sourceOffset };
 }
 
+/**
+ * A block marked here can never be re-serialized, even when the edit is
+ * harmless, so the test has to be narrow. Two things genuinely cannot survive:
+ * a raw HTML block, and inline HTML in prose — TipTap keeps the tag as text and
+ * re-emits it entity-escaped (`<u>x</u>` becomes `&lt;u&gt;x&lt;/u&gt;`), which
+ * the round-trip check in `serializedBlock` cannot see because the entities
+ * decode back to the same text.
+ *
+ * Everything else is now left to that round-trip check, which is precise where
+ * a source scan can only guess. Dropped from the old scan: tag-shaped text
+ * inside code (a fenced or indented code block, or an inline code span, all
+ * verified to round-trip byte-exactly — this was the single largest cause of
+ * un-editable notes in the vault) and footnote references, whose loss the
+ * round-trip check detects on its own.
+ */
 function hasUnownedSourceSyntax(token: MarkdownToken): boolean {
-  const raw = token.raw ?? '';
-  return (
-    token.type === 'html' ||
-    /<\/?[A-Za-z][^>]*>/.test(raw) ||
-    /(^|\n)\s*\[\^[^\]\n]+\](?::|\s)/.test(raw)
-  );
+  if (token.type === 'html') return true;
+  if (token.type === 'code') return false;
+  const outsideInlineCode = (token.raw ?? '').replace(/`+[^`]*`+/g, '');
+  // A real tag name is followed by whitespace, `/`, or `>` — which keeps angle
+  // autolinks (`<https://example.com>`, `<name@example.com>`) out of the match.
+  return /<\/?[A-Za-z][A-Za-z0-9-]*(?:\s[^>]*)?\/?>/.test(outsideInlineCode);
 }
 
 function hasBlockSeparator(value: string, eol: '\n' | '\r\n'): boolean {
@@ -493,12 +508,78 @@ export class LocalizedMarkdownSession {
     return this.stats;
   }
 
+  /**
+   * Render one edited block, then prove the rendering still means what the block
+   * means by reparsing it. TipTap's Markdown serializer under-emits escapes and
+   * delimiters for several real shapes — `\# not a heading` loses its escape and
+   * becomes a heading, a double-backtick code span collapses to a single
+   * backtick, an escaped table pipe splits the cell, a four-backtick fence drops
+   * to three and stops enclosing its inner fence. Each of those is silent data
+   * loss, so refuse the whole serialization instead: the note keeps its last
+   * safe source and the user is offered Markdown source mode.
+   */
   private serializedBlock(node: JSONContent): string {
-    return this.manager
+    const rendered = this.manager
       .serialize(node)
       .replace(/^(?:\r?\n)+|(?:\r?\n)+$/g, '')
       .replace(/\r?\n/g, this.eol);
+
+    // Reference links resolve against definitions that live outside the block,
+    // so the verification parse needs them in scope or every edited reference
+    // link would look like lost meaning. Definitions contribute no nodes.
+    const definitions = this.blocks.flatMap((block) => block.definitions).join('');
+    const verifiable = definitions ? `${rendered}${this.eol}${this.eol}${definitions}` : rendered;
+    const reparsed = persistentDocument(this.manager.parse(verifiable)).content ?? [];
+    if (reparsed.length !== 1 || blockShape(reparsed[0]) !== blockShape(node)) {
+      throw new UnsupportedLocalizedMarkdownEditError();
+    }
+    return rendered;
   }
+}
+
+/**
+ * Structural identity of a block: node types, text runs, and mark types. Node
+ * and mark ATTRIBUTES are deliberately excluded — a freshly parsed block carries
+ * only the attributes Markdown states, while a block from the live editor also
+ * carries every schema default (link `rel`/`target`, cell `colspan`), so
+ * comparing attributes would reject ordinary edits. Adjacent text runs with the
+ * same marks are merged because an insertion splits a text node without changing
+ * what the block says.
+ */
+function blockShape(node: JSONContent): string {
+  const markNames = (marks: JSONContent['marks']): string =>
+    (marks ?? [])
+      .map((mark) => mark.type)
+      .sort()
+      .join(',');
+
+  const shape = (current: JSONContent): unknown => {
+    if (current.type === 'text') return ['text', markNames(current.marks), current.text ?? ''];
+    const children: unknown[] = [];
+    let pendingText: [string, string, string] | null = null;
+    for (const child of current.content ?? []) {
+      const childShape = shape(child);
+      if (Array.isArray(childShape) && childShape[0] === 'text') {
+        const run = childShape as [string, string, string];
+        if (pendingText && pendingText[1] === run[1]) {
+          pendingText = ['text', run[1], pendingText[2] + run[2]];
+          continue;
+        }
+        if (pendingText) children.push(pendingText);
+        pendingText = run;
+        continue;
+      }
+      if (pendingText) {
+        children.push(pendingText);
+        pendingText = null;
+      }
+      children.push(childShape);
+    }
+    if (pendingText) children.push(pendingText);
+    return [current.type, markNames(current.marks), children];
+  };
+
+  return JSON.stringify(shape(node));
 }
 
 const SOURCE_ANCHOR_ATTRIBUTE = 'sourceAnchor';

@@ -448,6 +448,36 @@ test:e2e:markdown-spec:
       when: manual
       allow_failure: true
 
+test:e2e:tiptap:
+  stage: test
+  needs:
+    - job: test
+  cache:
+    - !reference [.cache-pnpm, cache]
+    - !reference [.cache-playwright, cache]
+  script:
+    - pnpm install --frozen-lockfile --prefer-offline
+    - !reference [.setup-playwright, script]
+    - pnpm run test:e2e:tiptap
+  rules:
+    - if: $CI_COMMIT_TAG
+    # The rich-text persistence boundary is the only guard on the lossless
+    # Markdown serializer's product behavior, so it blocks the MRs that can
+    # break it rather than sitting behind a manual trigger.
+    - if: $CI_MERGE_REQUEST_IID
+      changes: &web-e2e-tiptap-changes
+        - src/**/*
+        - packages/editor/**/*
+        - markdown-spec/**/*
+        - tests/tiptap-*.spec.ts
+        - tests/lib/**/*
+        - playwright.tiptap.config.ts
+        - package.json
+        - pnpm-lock.yaml
+        - .gitlab-ci.yml
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes: *web-e2e-tiptap-changes
+
 test:e2e:rest:
   stage: test
   needs:
@@ -1373,6 +1403,7 @@ release:gate:
     - job: test
     - job: test:e2e:smoke
     - job: test:e2e:markdown-spec
+    - job: test:e2e:tiptap
     - job: test:e2e:rest
     - job: test:rust
     - job: test:rust:workspace
