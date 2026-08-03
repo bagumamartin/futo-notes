@@ -38,23 +38,25 @@ below.
 - An edited block's OWN Markdown is re-serialized, so its source may change
   beyond what was typed: a bare autolink becomes an inline link, a table
   re-pads, an emphasis marker normalizes. Across every block of every note in a
-  2,608-note vault (11,131 edits) 80.7% of edits changed only the inserted text
-  and 18.9% also rewrote the edited block. → `tiptap/localizedMarkdown.ts`
+  2,608-note vault (11,131 edits) 80.68% of edits changed only the inserted text
+  and 18.94% also rewrote the edited block. →
+  `tiptap/localizedMarkdown.ts`, `tiptap/vaultMeasurement.test.ts`
 - Every re-serialized block is reparsed and compared to the block the editor
   holds; a mismatch fails the whole save closed rather than writing it. This is
   what keeps TipTap's Markdown serializer from silently losing escapes and
   delimiters — a double-backtick code span collapsing to one backtick, an escaped
   table pipe splitting its cell, `\#` becoming a heading, a four-backtick fence
-  dropping to three, mismatched emphasis losing literal asterisks. 0.5% of real
-  vault edits refuse; 1.5% of notes contain at least one block that refuses. →
-  `tiptap/localizedMarkdown.ts`, `tiptap/localizedMarkdownEditSweep.test.ts`
+  dropping to three, mismatched emphasis losing literal asterisks. 0.38% of real
+  vault edits refuse; 1.19% of notes contain at least one block that refuses. →
+  `tiptap/localizedMarkdown.ts`, `tiptap/localizedMarkdownEditSweep.test.ts`,
+  `tiptap/vaultMeasurement.test.ts`
 
   > **Gap:** refusing to save is a symptom, not the intended end state — TipTap's
   > Markdown serializer cannot re-emit these shapes faithfully, so the editor
   > declines and sends the user to source mode instead of round-tripping
   > correctly. Closing it needs escaping fixes upstream of the sidecar. Two
   > measured scopes (2026-08-04, 2,608-note reference vault): per-block refusal
-  > hits 0.5% of edits and 1.5% of notes; and a note whose block map cannot be
+  > hits 0.38% of edits and 1.19% of notes; and a note whose block map cannot be
   > built at all opens in `exact-only` mode where every edit anywhere in it
   > fails closed — 5 notes (0.19%), of which 4 have one Markdown list mixing task
   > items with plain items (marked emits one `list` token where TipTap parses two
