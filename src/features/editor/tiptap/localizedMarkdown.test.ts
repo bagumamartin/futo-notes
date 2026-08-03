@@ -156,6 +156,33 @@ describe('localized TipTap Markdown persistence', () => {
     );
   });
 
+  // A trailing space on an empty list item is the single most common shape in a
+  // real vault that marked's list tokenizer does not reproduce in `raw` (it
+  // emits "*\n" for a source "* "). Losing token-exact consumption downgrades
+  // the whole note to exact-only, so every edit anywhere in it throws.
+  it('stays localized when a list item carries trailing whitespace', () => {
+    const markdown = '* first\n* \n\nTail paragraph.\n';
+    const codec = manager();
+    const source = session(markdown, codec);
+
+    assert.equal(source.preservationBlocker, 'none');
+    assert.equal(source.preservationMode, 'localized');
+    assert.equal(source.serialize(document(codec, markdown)), markdown);
+    assert.equal(
+      source.serialize(document(codec, '* first\n* \n\nTail changed.\n')),
+      '* first\n* \n\nTail changed.\n',
+    );
+  });
+
+  it('stays localized when the note ends on an empty list item', () => {
+    const markdown = '* first\n* ';
+    const codec = manager();
+    const source = session(markdown, codec);
+
+    assert.equal(source.preservationMode, 'localized');
+    assert.equal(source.serialize(document(codec, markdown)), markdown);
+  });
+
   // marked's core tokenizers emit the blank line between two blocks as its own
   // `space` token, but an extension tokenizer may instead swallow it into the
   // following token's `raw` (TipTap's task-list extension does). A block whose

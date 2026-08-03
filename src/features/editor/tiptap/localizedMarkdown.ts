@@ -20,6 +20,19 @@ export class UnsupportedLocalizedMarkdownEditError extends Error {
   }
 }
 
+/**
+ * Why a note fell back to `exact-only`, where every edit throws. Surfaced so a
+ * blocked note can be diagnosed (and counted across a real vault) rather than
+ * just observed to be unhappy.
+ */
+export type LocalizedMarkdownBlocker =
+  | 'none'
+  | 'missingBaseline'
+  | 'tokenRawMismatch'
+  | 'incompleteSourceCoverage'
+  | 'blockNodeMismatch'
+  | 'missingSourceAnchor';
+
 export interface LocalizedMarkdownSerializationStats {
   visitedBlocks: number;
   fingerprintedBlocks: number;
@@ -123,6 +136,22 @@ function splitLeadingLines(raw: string): { separator: string; content: string } 
   return { separator: match[0], content: raw.slice(match[0].length) };
 }
 
+/**
+ * marked's list tokenizer drops trailing spaces before a line break, so a source
+ * line ending in whitespace (a bare `"* "` bullet is the common case) carries
+ * bytes the token raw never mentions. Skip that run only when the next
+ * meaningful character really is the break the raw expects, so indentation
+ * belonging to a following line is never swallowed. The returned slice still
+ * comes from the source, which keeps the recovered whitespace byte-exact.
+ */
+function skipSpacesBeforeBreak(source: string, offset: number): number {
+  let cursor = offset;
+  while (source[cursor] === ' ' || source[cursor] === '\t') cursor += 1;
+  if (cursor === offset) return offset;
+  const next = source[cursor];
+  return next === '\n' || next === '\r' || next === undefined ? cursor : offset;
+}
+
 function consumeExactTokenRaw(
   source: string,
   offset: number,
@@ -131,6 +160,7 @@ function consumeExactTokenRaw(
   let sourceOffset = offset;
   for (let rawOffset = 0; rawOffset < normalizedRaw.length; rawOffset += 1) {
     const expected = normalizedRaw[rawOffset];
+    if (expected === '\n') sourceOffset = skipSpacesBeforeBreak(source, sourceOffset);
     const current = source[sourceOffset];
     if (
       current === undefined &&
@@ -176,6 +206,7 @@ export class LocalizedMarkdownSession {
   private readonly blocks: SourceBlock[];
   private readonly blocksByAnchor: Map<string, SourceBlock>;
   private readonly canPatchBlocks: boolean;
+  private readonly blocker: LocalizedMarkdownBlocker;
   private readonly eol: '\n' | '\r\n';
   private proseMirrorNodesByAnchor = new Map<string, ProseMirrorNode>();
   private fingerprintsByAnchor = new Map<string, string>();
@@ -202,6 +233,7 @@ export class LocalizedMarkdownSession {
     let leading = '';
     const blocks: SourceBlock[] = [];
     let canPatchBlocks = Boolean(baselineDocument);
+    let blocker: LocalizedMarkdownBlocker = canPatchBlocks ? 'none' : 'missingBaseline';
     const tokens = sourceTokens ?? (manager.instance.lexer(original) as MarkdownToken[]);
     let sourceOffset = 0;
 
@@ -210,7 +242,10 @@ export class LocalizedMarkdownSession {
       const exact = consumeExactTokenRaw(original, sourceOffset, normalizedRaw);
       const raw = exact?.raw ?? normalizedRaw.replace(/\r?\n/g, this.eol);
       if (exact) sourceOffset = exact.nextOffset;
-      else canPatchBlocks = false;
+      else {
+        if (canPatchBlocks) blocker = 'tokenRawMismatch';
+        canPatchBlocks = false;
+      }
       if (token.type === 'space' || token.type === 'def') {
         if (blocks.length === 0) leading += raw;
         else {
@@ -237,7 +272,10 @@ export class LocalizedMarkdownSession {
         safeToSerialize: !hasUnownedSourceSyntax(token),
       });
     }
-    if (sourceOffset !== original.length) canPatchBlocks = false;
+    if (sourceOffset !== original.length) {
+      if (canPatchBlocks) blocker = 'incompleteSourceCoverage';
+      canPatchBlocks = false;
+    }
 
     const parsedNodes = parsedDocument.content ?? [];
     const originalNodes = originalDocument.content ?? [];
@@ -246,11 +284,13 @@ export class LocalizedMarkdownSession {
       blocks.length !== originalNodes.length ||
       parsedNodes.some((node, index) => node.type !== originalNodes[index].type)
     ) {
+      if (canPatchBlocks) blocker = 'blockNodeMismatch';
       canPatchBlocks = false;
     } else {
       blocks.forEach((block, index) => {
         const anchor = sourceAnchorOf(originalNodes[index]);
         if (!anchor) {
+          if (canPatchBlocks) blocker = 'missingSourceAnchor';
           canPatchBlocks = false;
           return;
         }
@@ -263,6 +303,7 @@ export class LocalizedMarkdownSession {
     this.blocks = blocks;
     this.blocksByAnchor = new Map(blocks.map((block) => [block.anchor, block]));
     this.canPatchBlocks = canPatchBlocks;
+    this.blocker = blocker;
 
     if (baselineProseMirrorDocument) {
       for (const node of persistentProseMirrorNodes(baselineProseMirrorDocument)) {
@@ -278,6 +319,10 @@ export class LocalizedMarkdownSession {
 
   get preservationMode(): 'localized' | 'exact-only' {
     return this.canPatchBlocks ? 'localized' : 'exact-only';
+  }
+
+  get preservationBlocker(): LocalizedMarkdownBlocker {
+    return this.blocker;
   }
 
   serialize(document: JSONContent): string {

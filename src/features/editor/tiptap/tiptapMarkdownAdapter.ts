@@ -2,6 +2,7 @@ import type { Editor, JSONContent } from '@tiptap/core';
 import type { MarkdownManager } from '@tiptap/markdown';
 import { EditorState } from '@tiptap/pm/state';
 import {
+  type LocalizedMarkdownBlocker,
   LocalizedMarkdownSession,
   type LocalizedMarkdownSerializationStats,
   parseMarkdownWithSourceTokens,
@@ -124,6 +125,10 @@ export class TiptapMarkdownAdapter {
 
   get preservationMode(): 'localized' | 'exact-only' | null {
     return this.session?.preservationMode ?? null;
+  }
+
+  get preservationBlocker(): LocalizedMarkdownBlocker | null {
+    return this.session?.preservationBlocker ?? null;
   }
 
   get lastSerializationStats(): LocalizedMarkdownSerializationStats {
