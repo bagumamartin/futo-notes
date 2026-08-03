@@ -244,7 +244,10 @@ scope.
 > (`codex/tiptap-desktop`) and never-reveal mode on the parked Rust engine
 > (`poc/full-native-editors`). Nothing here re-litigates §6.
 
-Every number below is reproducible from a checked-in test or a named harness.
+Every number below is reproducible from a checked-in test:
+`localizedMarkdownEditSweep.test.ts` (corpus sweep), `vaultMeasurement.test.ts`
+(vault census + real-edit outcomes, behind `FUTO_VAULT_MEASURE=1`), and
+`crates/futo-notes-editor/tests/never-reveal-caret.rs` (native caret model).
 
 ### 7.1 U1 — TipTap block tracking: fixable bugs, not a design flaw
 
@@ -296,13 +299,18 @@ Real-world rate, editing every block of every note in the 2,608-note vault
 
 | Outcome | Count | Share |
 | --- | --- | --- |
-| Clean — only the inserted text changed | 8,977 | 80.7% |
-| Edited-block source churn (autolink rewritten, table re-padded, emphasis marker normalized) | 2,100 | 18.9% |
-| Loud refusal | 54 | 0.5% |
+| Clean — only the inserted text changed | 8,981 | 80.68% |
+| Edited-block source churn (autolink rewritten, table re-padded, emphasis marker normalized) | 2,108 | 18.94% |
+| Loud refusal | 42 | 0.38% |
 | Silent corruption | 0 | 0% |
 
-Notes with at least one block that refuses to serialize: **40 (1.5% of the
-vault)** — matching the earlier static estimate.
+Notes with at least one block that refuses to serialize: **31 (1.19% of the
+vault)**. Reproduce with `FUTO_VAULT_MEASURE=1 pnpm exec vitest run
+src/features/editor/tiptap/vaultMeasurement.test.ts`. (An earlier run of the same
+harness read 54 refusals across 40 notes; the difference is the narrowed
+fail-closed scan, which stopped bricking blocks over tag-shaped text inside code
+and over angle autolinks. F5's static estimate of "40 notes, 1.5%" was measuring
+the pre-narrowing behavior.)
 
 ### 7.3 U6 — `exact-only` frequency: 70 notes → 5
 
@@ -401,8 +409,8 @@ the least-derisked item anywhere in this campaign, exactly as it was in July.
 - *U2 heavily red → TipTap loses desktop too.* **Not triggered, but only after
   a design change.** As shipped, the serializer silently corrupted 17 of 594
   corpus edits. With per-block round-trip verification, silent corruption is 0
-  and the cost is a 0.5% loud-refusal rate on real notes. The residual product
-  cost is not corruption but churn: **19% of real edits rewrite the edited
+  and the cost is a 0.38% loud-refusal rate on real notes. The residual product
+  cost is not corruption but churn: **18.94% of real edits rewrite the edited
   block's Markdown** beyond what the user typed.
 - *U3 = structural → mobile falls back to TipTap embeds.* **Not triggered.**
   Never-reveal is coherent on the shared engine.
@@ -417,7 +425,7 @@ the least-derisked item anywhere in this campaign, exactly as it was in July.
 desktop + native never-reveal mobile — survives U1/U2/U3 and is *strengthened*
 on mobile. What is new is that the desktop half now carries two priced costs
 that were unknown on 2026-08-03: a quadratic open time needing a combined
-incremental-parse + incremental-block-map project, and 19% edited-block source
+incremental-parse + incremental-block-map project, and ~19% edited-block source
 churn in a Markdown-first product. The alternative — never-reveal native
 everywhere, with CM6 desktop meanwhile — has no serializer, no round-trip
 class, and no open-time cliff (the source IS the model), at the cost of the
