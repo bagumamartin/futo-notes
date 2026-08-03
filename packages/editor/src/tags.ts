@@ -24,6 +24,8 @@
  * small-input test reference only. The Rust side has the identical invariant.
  */
 
+import { memoizeByString } from './ruleCache';
+
 /** Maximum length of a tag name (after the #) */
 export const MAX_TAG_LENGTH = 50;
 
@@ -166,6 +168,16 @@ function isAsciiAlphaCode(code: number): boolean {
  * `\s` is tested with `/\s/` so it matches the JS regex's `\s` exactly.
  */
 export function scanTags(content: string): TagMatch[] {
+  // A fresh array every call — callers are entitled to push to or sort what a
+  // scan hands back. The matches inside are shared and frozen: they are value
+  // objects, and freezing turns "someone mutated a result" from silent
+  // corruption of a later scan into an immediate error.
+  return scanned(content).slice();
+}
+
+// Sized for "every visible line of a note, a few times over": the editor
+// re-scans unchanged lines for decorations on every keystroke.
+const scanned = memoizeByString(512, (content: string): readonly TagMatch[] => {
   const out: TagMatch[] = [];
   const n = content.length;
   let i = 0;
@@ -199,8 +211,9 @@ export function scanTags(content: string): TagMatch[] {
     // consumed, so this is exactly where the regex would resume.
     i = j;
   }
+  for (const match of out) Object.freeze(match);
   return out;
-}
+});
 
 /**
  * Raw `TAG_REGEX` capture-group-1 values (names without `#`) in document order,
@@ -209,7 +222,7 @@ export function scanTags(content: string): TagMatch[] {
  * decorations.
  */
 export function tagRegexMatches(content: string): string[] {
-  return scanTags(content).map((m) => m.name);
+  return scanned(content).map((m) => m.name);
 }
 
 /**
@@ -217,11 +230,16 @@ export function tagRegexMatches(content: string): string[] {
  * Returns canonical tags with the # prefix.
  */
 export function extractTags(content: string): string[] {
+  // Fresh array per call, as above; the tag strings inside are immutable.
+  return extracted(content).slice();
+}
+
+const extracted = memoizeByString(512, (content: string): readonly string[] => {
   const cleaned = stripCodeRegions(content);
   const seen = new Set<string>();
   const tags: string[] = [];
 
-  for (const { name } of scanTags(cleaned)) {
+  for (const { name } of scanned(cleaned)) {
     const tag = '#' + normalizeTagName(name);
     if (!seen.has(tag)) {
       seen.add(tag);
@@ -230,7 +248,7 @@ export function extractTags(content: string): string[] {
   }
 
   return tags;
-}
+});
 
 /** Regex for a line that consists only of tags and whitespace */
 const TAG_LINE_RE = /^\s*#[a-zA-Z][a-zA-Z0-9_-]{0,49}(\s+#[a-zA-Z][a-zA-Z0-9_-]{0,49})*\s*$/;
@@ -259,7 +277,7 @@ export function extractHeaderTagBlock(content: string): { tags: string[]; endOff
     const lineEnd = nlIdx === -1 ? len : nlIdx;
     const line = content.slice(cursor, lineEnd);
     if (!TAG_LINE_RE.test(line)) break;
-    for (const { name } of scanTags(line)) {
+    for (const { name } of scanned(line)) {
       const tag = '#' + normalizeTagName(name);
       if (!seen.has(tag)) {
         seen.add(tag);
