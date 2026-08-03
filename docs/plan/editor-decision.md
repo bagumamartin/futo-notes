@@ -230,3 +230,215 @@ scope and run queue live in docs/plan/contract-rewrite-campaign.md (branch
 `docs/architecture-hardening-plan`) — including its explicit out-of-scope
 list (WKWebView/WebView host internals); this addendum does not enlarge that
 scope.
+
+---
+
+## 7. Paradigm campaign — evidence from 2026-08-03/08-04
+
+> **Status: UNKNOWNS CLOSED, PRODUCT CALL OPEN.** The July decision (§6) was
+> about *implementation* — native engine vs CM6 webview. This section is about
+> the *paradigm*: Justin's stated preference (2026-08-03) is rich text where
+> syntax is never visible, formatting is state, and tables/images/checkboxes are
+> objects rather than syntax — explicitly the paradigm, not ProseMirror's input
+> model. Two candidate carriers: the TipTap desktop spike
+> (`codex/tiptap-desktop`) and never-reveal mode on the parked Rust engine
+> (`poc/full-native-editors`). Nothing here re-litigates §6.
+
+Every number below is reproducible from a checked-in test or a named harness.
+
+### 7.1 U1 — TipTap block tracking: fixable bugs, not a design flaw
+
+The two mobile data-integrity bugs from the 2026-08-03 QA pass reproduced at
+unit level through the real anchor/fingerprint path, and **neither was in the
+anchor model** — anchors tracked the right block in both cases.
+
+| Bug | Root cause | Status |
+| --- | --- | --- |
+| Adjacent-block corruption (`Intro paragraph.- [x] Toggle me`) | TipTap's task-list tokenizer swallows the blank line between blocks into the taskList token's `raw`; the block splitter normalized only *trailing* whitespace, so the separator lived inside the block's exact slice and was trimmed when the block was re-serialized | FIXED — leading blank lines are split off every token; a token-kind matrix locks the invariant against future marked extensions |
+| Silent no-save on the FIRST interaction | The embed suppressed "the next change event" after a host content push. CodeMirror replays a push synchronously and consumes the latch; TipTap mounts a fresh `EditorState` via `view.updateState` and never replays one, so the latch stayed armed and ate the user's first genuine edit | FIXED — value-comparison echo suppression (`src/editor-embed/hostContentEcho.ts`), which cannot swallow an edit by construction |
+
+Note the second bug's shape: it is a **seam** bug, and a *new* one — created by
+TipTap's mount model differing from CM6's, in shared embed code that had been
+correct for two years. It is the first datapoint that swapping the editor
+creates seam bugs as well as removing them.
+
+### 7.2 U2 — level-(c) editing sweep: byte preservation holds, meaning did not
+
+`src/features/editor/tiptap/localizedMarkdownEditSweep.test.ts` applies a real
+ProseMirror edit at the first and last text offset of every top-level block of
+all 268 corpus cases — 594 edits — and checks byte preservation outside the
+edited block, meaning preservation of the whole document, and source churn.
+
+- **Byte preservation outside the edited block: 0 defects.** The "unchanged
+  blocks stay byte-for-byte" claim is now measured rather than asserted.
+- **Meaning preservation: 17 silent-corruption instances across 8 cases** — all
+  escape/delimiter loss inside the edited block, exactly the class F3 predicted:
+  a double-backtick code span collapsing to a single backtick, an escaped table
+  pipe losing its backslash so the cell splits, `\# not a heading` losing its
+  escape and becoming an H1, mismatched emphasis and four/five-star runs losing
+  literal asterisks, and a four-backtick fence dropping to three so it no longer
+  encloses its inner fence.
+- **Fixed by construction, not by allowlist:** every re-serialized block is now
+  reparsed and compared to the block the editor holds; a mismatch throws
+  `UnsupportedLocalizedMarkdownEditError`. All 17 became loud refusals. The
+  sweep now reports **0 defects with 23 loud refusals**, and both counts are
+  locked in the test.
+- Because a precise net now exists, the over-broad fail-closed source scan was
+  narrowed: tag-shaped text inside code fences, indented code, and inline code
+  spans no longer bricks a block (all verified to round-trip byte-exactly), and
+  angle autolinks no longer match. Inline HTML in prose is still refused up
+  front — TipTap re-emits it entity-escaped (`<u>x</u>` → `&lt;u&gt;x&lt;/u&gt;`),
+  which the round-trip check cannot see because the entities decode back to the
+  same text.
+
+Real-world rate, editing every block of every note in the 2,608-note vault
+(11,131 edits, notes >100KB excluded):
+
+| Outcome | Count | Share |
+| --- | --- | --- |
+| Clean — only the inserted text changed | 8,977 | 80.7% |
+| Edited-block source churn (autolink rewritten, table re-padded, emphasis marker normalized) | 2,100 | 18.9% |
+| Loud refusal | 54 | 0.5% |
+| Silent corruption | 0 | 0% |
+
+Notes with at least one block that refuses to serialize: **40 (1.5% of the
+vault)** — matching the earlier static estimate.
+
+### 7.3 U6 — `exact-only` frequency: 70 notes → 5
+
+Running the real adapter load path over all 2,608 vault notes measured the
+previously-unmeasurable number. **Before: 70 notes (2.68%)** would flip to
+`exact-only`, where every edit anywhere in the note throws and the note is
+editable only through Markdown source mode.
+
+Cause histogram: 65 `tokenRawMismatch`, 5 `blockNodeMismatch`. All 65 were one
+trigger — marked's list tokenizer drops trailing spaces before a line break, so
+a line ending in whitespace (a bare `"* "` bullet) carries bytes the token
+`raw` never mentions. Tolerating that run when the next meaningful character is
+the expected break takes it to **5 notes (0.19%)**, all `blockNodeMismatch`:
+4 notes have one Markdown list mixing task items with plain items (marked emits
+one `list` token, TipTap parses `bulletList` + `taskList` — a genuine
+1-token-to-2-nodes mapping), and 1 has a whitespace-only line lexed as a
+paragraph token that does not survive as a node.
+
+Identity round-trip across the whole vault: **0 mismatches, 0 fail-closed.**
+Nothing corrupts on open.
+
+### 7.4 U4 — TipTap open time: fails the gate, and the cost is quadratic
+
+Measured through the adapter's own load stats (jsdom, so absolute values are
+pessimistic; the attribution and the growth curve are the findings):
+
+| Document | Bytes | Total | Marked parse | Share |
+| --- | --- | --- | --- | --- |
+| 1k lines | 63 KB | 73 ms | 61 ms | 83% |
+| 10k lines | 648 KB | 5,490 ms | 5,357 ms | 98% |
+| 50k lines | 3.3 MB | 209,607 ms | 209,002 ms | 100% |
+| Vault's largest real note (13.9k lines) | 907 KB | 4,641 ms | — | — |
+
+10× the lines costs 88× the parse; 5× more again costs 39× more. **This is not a
+constant-factor miss, it is super-linear growth in the initial marked parse**,
+which is 98–100% of open time at scale. F4's "~92% initial marked parse" is
+confirmed and sharpened.
+
+The vault distribution is the mitigating half: p50 open 0.2 ms, p95 1.8 ms,
+p99 6.3 ms, and **exactly one note of 2,608 exceeds 1 s**. So the gate fails on
+a note the user actually has, but only one.
+
+A lazy/incremental parse is **not** a small fix: the lossless sidecar needs the
+complete marked token stream to build its block map, so incremental parsing and
+incremental block-map construction would have to land together.
+
+### 7.5 U3 — native never-reveal caret: coherent, with three bounded fixes
+
+Spiked on `poc/full-native-editors` (branch tip `2c46ea0e`). The parked engine
+builds clean and its 373 tests, including the 268-fixture cursor-reveal
+conformance harness, pass unchanged.
+
+F6 named caret ambiguity at permanently-concealed boundaries as the one real
+feasibility risk. **The display layer already solved the hard half**: it was
+built doc≠display from day one, `MapBias` disambiguates the several source
+offsets that share a visual point, and `doc_for_display` documents "atomic-range
+behavior: the caret never lands inside". What was missing was policy, not a
+model.
+
+`crates/futo-notes-editor/tests/never-reveal-caret.rs` drives all 268 corpus
+documents (159 contain concealed source) in never-reveal mode for **14,534 Right
+steps**, asserting three properties: the caret never rests inside hidden source
+(ATOMIC), every keypress visibly moves it (PROGRESS), and Left after Right
+returns to the same visual point (REVERSIBLE).
+
+Final: **0 atomicity violations, 0 stalls or backwards moves, 0 irreversible
+steps.** Three defects were found and fixed while measuring, each a hazard the
+cursor-reveal paradigm hides:
+
+1. Doc-space horizontal motion spends keypresses inside invisible markers — so
+   never-reveal needs display-space motion (`move_left_display` /
+   `move_right_display`).
+2. A substituted run (bullet glyph, fence language label, whole rendered table)
+   must be ONE atomic caret unit, and the caret must be located with the same
+   `MapBias` in both directions — otherwise Right skips a stop and Left cannot
+   return to it (44 corpus cases).
+3. ADJACENT concealed runs (`****bold****`, a line ending in two marker pairs)
+   collapse to a single display offset, so canonicalizing per segment leaves two
+   document offsets sharing one visual point and a keypress looks dead; the run
+   must be canonicalized as a whole, and a line's source end has to be a caret
+   position of its own or a line ending in markers becomes unreachable
+   (4 corpus cases).
+
+**Verdict: bounded fixes, not a structural problem** — for the headless caret
+model. The device leg (real IME composition at concealed boundaries) was NOT
+run, and **U5 (Android live-keyboard matrix: GBoard + FUTO Keyboard + one OEM)
+remains completely open** — it needs hardware and a human thumb. It is still
+the least-derisked item anywhere in this campaign, exactly as it was in July.
+
+### 7.6 What each kill condition now says
+
+§5's kill conditions, evaluated:
+
+- *U1 = structural → TipTap loses desktop too.* **Not triggered.** Both bugs
+  were shallow and are fixed with failing-first regression tests.
+- *U2 heavily red → TipTap loses desktop too.* **Not triggered, but only after
+  a design change.** As shipped, the serializer silently corrupted 17 of 594
+  corpus edits. With per-block round-trip verification, silent corruption is 0
+  and the cost is a 0.5% loud-refusal rate on real notes. The residual product
+  cost is not corruption but churn: **19% of real edits rewrite the edited
+  block's Markdown** beyond what the user typed.
+- *U3 = structural → mobile falls back to TipTap embeds.* **Not triggered.**
+  Never-reveal is coherent on the shared engine.
+- **New, not anticipated by §5: U4.** TipTap open time is quadratic in document
+  size, so it fails the ≤1 s gate on the user's largest real note (4.6 s) and
+  degrades without bound above that. §5 offered "prove notes >1MiB are rare
+  enough to accept" as an out; the vault says one note in 2,608. Accepting it
+  means accepting that a note the product cannot open in under a second is a
+  note the user already has, and that the failure gets worse as notes grow.
+
+**Open product call (Justin):** the evidence lean in the handoff — TipTap
+desktop + native never-reveal mobile — survives U1/U2/U3 and is *strengthened*
+on mobile. What is new is that the desktop half now carries two priced costs
+that were unknown on 2026-08-03: a quadratic open time needing a combined
+incremental-parse + incremental-block-map project, and 19% edited-block source
+churn in a Markdown-first product. The alternative — never-reveal native
+everywhere, with CM6 desktop meanwhile — has no serializer, no round-trip
+class, and no open-time cliff (the source IS the model), at the cost of the
+desktop unknowns §6 already listed (gpui dogfood, desktop IME, Windows,
+packaging) and the still-open U5.
+
+No path is killed, so no park-verdict is written yet: **§5 asks for park
+verdicts for whichever path loses, and on this evidence neither has.**
+
+### 7.7 Hygiene closed in this pass
+
+- `playwright.tiptap.config.ts` is wired into CI as `test:e2e:tiptap` (blocking
+  on tags and on MRs that touch its paths) and added to `release:gate.needs`
+  (M14), with a `test:e2e:tiptap` package script that sets
+  `VITE_TIPTAP_EDITOR=true`. The suite was previously runnable only by hand and
+  referenced by no CI job. All 19 tests pass against the fixed serializer.
+- `LocalizedMarkdownSession.preservationBlocker` now names *why* a note degraded,
+  so a blocked note can be diagnosed and counted instead of only observed to be
+  unhappy.
+
+Still open: committing the rich-text-factory scenario source (the 107-scenario
+run remains irreproducible), and U7's cross-parser serializer conformance
+fixtures — which only need building if TipTap ships anywhere while CM6 or the
+Rust engine live elsewhere.
