@@ -117,7 +117,7 @@ fun NoteEditorScreen(
     val host = remember { EditorHost.get(context) }
     // Gate the editor pane on the System WebView being new enough to run the
     // bundle (github#8); the provider is fixed for the app's lifetime.
-    val webViewTooOld = remember { isWebViewTooOldForEditor() }
+    val webViewTooOld = remember { isWebViewTooOldForEditor(context) }
 
     var noteId by remember(initialNoteId) { mutableStateOf(initialNoteId) }
     // TextFieldValue (not String) so we can control the selection: tapping a

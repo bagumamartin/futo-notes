@@ -32,7 +32,11 @@ this file states the behaviors a human cares about.
   own DOM code so tables and the slash menu work down to the floor too. Below the
   floor — or when there is no WebView provider at all — the shell shows a native
   "update Android System WebView" notice in place of a blank editor pane; the
-  rest of the app (native list/search/settings) still works. _(Android)_ →
+  rest of the app (native list/search/settings) still works. The Chromium floor
+  is measured from the default WebView user agent's `Chrome/NN` token, not the
+  provider package version: vendor providers such as Huawei WebView on GMS-less
+  devices use their own package version scheme while the user agent reports the
+  real engine version (github#19). _(Android)_ →
   editor.html, slashMenuRenderer.ts, tableEditorWidget.ts, vite.editor.config.ts,
   LegacyWebViewNotice.kt, NoteEditorScreen.kt
 - Minimum supported OS is **Android 9 (API 28)** — `minSdk 28`. This is an OS
