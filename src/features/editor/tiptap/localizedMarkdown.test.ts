@@ -144,6 +144,54 @@ describe('localized TipTap Markdown persistence', () => {
     );
   });
 
+  it('keeps the blank line before an edited task list', () => {
+    const markdown = 'Intro paragraph.\n\n- [ ] Toggle me\n';
+    const codec = manager();
+    const source = session(markdown, codec);
+
+    assert.equal(source.serialize(document(codec, markdown)), markdown);
+    assert.equal(
+      source.serialize(document(codec, 'Intro paragraph.\n\n- [x] Toggle me\n')),
+      'Intro paragraph.\n\n- [x] Toggle me\n',
+    );
+  });
+
+  // marked's core tokenizers emit the blank line between two blocks as its own
+  // `space` token, but an extension tokenizer may instead swallow it into the
+  // following token's `raw` (TipTap's task-list extension does). A block whose
+  // exact slice hides the separator inside it loses that separator the moment
+  // the block is edited, because serializing a block trims its own newlines.
+  // Normalizing leading whitespace off every token keeps that class impossible
+  // no matter which tokenizer produced the token.
+  const separatorKinds = [
+    { name: 'paragraph', source: 'Second paragraph.', edited: 'Second changed.' },
+    { name: 'heading', source: '## Heading', edited: '## Changed' },
+    { name: 'bullet list', source: '- item', edited: '- changed' },
+    { name: 'ordered list', source: '1. item', edited: '1. changed' },
+    { name: 'task list', source: '- [ ] task', edited: '- [x] task' },
+    { name: 'blockquote', source: '> quoted', edited: '> changed' },
+    { name: 'fenced code', source: '```\ncode\n```', edited: '```\nchanged\n```' },
+    {
+      name: 'table',
+      source: '| a | b |\n| --- | --- |\n| 1 | 2 |',
+      edited: '| a | b |\n| --- | --- |\n| 1 | 9 |',
+    },
+  ];
+
+  for (const kind of separatorKinds) {
+    it(`keeps the block separator when an edited ${kind.name} follows a paragraph`, () => {
+      const markdown = `Intro paragraph.\n\n${kind.source}\n`;
+      const codec = manager();
+      const source = session(markdown, codec);
+
+      const output = source.serialize(document(codec, `Intro paragraph.\n\n${kind.edited}\n`));
+      assert.ok(
+        output.startsWith('Intro paragraph.\n\n'),
+        `${kind.name} lost the separator: ${JSON.stringify(output)}`,
+      );
+    });
+  }
+
   it('fails closed when editing a block with syntax TipTap does not own', () => {
     const markdown = 'Keep <u>underlined</u> intact.\n\nEditable paragraph.\n';
     const codec = manager();

@@ -108,6 +108,21 @@ function splitTrailingLines(raw: string): { content: string; trailing: string } 
   };
 }
 
+/**
+ * marked's core tokenizers emit the blank line between two blocks as its own
+ * `space` token, but an extension tokenizer may swallow it into the following
+ * token's `raw` instead (TipTap's task-list extension does). A block slice that
+ * hides the separator inside its own content loses it as soon as the block is
+ * edited, because serializing a block trims its leading newlines. Splitting
+ * leading blank lines back out — the same normalization `space` tokens already
+ * get — keeps that corruption impossible whichever tokenizer produced the token.
+ */
+function splitLeadingLines(raw: string): { separator: string; content: string } {
+  const match = raw.match(/^(?:[ \t]*\r?\n)+/);
+  if (!match || match[0].length === raw.length) return { separator: '', content: raw };
+  return { separator: match[0], content: raw.slice(match[0].length) };
+}
+
 function consumeExactTokenRaw(
   source: string,
   offset: number,
@@ -205,7 +220,13 @@ export class LocalizedMarkdownSession {
         continue;
       }
 
-      const parts = splitTrailingLines(raw);
+      const { separator, content } = splitLeadingLines(raw);
+      if (separator) {
+        if (blocks.length === 0) leading += separator;
+        else blocks[blocks.length - 1].trailing += separator;
+      }
+
+      const parts = splitTrailingLines(content);
       blocks.push({
         anchor: '',
         index: blocks.length,

@@ -28,7 +28,8 @@ export interface EmbeddedToolbarHandle {
 
 interface CreateFutoEditorApiOptions {
   editor: EmbeddedEditorHandle;
-  markExternalChange: () => void;
+  /** Called after the host's content lands, with what the editor now holds. */
+  onHostContentApplied: (content: string) => void;
   setNativeToolbar: (enabled: boolean) => void;
 }
 
@@ -70,8 +71,8 @@ export function createFutoEditorApi(options: CreateFutoEditorApiOptions): FutoEd
       editor.moveRecoveryDraft(previousNoteId, nextNoteId);
     },
     setContent(markdown: string): void {
-      if (markdown !== editor.getContent()) options.markExternalChange();
       editor.setContent(markdown, { preserveSelection: false });
+      options.onHostContentApplied(editor.getContent());
     },
     getContent(): string {
       return editor.getContent();
@@ -92,8 +93,8 @@ export function createFutoEditorApi(options: CreateFutoEditorApiOptions): FutoEd
       editor.refreshDecorations();
     },
     applyExternalContent(markdown: string): void {
-      if (markdown !== editor.getContent()) options.markExternalChange();
       editor.setContent(markdown, EXTERNAL_UPDATE_OPTIONS);
+      options.onHostContentApplied(editor.getContent());
     },
     insertImage(filename: string): void {
       editor.insertImage(filename);

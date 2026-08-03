@@ -25,6 +25,8 @@ beforeAll(() => {
     'getComputedStyle',
     'requestAnimationFrame',
     'cancelAnimationFrame',
+    'Event',
+    'MouseEvent',
   ]) {
     const candidate = dom.window[key as keyof Window];
     Object.defineProperty(globalThis, key, {
@@ -185,6 +187,21 @@ describe('TipTap product Markdown adapter', () => {
     assert.equal(document.lastSerializationStats.fingerprintedBlocks, 1);
     assert.equal(document.lastSerializationStats.serializedBlocks, 1);
   }, 15_000);
+
+  it('toggles a checkbox through the rendered control without dropping the blank line', () => {
+    const source = 'Intro paragraph.\n\n- [ ] Toggle me\n';
+    const document_ = adapter(source);
+    assert.deepEqual(document_.serialize(), { ok: true, markdown: source });
+
+    const checkbox = document.querySelector<HTMLInputElement>('input[type=checkbox]');
+    assert.ok(checkbox, 'task item rendered no checkbox control');
+    checkbox.click();
+
+    assert.deepEqual(document_.serialize(), {
+      ok: true,
+      markdown: 'Intro paragraph.\n\n- [x] Toggle me\n',
+    });
+  });
 
   it('parses pasted Markdown wikilinks as semantic inline nodes', () => {
     const document = adapter('Paste: \n');

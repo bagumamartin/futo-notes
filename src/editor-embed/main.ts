@@ -24,6 +24,7 @@ import {
   type EmbeddedEditorHandle,
   type EmbeddedToolbarHandle,
 } from './createFutoEditorApi';
+import { createHostContentEcho } from './hostContentEcho';
 
 declare global {
   interface Window {
@@ -39,7 +40,7 @@ const EmbeddedEditor =
     ? (await import('$features/editor/TiptapMarkdownEditor.svelte')).default
     : (await import('$features/editor/MarkdownEditor.svelte')).default;
 
-let suppressNextChange = false;
+const hostContentEcho = createHostContentEcho();
 
 const target = document.getElementById('editor');
 if (!target) {
@@ -58,11 +59,9 @@ const editor = mount(EmbeddedEditor, {
     content: '',
     nativeShell: true,
     onchange: (_content: string) => {
-      if (suppressNextChange) {
-        suppressNextChange = false;
-        return;
-      }
-      post({ type: 'change', content: editor.getContent() });
+      const content = editor.getContent();
+      if (hostContentEcho.isEcho(content)) return;
+      post({ type: 'change', content });
     },
     onfocuschange: (focused: boolean) => {
       if (!nativeToolbar) toolbar?.setFocused(focused);
@@ -118,8 +117,8 @@ installNativeImagePaste(() => editor.getView());
 
 const futoEditor = createFutoEditorApi({
   editor,
-  markExternalChange: () => {
-    suppressNextChange = true;
+  onHostContentApplied: (content) => {
+    hostContentEcho.recordHostContent(content);
   },
   setNativeToolbar: (enabled) => {
     nativeToolbar = enabled;
