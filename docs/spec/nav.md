@@ -98,3 +98,8 @@ navigation below. Desktop multi-tab lives in [tabs.md](tabs.md).
 - On Linux the app renders its own 36px title bar ("FUTO Notes" +
   minimize/maximize/close) above the top band; macOS and Windows use native
   window chrome instead. → configureWindowChrome.ts, TitleBar.svelte
+- Every empty area of the top band drags the window — the tab strip's gaps and
+  the whole leading `topband-chrome` column (traffic-light gutter included);
+  only the buttons themselves (sidebar toggle, tab pills, "+") take clicks. Same
+  on the Linux title bar. → DesktopTopBand.svelte, TabsStrip.svelte,
+  TitleBar.svelte
