@@ -1,61 +1,13 @@
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "host")]
 use unicode_normalization::UnicodeNormalization;
 
 pub const MAX_TITLE_LENGTH: usize = 200;
 pub const FALLBACK_TITLE: &str = "Untitled";
 
-/// The visible (non-control) characters forbidden in a title. Locked to
-/// [`forbidden_title_character`] by `forbidden_char_constants_match_the_rule`.
-///
-/// Consumed by the native title-spec generator (`scripts/gen-title-spec.ts`)
-/// and by `packages/editor`, both through the wasm projection, so the list
-/// exists exactly once.
-pub const FORBIDDEN_TITLE_CHARS_VISIBLE: &str = "<>:\"/\\|?*";
-
-/// Human-readable rendering of [`FORBIDDEN_TITLE_CHARS_VISIBLE`] for UI copy.
-pub const FORBIDDEN_TITLE_CHARS_DISPLAY: &str = "< > : \" / \\ | ? *";
-
-/// [`forbidden_title_character`] expressed as a JavaScript regex source, so
-/// `packages/editor`'s `FORBIDDEN_CHARS_RE` is derived from this rule instead
-/// of rebuilt from a hand-listed control-character range.
-///
-/// `\p{Cc}` (needs the `u` flag) is precisely Rust's `char::is_control()`:
-/// Unicode general category Cc = U+0000–U+001F plus U+007F–U+009F.
-pub const FORBIDDEN_TITLE_CHARS_PATTERN: &str = r#"[<>:"/\\|?*\p{Cc}]"#;
-
-/// JavaScript flags required by [`FORBIDDEN_TITLE_CHARS_PATTERN`]: `g`lobal
-/// (callers use it with `.replace()`) plus `u`nicode (for `\p{Cc}`).
-pub const FORBIDDEN_TITLE_CHARS_FLAGS: &str = "gu";
-
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
-
-/// True when [`sanitize_title`] would hand `title` straight back.
-///
-/// Cheap and allocation-free, unlike running the rule and comparing: the
-/// projection uses it to answer "nothing changed" without building a copy of
-/// the title it would then have to copy across a language boundary.
-/// `sanitize_identity_titles_survive_the_rule` proves the implication over
-/// every Unicode scalar. Conservative in one direction only — `false` does not
-/// mean the rule changes anything, just that it has to be run.
-pub fn sanitize_title_is_identity(title: &str) -> bool {
-    let mut chars = title.chars();
-    let Some(first) = chars.next() else {
-        return false;
-    };
-    let last = chars.next_back().unwrap_or(first);
-    let edge_ok = |c: char| !forbidden_title_character(c) && c != '.' && !c.is_whitespace();
-    if !edge_ok(first) || !edge_ok(last) {
-        return false;
-    }
-    if any_forbidden_title_character(chars.as_str(), title.is_ascii()) {
-        return false;
-    }
-    !is_windows_reserved_name(title)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,72 +37,18 @@ impl FilenameIssueKind {
     }
 }
 
-/// Every [`FilenameIssueKind`], in the order a projection indexes into. It
-/// lets an issue cross a language boundary as one integer, with the names
-/// spelled once — here, beside the enum they enumerate.
-pub const FILENAME_ISSUE_KINDS: [FilenameIssueKind; 8] = [
-    FilenameIssueKind::ForbiddenChars,
-    FilenameIssueKind::LeadingDots,
-    FilenameIssueKind::TrailingDots,
-    FilenameIssueKind::TooLong,
-    FilenameIssueKind::Empty,
-    FilenameIssueKind::ReservedName,
-    FilenameIssueKind::CaseCollision,
-    FilenameIssueKind::DepthExceeded,
-];
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilenameIssue {
     pub kind: FilenameIssueKind,
     pub message: String,
 }
 
-/// The case- and NFC-folded key two filenames collide under.
-///
-/// `host`-gated even though it is pure. Only the durable side ever folds two
-/// names together — the store's unique-name search, the sync collision
-/// resolver, parked-backup recovery — and NFC drags in ~27 KB of Unicode
-/// tables the per-keystroke rule surface must never pay for. LTO already
-/// drops both from `crates/futo-notes-wasm` today (the module is the same
-/// size either way); the gate turns "the rule surface does not normalize"
-/// from a link-time accident into a compile error.
-#[cfg(feature = "host")]
 pub fn collision_key(filename: &str) -> String {
     filename.nfc().collect::<String>().to_lowercase()
 }
 
-/// True when `left` and `right` differ only by case or Unicode normalization.
-/// `host`-gated with [`collision_key`], which it is built on.
-#[cfg(feature = "host")]
 pub fn collides_but_differs(left: &str, right: &str) -> bool {
     left != right && collision_key(left) == collision_key(right)
-}
-
-/// `forbidden_title_character` over a whole title.
-///
-/// Same predicate, but a pure-ASCII title — the overwhelmingly common case —
-/// is scanned as BYTES rather than decoded into characters, which is about
-/// three times less work per character and matters because this runs on every
-/// keystroke of a title that can be 200 characters long. `is_ascii` is itself
-/// a word-at-a-time scan, so the probe is far cheaper than the decode it
-/// avoids.
-fn any_forbidden_title_character(title: &str, ascii: bool) -> bool {
-    if ascii {
-        return title
-            .bytes()
-            .any(|byte| forbidden_title_character(byte as char));
-    }
-    title.chars().any(forbidden_title_character)
-}
-
-/// Length in UTF-16 code units — the unit `MAX_TITLE_LENGTH` is measured in,
-/// because that is what JavaScript and the native shells count. ASCII skips
-/// the re-encode for the same reason as above.
-fn utf16_length(title: &str, ascii: bool) -> usize {
-    if ascii {
-        return title.len();
-    }
-    title.encode_utf16().count()
 }
 
 fn forbidden_title_character(character: char) -> bool {
@@ -165,20 +63,8 @@ pub(super) fn forbidden_path_character(character: char) -> bool {
 }
 
 pub fn is_windows_reserved_name(name: &str) -> bool {
-    let stem = name.split('.').next().unwrap_or(name);
-    // Every reserved name is three or four ASCII characters, and
-    // `only_ascii_can_spell_a_windows_reserved_name` proves exhaustively that
-    // no non-ASCII character uppercases into the alphabet they are spelled
-    // with. So a longer or non-ASCII stem cannot match, and neither case needs
-    // Unicode case folding — which was ~34 KB of the wasm rule module and
-    // ~400 ns on every long title. `ascii_reserved_check_matches_unicode_
-    // uppercasing` pins the two against each other.
-    if stem.len() > 4 || !stem.is_ascii() {
-        return false;
-    }
-    WINDOWS_RESERVED_NAMES
-        .iter()
-        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    let stem = name.split('.').next().unwrap_or(name).to_uppercase();
+    WINDOWS_RESERVED_NAMES.contains(&stem.as_str())
 }
 
 pub fn sanitize_title(title: &str) -> String {
@@ -199,69 +85,38 @@ pub fn sanitize_title(title: &str) -> String {
     }
 }
 
-/// Every issue kind [`validate_title`] can report. Published (with
-/// [`title_issue`]) so a projection can carry the KIND across a language
-/// boundary and rebuild the message from this catalog instead of shipping the
-/// English strings twice.
-pub const TITLE_ISSUE_KINDS: [FilenameIssueKind; 5] = [
-    FilenameIssueKind::Empty,
-    FilenameIssueKind::ForbiddenChars,
-    FilenameIssueKind::LeadingDots,
-    FilenameIssueKind::TrailingDots,
-    FilenameIssueKind::TooLong,
-];
-
-/// The issue [`validate_title`] reports for `kind`. It is the ONLY way
-/// `validate_title` builds an issue, so a catalog built from
-/// [`TITLE_ISSUE_KINDS`] and the issues a caller actually receives are one
-/// definition rather than two that have to be kept in step.
-///
-/// Kinds outside [`TITLE_ISSUE_KINDS`] belong to the folder rules, which
-/// carry a context-dependent message (the offending name, the depth limit);
-/// they get an empty message here and `title_issue_catalog_covers_the_rule`
-/// pins that they are never reachable from a title.
-/// The `too_long` message. A literal rather than a `format!` so reporting the
-/// issue is one string copy instead of dragging integer formatting onto a
-/// per-keystroke path (and into the wasm module). The `const` assertion below
-/// is what keeps the number in it honest.
-const TOO_LONG_MESSAGE: &str = "Title cannot exceed 200 characters";
-const _: () = assert!(
-    MAX_TITLE_LENGTH == 200,
-    "TOO_LONG_MESSAGE spells the limit out; update it with MAX_TITLE_LENGTH"
-);
-
-pub fn title_issue(kind: FilenameIssueKind) -> FilenameIssue {
-    let message = match kind {
-        FilenameIssueKind::Empty => "Title cannot be empty".to_owned(),
-        FilenameIssueKind::ForbiddenChars => {
-            "That character can't be used in a note title".to_owned()
-        }
-        FilenameIssueKind::LeadingDots => "Title cannot start with a dot".to_owned(),
-        FilenameIssueKind::TrailingDots => "Title cannot end with a dot".to_owned(),
-        FilenameIssueKind::TooLong => TOO_LONG_MESSAGE.to_owned(),
-        _ => String::new(),
-    };
-    FilenameIssue { kind, message }
-}
-
 pub fn validate_title(title: &str) -> Vec<FilenameIssue> {
     if title.trim().is_empty() {
-        return vec![title_issue(FilenameIssueKind::Empty)];
+        return vec![FilenameIssue {
+            kind: FilenameIssueKind::Empty,
+            message: "Title cannot be empty".to_owned(),
+        }];
     }
 
     let mut issues = Vec::new();
-    let ascii = title.is_ascii();
-    if any_forbidden_title_character(title, ascii) {
-        issues.push(title_issue(FilenameIssueKind::ForbiddenChars));
+    if title.chars().any(forbidden_title_character) {
+        issues.push(FilenameIssue {
+            kind: FilenameIssueKind::ForbiddenChars,
+            message: "That character can't be used in a note title".to_owned(),
+        });
     }
     if title.starts_with('.') {
-        issues.push(title_issue(FilenameIssueKind::LeadingDots));
+        issues.push(FilenameIssue {
+            kind: FilenameIssueKind::LeadingDots,
+            message: "Title cannot start with a dot".to_owned(),
+        });
     }
     if title.ends_with('.') {
-        issues.push(title_issue(FilenameIssueKind::TrailingDots));
+        issues.push(FilenameIssue {
+            kind: FilenameIssueKind::TrailingDots,
+            message: "Title cannot end with a dot".to_owned(),
+        });
     }
-    if utf16_length(title, ascii) > MAX_TITLE_LENGTH {
-        issues.push(title_issue(FilenameIssueKind::TooLong));
+    if title.encode_utf16().count() > MAX_TITLE_LENGTH {
+        issues.push(FilenameIssue {
+            kind: FilenameIssueKind::TooLong,
+            message: format!("Title cannot exceed {MAX_TITLE_LENGTH} characters"),
+        });
     }
     issues
 }
@@ -300,215 +155,6 @@ mod tests {
         );
     }
 
-    /// The published constants and the predicate that actually decides are two
-    /// statements of one rule, so pin them to each other over the whole
-    /// Unicode range. `FORBIDDEN_TITLE_CHARS_PATTERN` is checked structurally
-    /// (it is a JS regex, not runnable here); the TypeScript side proves it
-    /// behaves the same via the conformance fixtures.
-    #[test]
-    fn forbidden_char_constants_match_the_rule() {
-        for code in 0u32..=0x10FFFF {
-            let Some(character) = char::from_u32(code) else {
-                continue;
-            };
-            assert_eq!(
-                forbidden_title_character(character),
-                FORBIDDEN_TITLE_CHARS_VISIBLE.contains(character) || character.is_control(),
-                "U+{code:04X}"
-            );
-        }
-        // The JS pattern must list the same visible characters (backslash
-        // escaped for the character class) and defer to `\p{Cc}` for controls.
-        for character in FORBIDDEN_TITLE_CHARS_VISIBLE.chars() {
-            assert!(
-                FORBIDDEN_TITLE_CHARS_PATTERN.contains(character),
-                "{character:?} missing from FORBIDDEN_TITLE_CHARS_PATTERN"
-            );
-        }
-        assert!(FORBIDDEN_TITLE_CHARS_PATTERN.contains(r"\p{Cc}"));
-        assert!(
-            FORBIDDEN_TITLE_CHARS_FLAGS.contains('u'),
-            "\\p{{Cc}} needs /u"
-        );
-        assert_eq!(
-            FORBIDDEN_TITLE_CHARS_DISPLAY,
-            FORBIDDEN_TITLE_CHARS_VISIBLE
-                .chars()
-                .map(String::from)
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-    }
-
-    /// Every issue `validate_title` can hand back must come from the published
-    /// catalog, or a projection that rebuilds messages from the catalog would
-    /// hand the user a different string than a Rust caller gets.
-    #[test]
-    fn title_issue_catalog_covers_the_rule() {
-        for kind in TITLE_ISSUE_KINDS {
-            assert!(
-                !title_issue(kind.clone()).message.is_empty(),
-                "{kind:?} has no catalog message"
-            );
-        }
-        for probe in identity_probe_corpus() {
-            for issue in validate_title(&probe) {
-                assert!(
-                    TITLE_ISSUE_KINDS.contains(&issue.kind),
-                    "{:?} is outside TITLE_ISSUE_KINDS ({probe:?})",
-                    issue.kind
-                );
-                assert_eq!(
-                    issue,
-                    title_issue(issue.kind.clone()),
-                    "issue for {probe:?} is not the catalog's"
-                );
-            }
-        }
-    }
-
-    /// Deterministic probe corpus: every interesting title shape crossed with
-    /// the characters the rules care about. Shared by the catalog, identity
-    /// and reserved-name tests below.
-    fn identity_probe_corpus() -> Vec<String> {
-        // One representative per equivalence class the rules distinguish,
-        // plus a few that only length or device-name handling reaches.
-        let pieces = [
-            "a", ".", " ", "\u{a0}", "\u{3000}", "\u{85}", "\u{feff}", "<", "*", "\\", "\u{0}",
-            "\u{7f}", "\u{9f}", "é", "🎉", "CON", "con", "COM1", "lpt9", "CONSOLE", "-", "_", "0",
-            "\t", "\n",
-        ];
-        let mut out = Vec::new();
-        for a in pieces {
-            out.push(a.to_string());
-            for b in pieces {
-                out.push(format!("{a}{b}"));
-                out.push(format!("{a}note{b}"));
-                out.push(format!("{a}{b}note"));
-                out.push(format!("note{a}{b}"));
-            }
-        }
-        out.push(String::new());
-        out.push("a".repeat(MAX_TITLE_LENGTH));
-        out.push("a".repeat(MAX_TITLE_LENGTH + 1));
-        out.push("🎉".repeat(MAX_TITLE_LENGTH / 2));
-        out.push("🎉".repeat(MAX_TITLE_LENGTH / 2 + 1));
-        out.push(format!("a{}a", "🎉".repeat(MAX_TITLE_LENGTH / 2 - 1)));
-        out
-    }
-
-    /// SOUNDNESS of the shortcut the wasm projection takes to answer "sanitize
-    /// changed nothing" without allocating: whenever `sanitize_title_is_identity`
-    /// says yes, `sanitize_title` must be the identity. Exhaustive over every
-    /// single character, over that character embedded at each edge and in the
-    /// middle of a word, and over the shape corpus. The converse is deliberately
-    /// not asserted — it is allowed to say no about a title the rule would have
-    /// left alone.
-    #[test]
-    fn sanitize_identity_titles_survive_the_rule() {
-        let check = |title: &str| {
-            if sanitize_title_is_identity(title) {
-                assert_eq!(
-                    sanitize_title(title),
-                    title,
-                    "guard admitted a title sanitize_title rewrites: {title:?}"
-                );
-            }
-        };
-        for code in 0u32..=0x10FFFF {
-            let Some(character) = char::from_u32(code) else {
-                continue;
-            };
-            let mut buffer = [0u8; 4];
-            let c = &*character.encode_utf8(&mut buffer);
-            check(c);
-            check(&format!("{c}note"));
-            check(&format!("note{c}"));
-            check(&format!("no{c}te"));
-            check(&format!("CO{c}"));
-        }
-        for probe in identity_probe_corpus() {
-            check(&probe);
-        }
-        // The rule is length-blind: a title past the cap is still one
-        // `sanitize_title` hands straight back (`validate_title` is what
-        // reports `too_long`).
-        let long = "a".repeat(MAX_TITLE_LENGTH + 1);
-        assert!(sanitize_title_is_identity(&long));
-    }
-
-    /// [`is_windows_reserved_name`] rejects a non-ASCII stem outright instead
-    /// of uppercasing it with full Unicode. That is only equivalent because no
-    /// non-ASCII character uppercases into the alphabet the reserved names are
-    /// spelled with — so no reserved stem can contain one. Exhaustive over the
-    /// whole Unicode range.
-    #[test]
-    fn only_ascii_can_spell_a_windows_reserved_name() {
-        let alphabet: Vec<char> = WINDOWS_RESERVED_NAMES
-            .iter()
-            .flat_map(|name| name.chars())
-            .collect();
-        for code in 0u32..=0x10FFFF {
-            let Some(character) = char::from_u32(code) else {
-                continue;
-            };
-            if character.is_ascii() {
-                continue;
-            }
-            let upper: String = character.to_uppercase().collect();
-            assert!(
-                !upper.chars().all(|c| alphabet.contains(&c)),
-                "U+{code:04X} uppercases to {upper:?}, inside the reserved alphabet"
-            );
-        }
-    }
-
-    /// The ASCII shortcut in `is_windows_reserved_name` has to agree with the
-    /// Unicode uppercasing it replaced, everywhere. Exhaustive over single
-    /// characters and over each one embedded in a name-shaped string, plus
-    /// every reserved name in mixed case with and without extensions.
-    #[test]
-    fn ascii_reserved_check_matches_unicode_uppercasing() {
-        fn reference(name: &str) -> bool {
-            let stem = name.split('.').next().unwrap_or(name).to_uppercase();
-            WINDOWS_RESERVED_NAMES.contains(&stem.as_str())
-        }
-        let check = |name: &str| {
-            assert_eq!(is_windows_reserved_name(name), reference(name), "{name:?}");
-        };
-        for code in 0u32..=0x10FFFF {
-            let Some(character) = char::from_u32(code) else {
-                continue;
-            };
-            let mut buffer = [0u8; 4];
-            let c = &*character.encode_utf8(&mut buffer);
-            check(c);
-            check(&format!("CO{c}"));
-            check(&format!("{c}ON"));
-            check(&format!("CO{c}.md"));
-            check(&format!("COM{c}"));
-            check(&format!("LPT{c}"));
-        }
-        for reserved in WINDOWS_RESERVED_NAMES {
-            for name in [
-                reserved.to_string(),
-                reserved.to_lowercase(),
-                format!("{reserved}.md"),
-                format!("{}.txt", reserved.to_lowercase()),
-                format!("{reserved}x"),
-                format!("x{reserved}"),
-                format!(".{reserved}"),
-                format!("{reserved} "),
-            ] {
-                check(&name);
-            }
-        }
-        for probe in identity_probe_corpus() {
-            check(&probe);
-        }
-    }
-
-    #[cfg(feature = "host")]
     #[test]
     fn collision_key_folds_case() {
         assert_eq!(collision_key("welcome.md"), collision_key("Welcome.md"));
@@ -516,7 +162,6 @@ mod tests {
         assert_ne!(collision_key("note-a.md"), collision_key("note-b.md"));
     }
 
-    #[cfg(feature = "host")]
     #[test]
     fn collision_key_folds_nfc_nfd() {
         let nfc = "caf\u{00E9}.md";
@@ -525,7 +170,6 @@ mod tests {
         assert_eq!(collision_key(nfc), collision_key(nfd));
     }
 
-    #[cfg(feature = "host")]
     #[test]
     fn collides_but_differs_detects_case_and_norm_only() {
         assert!(collides_but_differs("note", "Note"));

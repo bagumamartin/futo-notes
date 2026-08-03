@@ -6,7 +6,8 @@ use std::path::Path;
 use tantivy::collector::TopDocs;
 use tantivy::query::QueryParser;
 use tantivy::schema::{
-    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, INDEXED, STORED, STRING,
+    Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions, FAST, INDEXED, STORED,
+    STRING,
 };
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term};
 
@@ -286,10 +287,7 @@ mod tests {
         idx.upsert_note_bm25("alpha", "Alpha", "body", "", "", 0);
         idx.upsert_note_bm25("beta", "Beta", "body", "", "", 0);
         let before = idx.list_bm25_note_ids().unwrap();
-        assert!(
-            before.is_empty(),
-            "uncommitted upserts are invisible to the reader"
-        );
+        assert!(before.is_empty(), "uncommitted upserts are invisible to the reader");
         idx.commit_bm25().unwrap();
         let mut after = idx.list_bm25_note_ids().unwrap();
         after.sort();

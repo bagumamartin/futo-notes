@@ -1,5 +1,14 @@
 import { isDesktop } from '$lib/platform';
 
+export type UpdaterState =
+  | { phase: 'idle' }
+  | { phase: 'checking' }
+  | { phase: 'up-to-date' }
+  | { phase: 'available'; version: string; notes?: string; date?: string }
+  | { phase: 'downloading'; received: number; total: number | null }
+  | { phase: 'installing' }
+  | { phase: 'error'; message: string };
+
 export interface PendingUpdate {
   version: string;
   currentVersion: string;

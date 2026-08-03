@@ -6,28 +6,14 @@ edition = "2021"
 [lib]
 name = "futo_notes_model"
 
-[features]
-default = ["host"]
-# Forwards `futo-notes-core/host`. Every rule in THIS crate is already
-# portable, so `default-features = false` yields a note-domain that builds for
-# wasm32-unknown-unknown — what `crates/futo-notes-wasm` compiles.
-host = ["futo-notes-core/host"]
-
 # Pure note-domain decisions shared by the durable store and every shell.
 [dependencies]
-futo-notes-core = { path = "../futo-notes-core", default-features = false }
+futo-notes-core = { path = "../futo-notes-core" }
 serde = { version = "1", features = ["derive"] }
+# `regex` lacks lookaround; the tag grammar (`tags.ts` TAG_REGEX) uses a
+# lookbehind for whitespace-or-start and a lookahead for the terminator, so we
+# need `fancy-regex` (already in the tree via the inference tokenizer).
+fancy-regex = "0.14"
 
 [dev-dependencies]
-# `raw_value` lets the conformance updater copy each case's `input` through
-# verbatim, so rewriting the expectations can never perturb an input.
-serde_json = { version = "1", features = ["raw_value"] }
-# TEST ONLY. Every pattern in `tags.rs` is published as a constant and
-# implemented as a hand-scan; these tests run the two against each other.
-# `fancy-regex` (over plain `regex`) because the tag grammar needs a lookbehind
-# and the inline-code grammar a backreference.
-#
-# It must stay OUT of `[dependencies]`: linking it costs ~1.5 MB in the
-# wasm32 build (`crates/futo-notes-wasm`), 95% of the module, which is the
-# difference between the web editor calling these rules and duplicating them.
-fancy-regex = "0.14"
+serde_json = "1"

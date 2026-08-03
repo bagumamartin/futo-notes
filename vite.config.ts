@@ -1,4 +1,4 @@
-import { defineConfig, type Plugin } from 'vite';
+import { defineConfig } from 'vite';
 import tailwindcss from '@tailwindcss/vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import path from 'path';
@@ -20,36 +20,8 @@ const CODEMIRROR_CORE = [
   '@lezer/markdown',
 ];
 
-/**
- * Ship the note-rules wasm module as a real asset instead of base64.
- *
- * `packages/editor/src/wasm/index.ts` gets the module from one import,
- * `./moduleSource`, whose default inlines it as base64. That is mandatory for
- * the single-file native editor bundle (vite.editor.config.ts — there is no
- * second file to fetch) and it is what lets vitest and `tsx` load the rules
- * with no bundler wasm plugin. Here there IS a `dist/assets/`, so this swaps
- * in the sibling that hands `init()` a URL: the browser fetches the module and
- * `WebAssembly.instantiateStreaming` compiles it as it arrives, instead of the
- * bundle carrying it 33% larger and decoding it on the main thread.
- *
- * A resolver rather than a `resolve.alias` entry, because `./moduleSource` is
- * a relative specifier and only the import inside that one file should move.
- */
-function wasmRulesAsAsset(): Plugin {
-  const loader = path.resolve(__dirname, './packages/editor/src/wasm/index.ts');
-  const asset = path.resolve(__dirname, './packages/editor/src/wasm/moduleSource.asset.ts');
-  return {
-    name: 'futo-wasm-rules-as-asset',
-    enforce: 'pre',
-    resolveId(source, importer) {
-      if (source === './moduleSource' && importer === loader) return asset;
-      return null;
-    },
-  };
-}
-
 export default defineConfig({
-  plugins: [tailwindcss(), svelte(), wasmRulesAsAsset()],
+  plugins: [tailwindcss(), svelte()],
   root: '.',
   base: './',
   build: {

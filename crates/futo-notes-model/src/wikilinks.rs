@@ -11,15 +11,6 @@
 //! inside the inner text. The port follows TS verbatim; the conformance
 //! fixture `tests/conformance/wikilinks.json` locks both sides together.
 
-/// The `WIKILINK_RE` grammar as a JavaScript regex source. [`find_wikilinks`]
-/// is the implementation; this string is the spec it ports, and
-/// `packages/editor` builds its `WIKILINK_RE` constant from it so the pattern
-/// is written once.
-pub const WIKILINK_REGEX_PATTERN: &str = r"\[\[((?:(?!\]\])[^\n])+)\]\]";
-
-/// JavaScript flags for [`WIKILINK_REGEX_PATTERN`]: `g`lobal.
-pub const WIKILINK_REGEX_FLAGS: &str = "g";
-
 /// Extract wikilink targets from `content`. An empty target (`[[]]` or
 /// `[[ |x]]`) is skipped. Matches the resolution the TS `wikilinks.ts` uses
 /// (target = text before the first `|`, trimmed).
@@ -144,13 +135,12 @@ pub fn note_id_leaf(id: &str) -> &str {
 /// happen but we don't want an infinite loop). Mirrors
 /// `shortestUniqueSuffix`: a "suffix" is a tail-aligned slice of components —
 /// for ID `A/B/C`, candidates in order are `C`, `B/C`, `A/B/C`.
-pub fn shortest_unique_suffix<S: AsRef<str>>(target_id: &str, all_ids: &[S]) -> String {
+pub fn shortest_unique_suffix(target_id: &str, all_ids: &[String]) -> String {
     let target: Vec<&str> = target_id.split('/').collect();
     // Pre-compute every other ID's components once.
     let others: Vec<Vec<&str>> = all_ids
         .iter()
-        .map(AsRef::as_ref)
-        .filter(|id| *id != target_id)
+        .filter(|id| id.as_str() != target_id)
         .map(|id| id.split('/').collect())
         .collect();
     for i in (0..target.len()).rev() {
@@ -174,62 +164,40 @@ pub fn shortest_unique_suffix<S: AsRef<str>>(target_id: &str, all_ids: &[S]) -> 
 /// - A multi-component target that didn't match exactly resolves iff it is
 ///   the path-suffix of exactly one ID.
 /// - Otherwise `None` (broken link — never silently pick a winner).
-pub fn resolve_wikilink<S: AsRef<str>>(target: &str, all_ids: &[S]) -> Option<String> {
-    resolve_wikilink_index(target, all_ids).map(|index| all_ids[index].as_ref().to_string())
-}
-
-/// [`resolve_wikilink`] as a POSITION in `all_ids` — the canonical form of the
-/// rule; `resolve_wikilink` is the adapter that copies the winning id out.
-///
-/// Every branch resolves to an element of `all_ids` (the exact-match branch
-/// returns `target`, which it has just proved IS one of them), so an index
-/// always exists when the rule resolves; `resolve_by_index_matches_by_value`
-/// pins that over the fixture corpus. A language projection can therefore
-/// answer a link resolution with one integer instead of a string copy.
-pub fn resolve_wikilink_index<S: AsRef<str>>(target: &str, all_ids: &[S]) -> Option<usize> {
+pub fn resolve_wikilink(target: &str, all_ids: &[String]) -> Option<String> {
     if target.is_empty() {
         return None;
     }
     // Exact ID match — covers full paths and root-level bare filenames.
-    if let Some(index) = all_ids.iter().position(|id| id.as_ref() == target) {
-        return Some(index);
+    if all_ids.iter().any(|id| id == target) {
+        return Some(target.to_string());
     }
     // Bare filename: target has no `/`. Find candidates whose leaf matches.
     if !target.contains('/') {
-        let mut candidates = all_ids
-            .iter()
-            .enumerate()
-            .filter(|(_, id)| note_id_leaf(id.as_ref()) == target);
-        let (first, _) = candidates.next()?;
+        let mut candidates = all_ids.iter().filter(|id| note_id_leaf(id) == target);
+        let first = candidates.next()?;
         if candidates.next().is_none() {
-            return Some(first);
+            return Some(first.clone());
         }
         return None; // ambiguous — broken
     }
     // Multi-component target that didn't match exactly. Try as a unique
     // path-suffix: if exactly one ID ends in the same components, accept.
-    //
-    // Components are `/`-separated, so "the last N components of `id` are
-    // `target`" is exactly "`id` ends with `target`, and the character before
-    // it is a `/`". Testing that textually avoids splitting every id into a
-    // `Vec` on a path the editor runs per wikilink per keystroke —
-    // `suffix_match_is_component_wise` pins it against the split form.
-    let mut found: Option<usize> = None;
+    let target_parts: Vec<&str> = target.split('/').collect();
+    let mut found: Option<&String> = None;
     let mut count = 0usize;
-    for (index, id) in all_ids.iter().enumerate() {
-        let id = id.as_ref();
-        if id.len() <= target.len() || !id.ends_with(target) {
+    for id in all_ids {
+        let id_parts: Vec<&str> = id.split('/').collect();
+        if id_parts.len() < target_parts.len() {
             continue;
         }
-        // `ends_with` put the boundary on a char boundary, so the byte before
-        // it is the whole preceding character when it is ASCII `/`.
-        if id.as_bytes()[id.len() - target.len() - 1] == b'/' {
-            found = Some(index);
+        if id_parts[id_parts.len() - target_parts.len()..] == *target_parts.as_slice() {
+            found = Some(id);
             count += 1;
         }
     }
     if count == 1 {
-        return found;
+        return found.cloned();
     }
     None
 }
@@ -239,11 +207,11 @@ pub fn resolve_wikilink_index<S: AsRef<str>>(target: &str, all_ids: &[S]) -> Opt
 /// rewritten text and the count of rewrites. Mirrors `rewriteWikilinks`,
 /// including its text-level scope: links inside code fences/inline code are
 /// rewritten too (the TS makes no markdown-context exception).
-pub fn rewrite_wikilinks<S: AsRef<str>>(
+pub fn rewrite_wikilinks(
     text: &str,
     old_id: &str,
     new_id: &str,
-    all_ids: &[S],
+    all_ids: &[String],
 ) -> (String, u32) {
     let occurrences = find_wikilinks(text);
     if occurrences.is_empty() {
@@ -252,12 +220,12 @@ pub fn rewrite_wikilinks<S: AsRef<str>>(
     // The id-resolution context must include `old_id` so legacy bare-filename
     // links targeting it still resolve. Replace `new_id` with `old_id` so
     // resolution sees the pre-rename universe.
-    let mut ctx: Vec<&str> = all_ids.iter().map(AsRef::as_ref).collect();
-    if !ctx.contains(&old_id) {
-        if let Some(position) = ctx.iter().position(|id| *id == new_id) {
-            ctx[position] = old_id;
+    let mut ctx = all_ids.to_vec();
+    if !ctx.iter().any(|id| id == old_id) {
+        if let Some(position) = ctx.iter().position(|id| id == new_id) {
+            ctx[position] = old_id.to_owned();
         } else {
-            ctx.push(old_id);
+            ctx.push(old_id.to_owned());
         }
     }
     let mut rewrites = 0u32;
@@ -429,123 +397,5 @@ mod tests {
         let universe = ids(&["a", "b"]);
         let (text, n) = rewrite_wikilinks("```\n[[a]]\n```", "a", "a2", &universe);
         assert_eq!((text.as_str(), n), ("```\n[[a2]]\n```", 1));
-    }
-
-    /// The wasm projection answers a link resolution with an INDEX and lets
-    /// JavaScript read the id out of the array it already holds. That is only
-    /// the same answer if the index always names an id equal to the string
-    /// form. Cross every target shape with every id-universe shape.
-    #[test]
-    fn resolve_by_index_matches_by_value() {
-        let universes = [
-            ids(&[]),
-            ids(&["notes"]),
-            ids(&["a", "a"]),
-            ids(&[
-                "grocery list",
-                "notes",
-                "Projects/notes",
-                "Specs/folder-support",
-                "Specs/Drafts/folder-support",
-                "Recipes/pasta",
-                "Recipes/Dinner/pasta",
-                "Journal/2026/June/pasta night",
-                "Unicode/café résumé",
-                "Emoji/🎉 party",
-                "Deep/a/b/c/leaf",
-            ]),
-        ];
-        let targets = [
-            "",
-            "a",
-            "notes",
-            "Projects/notes",
-            "pasta",
-            "pasta night",
-            "leaf",
-            "b/c/leaf",
-            "Dinner/pasta",
-            "Nope/pasta",
-            "/pasta",
-            "missing",
-            "Specs/folder-support|alias",
-            "café résumé",
-            "🎉 party",
-            "Deep/a/b/c/leaf",
-        ];
-        for universe in &universes {
-            for target in targets {
-                let by_value = resolve_wikilink(target, universe);
-                let by_index = resolve_wikilink_index(target, universe);
-                assert_eq!(
-                    by_index.map(|i| universe[i].clone()),
-                    by_value,
-                    "target {target:?} in {universe:?}"
-                );
-            }
-        }
-    }
-
-    /// The textual suffix test in `resolve_wikilink_index` has to agree with
-    /// the component-wise one it replaced, for every target/id shape.
-    #[test]
-    fn suffix_match_is_component_wise() {
-        fn reference(target: &str, id: &str) -> bool {
-            let target_parts: Vec<&str> = target.split('/').collect();
-            let id_parts: Vec<&str> = id.split('/').collect();
-            id_parts.len() >= target_parts.len()
-                && id_parts[id_parts.len() - target_parts.len()..] == *target_parts.as_slice()
-        }
-        let pieces = [
-            "",
-            "a",
-            "b",
-            "/",
-            "//",
-            "a/b",
-            "leaf",
-            "aleaf",
-            "caf\u{e9}",
-            "\u{1f389}",
-        ];
-        for target in pieces {
-            for id in pieces {
-                for combined in [
-                    id.to_string(),
-                    format!("x/{id}"),
-                    format!("{id}/x"),
-                    format!("p/q/{id}"),
-                ] {
-                    let textual = combined.len() > target.len()
-                        && combined.ends_with(target)
-                        && combined.as_bytes()[combined.len() - target.len() - 1] == b'/';
-                    let expected = reference(target, &combined) && combined != target;
-                    assert_eq!(textual, expected, "target={target:?} id={combined:?}");
-                }
-            }
-        }
-    }
-
-    /// The wasm projection returns wikilink OFFSETS only and lets JavaScript
-    /// slice the target out of the string it already holds, so the target has
-    /// to be exactly the text between the brackets.
-    #[test]
-    fn wikilink_targets_are_the_slice_between_their_offsets() {
-        for text in [
-            "a [[note]] b",
-            "[[Specs/x|the spec]]",
-            "[[a]]] [[b]]",
-            "🎉 [[Emoji/🎉 party]] tail",
-            "[[a\nb]] [[]] [[c]]",
-            "[[a[[b]]",
-        ] {
-            for occurrence in find_wikilinks(text) {
-                assert_eq!(
-                    &text[occurrence.start + 2..occurrence.end - 2],
-                    occurrence.target,
-                    "{text:?}"
-                );
-            }
-        }
     }
 }

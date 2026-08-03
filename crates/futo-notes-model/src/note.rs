@@ -50,12 +50,8 @@ pub fn note_tags(content: &str) -> Vec<String> {
     crate::tags::extract_tag_names(content)
 }
 
-/// Maximum list-preview length, in Unicode scalar values. Published so the
-/// TypeScript projection reads it from here rather than restating it.
-pub const PREVIEW_MAX_CHARS: usize = 100;
-
 /// The list preview contract is: collapse CRLF/LF/tab to spaces, trim the
-/// whole result, then keep at most [`PREVIEW_MAX_CHARS`] Unicode scalar values.
+/// whole result, then keep at most 100 Unicode scalar values.
 pub fn make_preview(content: &str) -> String {
     let mut collapsed = String::with_capacity(content.len().min(128));
     let mut chars = content.chars().peekable();
@@ -69,7 +65,7 @@ pub fn make_preview(content: &str) -> String {
             other => collapsed.push(other),
         }
     }
-    collapsed.trim().chars().take(PREVIEW_MAX_CHARS).collect()
+    collapsed.trim().chars().take(100).collect()
 }
 
 pub fn make_rich_preview(content: &str) -> String {

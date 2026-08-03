@@ -1,5 +1,5 @@
 {
-  "_generated": "just conformance-fixtures (crates/futo-notes-model/tests/conformance.rs)",
+  "_generated": "tests/conformance/generate.mjs",
   "description": "Wikilink resolution / display-suffix / rewrite rules (wikilinks.ts).",
   "groups": [
     {
@@ -347,16 +347,6 @@
             ]
           },
           "expected": null
-        },
-        {
-          "input": {
-            "target": "Specs/folder",
-            "allIds": [
-              "x/Specs/folder",
-              "y/Specs/folder"
-            ]
-          },
-          "expected": null
         }
       ]
     },
@@ -573,25 +563,6 @@
             ]
           },
           "expected": "x"
-        },
-        {
-          "input": {
-            "targetId": "a/foo",
-            "allIds": [
-              "a/foo"
-            ]
-          },
-          "expected": "foo"
-        },
-        {
-          "input": {
-            "targetId": "x/A/B/grocery",
-            "allIds": [
-              "x/A/B/grocery",
-              "A/B/grocery"
-            ]
-          },
-          "expected": "x/A/B/grocery"
         }
       ]
     },
@@ -934,50 +905,6 @@
             "text": "[[notes]]",
             "rewrites": 1
           }
-        },
-        {
-          "input": {
-            "text": "check [[Other/foo]] not [[Specs/folder-support]]",
-            "oldId": "Other/foo",
-            "newId": "Other/bar",
-            "allIds": [
-              "Specs/folder-support",
-              "Other/foo"
-            ]
-          },
-          "expected": {
-            "text": "check [[Other/bar]] not [[Specs/folder-support]]",
-            "rewrites": 1
-          }
-        },
-        {
-          "input": {
-            "text": "see [[folder-support]] please",
-            "oldId": "Specs/folder-support",
-            "newId": "Specs/folders",
-            "allIds": [
-              "Specs/folder-support",
-              "Other/foo"
-            ]
-          },
-          "expected": {
-            "text": "see [[Specs/folders]] please",
-            "rewrites": 1
-          }
-        }
-      ]
-    },
-    {
-      "op": "noteIdLeaf",
-      "fn": "noteIdLeaf",
-      "cases": [
-        {
-          "input": "foo",
-          "expected": "foo"
-        },
-        {
-          "input": "a/b/foo",
-          "expected": "foo"
         }
       ]
     }

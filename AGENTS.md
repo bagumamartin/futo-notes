@@ -51,9 +51,9 @@ src/                     Shared Svelte 5 app (UI, reactive state, sync coordinat
 crates/  futo-notes-model (pure note rules, no fs) · -core (hashing, E2EE crypto, 3-way merge,
          path safety + atomic files) · -store (THE local note engine: vault/migrations/workflows/
          owned search) · -sync (E2EE orchestrator, push-first run_sync, SSE) · -search (Tantivy
-         BM25 + indexer) · -ffi (UniFFI) · -wasm (hot-path rules → the web editor; both gitignored)
+         BM25 + indexer) · -ffi (UniFFI projection; generated bindings gitignored)
 apps/{tauri,ios,android} desktop shell + the two native shells (generated dirs gitignored)
-packages/editor/         hot-path rule projection (wasm) + futoBridge contract + toolbar manifest
+packages/editor/         canonical TS hot-path rules + futoBridge contract + toolbar manifest
 docs/spec/               behavioral source of truth for all three apps
 tests/, markdown-spec/, factory/   E2E + sync harness, editor fixtures, Obsidian-oracle harness
 ```
@@ -63,9 +63,9 @@ tests/, markdown-spec/, factory/   E2E + sync harness, editor fixtures, Obsidian
 1. Note rule or filesystem mutation on the note tree → **Rust** (`futo-notes-model`/`-core`), via
    `notes_*`/`search_*` Tauri commands (desktop) or the `futo-notes-ffi` facade (native). Never
    re-implement it in TS/Swift/Kotlin.
-2. **Per-keystroke** note rule (title/tag/id/preview/image) → still **Rust**, called synchronously
-   from TS via `crates/futo-notes-wasm` (`just wasm-rules`; output gitignored, entries await
-   `initNoteRules()`). `packages/editor/src/*` holds wrappers ONLY; `tests/conformance/*` gates them.
+2. **Per-keystroke** note rule (title/tag/id/preview/image) → the ONE sanctioned TS copy in
+   `packages/editor/src/*` via `src/lib/rules.ts`; Rust stays canonical, the TS copy held bit-for-bit
+   by `tests/conformance/*`. This is the only rule allowed to live in two places.
 3. View / reactive state / sync coordination / platform shell → **TS** (`src/lib`). `notesCache` in
    `notes.svelte.ts` is the single reactive source of truth, and it is a projection — apply only the
    complete `LocalNoteMutation` Rust returns (collision outcomes + backlink rewrites included).
@@ -117,8 +117,8 @@ tests/, markdown-spec/, factory/   E2E + sync harness, editor fixtures, Obsidian
   else backgrounds.
 
 **Single source:** **M6** don't reimplement a note rule in TS/Swift/Kotlin · **M7** a rule change
-lands in Rust (`futo-notes-model`), rebuilds the wasm (`just wasm-rules`) and rewrites the fixtures
-(`just conformance-fixtures`) · **M8** edit sources, not generated files (`GAPS.md`,
+touches canonical TS (`packages/editor`) AND Rust (`futo-notes-model`) + regenerates fixtures
+(`tests/conformance/generate.mjs`) · **M8** edit sources, not generated files (`GAPS.md`,
 `ToolbarSpec.*`, `TitleSpec.swift`/`TitleSpec.kt`, `Sources/Generated`, uniffi bindings + `jniLibs`,
 the **bundled** `editor.html` — the root `editor.html` is the hand-written source), then regenerate
 (`just spec-gaps` / `just toolbar-spec` / `just title-spec` / `scripts/build-rust-{ios,android}.sh` /
@@ -161,8 +161,8 @@ Every logic change ships a test; a bug fix's regression test fails before the fi
 Run `just build` first — it truncates `tsc`/`vite build` under `pipefail`, so never hand-pipe them
 through `head`/`tail` yourself, which swallows the exit code. Then the chain for your layer,
 reporting commands + results:
-- **Note rule** (filename/tag/image/preview/wikilink) → Rust + `just wasm-rules`, then
-  `pnpm run test:editor:minimal` + `just test-rust` (`just conformance-fixtures` if intentional).
+- **Note rule** (filename/tag/image/preview/wikilink) → canonical TS + Rust,
+  `pnpm exec tsx tests/conformance/generate.mjs`, then `pnpm run test:editor:minimal` + `just test-rust`.
 - UI/Svelte → `just build` + the targeted Playwright spec. Editor (CM6) → `just test-markdown-spec` +
   a `markdown-spec/` YAML case. Rust/Tauri command → `_impl` unit test + `just test-rust[-full]`,
   register in `generate_handler!` + the TS shim, watcher suppression before writes, dep-guard intact

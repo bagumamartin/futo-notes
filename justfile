@@ -318,15 +318,6 @@ cdp-forward:
 android-drive *args:
   @node scripts/android-drive.mjs {{args}}
 
-# Build the note rules to WebAssembly (crates/futo-notes-wasm) for the web
-# editor. Output lands in packages/editor/src/wasm/generated/ and is GITIGNORED
-# (a build artifact, like the UniFFI bindings), but the TypeScript build
-# imports it — so a fresh checkout must run this once before `just build`, and
-# it must be re-run after any change to the Rust rules. Needs cargo, wasm-pack,
-# and the wasm32-unknown-unknown target. Pass --dev for a fast unoptimized build.
-wasm-rules *args:
-  bash scripts/build-wasm-rules.sh {{args}}
-
 build:
   #!/usr/bin/env bash
   # `just` runs each unshebanged line via a fresh `sh -c` with pipefail off, so
@@ -378,12 +369,6 @@ test-desktop-smoke:
 
 test-rust:
   cargo test -p futo-notes-model --test conformance
-
-# Rewrite tests/conformance/*.json from the Rust rules, for an INTENTIONAL rule
-# change. The fixture files own the case inputs; only the expectations are
-# recomputed. `just test-rust` is the staleness check. Review the diff.
-conformance-fixtures:
-  FUTO_UPDATE_CONFORMANCE=1 cargo test -p futo-notes-model --test conformance fixtures_are_current
 
 test-rust-full:
   mkdir -p dist

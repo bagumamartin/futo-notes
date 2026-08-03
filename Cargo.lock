@@ -1727,15 +1727,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "futo-notes-wasm"
-version = "0.1.0"
-dependencies = [
- "futo-notes-model",
- "serde_json",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "futures-channel"
 version = "0.3.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"

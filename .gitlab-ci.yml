@@ -441,6 +441,7 @@ test:
         pnpm run lint:platform
         pnpm run check:svelte
         pnpm run format:check
+        pnpm exec tsx tests/conformance/generate.mjs --check
         # Keep portable anti-duplication gates in the first mandatory MR job.
         # Rust-only dependency boundaries live with the Rust workspace suite.
         pnpm run check:arch-gate:portable

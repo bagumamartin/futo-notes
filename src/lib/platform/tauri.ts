@@ -6,6 +6,7 @@ export type { AppConfig, AppConfigUpdates, PersistedTab, PersistedTabs } from '.
 const adapter = createTauriAdapter();
 
 export const tauriFS = adapter.fs;
+export const invalidateNotesRootCache = adapter.invalidateNotesRoot;
 export const onFileChange = adapter.onFileChange;
 
 const appConfig = createAppConfigStore({

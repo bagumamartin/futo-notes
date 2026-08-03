@@ -12,7 +12,6 @@ apps/android/build/
 
 # Generated code
 apps/ios/Sources/Generated/
-packages/editor/src/wasm/generated/
 src/features/sync/syncContract.generated.ts
 tests/conformance/*.json
 docs/spec/GAPS.md
