@@ -53,11 +53,15 @@
 .notes-shell.desktop-layout.sidebar-collapsed .topband-chrome {
   /* No sidebar to mirror — shrink to just the gutter + toggle and blend into
      the strip so the whole band reads as one surface. */
-  width: calc(var(--macos-traffic-lights-width, 0px) + 12px + 32px + 10px + 1px);
+  width: calc(var(--macos-traffic-lights-width, 0px) + 12px + 32px + 11px);
   padding-left: calc(var(--macos-traffic-lights-width, 0px) + 12px);
-  padding-right: 10px;
+  padding-right: 11px;
   background-color: var(--color-surface, var(--color-bg));
-  border-right-color: transparent;
+  /* No seam at the right edge, and the bottom one has to cross it, so it goes
+     to 0 rather than transparent. The editor runs the full width underneath,
+     so the band's seam does too. */
+  border-right-width: 0;
+  box-shadow: inset 0 -1px 0 var(--color-border);
 }
 
 .notes-shell.desktop-layout .sidebar-toggle-btn {
