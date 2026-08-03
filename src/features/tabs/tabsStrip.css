@@ -19,6 +19,10 @@
   scrollbar-width: thin;
 }
 
+.notes-shell.desktop-layout.sidebar-collapsed .tabs-strip {
+  padding-left: 0;
+}
+
 /* Tabs sit at the bottom of the strip with rounded-top corners and a
      1px bottom margin trick that lets the active tab merge into the
      editor surface below: the active tab's background is `--color-bg`
