@@ -3,19 +3,12 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { MACOS_TRAFFIC_LIGHTS_WIDTH } from './configureWindowChrome';
 
-// Tauri's CLI merges configs with JSON Merge Patch, which replaces arrays
-// wholesale — so every overlay that touches app.windows must restate the whole
-// window object, trafficLightPosition included. The value therefore lives in
-// three files by necessity, and the gutter this module reserves is derived from
-// it by hand. Nothing but these assertions keeps the four in step.
 const CONFIGS = [
   'apps/tauri/src-tauri/tauri.conf.json',
   'apps/tauri/src-tauri/tauri.dev.conf.json',
   'apps/tauri/src-tauri/tauri.macos.conf.json',
 ];
 
-// Measured off a window screenshot at 2x: each button is 14px across with 9px
-// between them (macOS decides both; they are not ours to set).
 const BUTTON_SIZE = 14;
 const BUTTON_GAP = 9;
 

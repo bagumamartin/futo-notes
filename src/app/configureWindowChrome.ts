@@ -3,8 +3,6 @@ import { isLinux, isMac, isTauri } from '$lib/platform';
 // nav.md §Desktop shell: expose the chrome reservation as CSS custom properties
 // (consumed by desktop-shell.css / app-shell.css) so it lives in one place,
 // independent of sidebar state.
-// Matches trafficLightPosition in the Tauri window config: x=13 + three 14px
-// buttons + two 9px gaps. configureWindowChrome.test.ts holds the two together.
 export const MACOS_TRAFFIC_LIGHTS_WIDTH = '73px';
 const LINUX_TITLEBAR_HEIGHT = '36px';
 
