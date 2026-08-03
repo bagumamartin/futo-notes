@@ -27,6 +27,11 @@ interface TableEditorFieldValue {
   hasFocus: boolean;
 }
 
+interface ChangedTableScanRanges {
+  scanRanges: TableRange[];
+  touchedTableIndexes: ReadonlySet<number>;
+}
+
 type MarkdownSyntaxTree = ReturnType<typeof syntaxTree>;
 
 const setTableFocus = StateEffect.define<boolean>();
@@ -131,15 +136,17 @@ function getChangedTableScanRanges(
   tables: readonly TableRange[],
   transaction: Transaction,
   parseLimit: number,
-): TableRange[] {
+): ChangedTableScanRanges {
   const scanRanges: TableRange[] = [];
+  const touchedTableIndexes = new Set<number>();
 
   transaction.changes.iterChangedRanges((fromBefore, toBefore, fromAfter, toAfter) => {
     let scanFrom = fromAfter;
     let scanTo = toAfter;
 
-    for (const table of tables) {
+    for (const [tableIndex, table] of tables.entries()) {
       if (fromBefore > table.to || toBefore < table.from) continue;
+      touchedTableIndexes.add(tableIndex);
       const mappedTable = mapTableRange(table, transaction);
       scanFrom = Math.min(scanFrom, mappedTable.from);
       scanTo = Math.max(scanTo, mappedTable.to);
@@ -154,7 +161,10 @@ function getChangedTableScanRanges(
     if (expandedRange) scanRanges.push(expandedRange);
   });
 
-  return mergeTableScanRanges(scanRanges);
+  return {
+    scanRanges: mergeTableScanRanges(scanRanges),
+    touchedTableIndexes,
+  };
 }
 
 function replaceTablesInScanRanges(
@@ -165,7 +175,6 @@ function replaceTablesInScanRanges(
   const retainedTables = tables.filter(
     (table) =>
       table.from < table.to &&
-      table.to <= tree.length &&
       !scanRanges.some((scanRange) => rangesOverlapOrTouch(table, scanRange)),
   );
   const rescannedTables = scanTableRanges(tree, scanRanges);
@@ -178,8 +187,15 @@ function updateTablesAfterDocumentChange(
   tree: MarkdownSyntaxTree,
 ): TableRange[] {
   const mappedTables = value.tables.map((table) => mapTableRange(table, transaction));
-  const scanRanges = getChangedTableScanRanges(value.tables, transaction, tree.length);
-  return replaceTablesInScanRanges(mappedTables, tree, scanRanges);
+  const { scanRanges, touchedTableIndexes } = getChangedTableScanRanges(
+    value.tables,
+    transaction,
+    tree.length,
+  );
+  const untouchedMappedTables = mappedTables.filter(
+    (_table, tableIndex) => !touchedTableIndexes.has(tableIndex),
+  );
+  return replaceTablesInScanRanges(untouchedMappedTables, tree, scanRanges);
 }
 
 function updateTablesAfterTreeGrowth(
@@ -271,8 +287,8 @@ const tableEditorField = StateField.define<TableEditorFieldValue>({
     }
 
     if (tree.length < value.treeLength) {
-      const tables = value.tables.filter((table) => table.to <= tree.length);
-      return createTableEditorFieldValue(transaction.state, tree, tables, hasFocus);
+      // A restarted parse invalidates the discovery frontier, not known table ranges.
+      return createTableEditorFieldValue(transaction.state, tree, value.tables, hasFocus);
     }
 
     if (selectionNeedsRebuild) {

@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { ensureSyntaxTree } from '@codemirror/language';
+import { ensureSyntaxTree, syntaxTree } from '@codemirror/language';
 import { EditorState, StateEffect, type StateField } from '@codemirror/state';
 import { EditorView, type DecorationSet } from '@codemirror/view';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -149,6 +149,61 @@ describe('interactiveTableEditor', () => {
     expect(cell).not.toBeNull();
     cell!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
     expect(view.state.selection.main.anchor).toBe(table.to);
+  });
+
+  it('retains a mapped table beyond the parse frontier after an edit above it', () => {
+    const prefix = Array.from(
+      { length: 4_000 },
+      (_, index) => `paragraph ${index} has enough text`,
+    ).join('\n\n');
+    const view = setupEditor(`${prefix}\n\n${TABLE}`);
+    const previousFrom = getTableDecorations(view)[0].from;
+    const insertedText = 'prefix ';
+
+    // Restart parsing with the edit while preserving the existing table field.
+    view.dispatch({
+      changes: { from: 0, insert: insertedText },
+      effects: StateEffect.reconfigure.of([
+        createMarkdownLanguageSupport(),
+        interactiveTableEditor,
+      ]),
+    });
+
+    const tableFrom = previousFrom + insertedText.length;
+    const parseFrontier = syntaxTree(view.state).length;
+    expect(
+      parseFrontier,
+      `test setup parsed through the table (${parseFrontier}/${tableFrom})`,
+    ).toBeLessThan(tableFrom);
+    const tables = getTableDecorations(view);
+    expect(tables).toHaveLength(1);
+    expect(tables[0].from).toBe(tableFrom);
+    expect(view.state.sliceDoc(tables[0].from, tables[0].to)).toBe(TABLE);
+  });
+
+  it('drops a touched table beyond the parse frontier until it is reparsed', () => {
+    const prefix = Array.from(
+      { length: 4_000 },
+      (_, index) => `paragraph ${index} has enough text`,
+    ).join('\n\n');
+    const view = setupEditor(`${prefix}\n\n${TABLE}`);
+    const tableFrom = getTableDecorations(view)[0].from;
+    const separatorDash = tableFrom + TABLE.indexOf('---');
+
+    view.dispatch({
+      changes: { from: separatorDash, to: separatorDash + 1 },
+      effects: StateEffect.reconfigure.of([
+        createMarkdownLanguageSupport(),
+        interactiveTableEditor,
+      ]),
+    });
+
+    const parseFrontier = syntaxTree(view.state).length;
+    expect(
+      parseFrontier,
+      `test setup parsed through the table (${parseFrontier}/${tableFrom})`,
+    ).toBeLessThan(tableFrom);
+    expect(getTableDecorations(view)).toHaveLength(0);
   });
 
   it('merges and splits adjacent tables when their blank separator changes', () => {
