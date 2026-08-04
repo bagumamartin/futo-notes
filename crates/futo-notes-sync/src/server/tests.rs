@@ -145,7 +145,8 @@ async fn classic_create_sends_the_mutation_id_and_accepts_server_generated_objec
                 "change_seq": 2,
                 "blob_key": "legacy-blob"
             },
-            "collectionVersion": 2
+            "collectionVersion": 2,
+            "replayed": false
         })))
         .expect(1)
         .mount(&server)
@@ -156,6 +157,6 @@ async fn classic_create_sends_the_mutation_id_and_accepts_server_generated_objec
         .await
         .unwrap();
 
-    assert!(!result.replayed);
+    assert_eq!(result.replayed, Some(false));
     assert_eq!(result.write.object.id, "legacy-server-id");
 }

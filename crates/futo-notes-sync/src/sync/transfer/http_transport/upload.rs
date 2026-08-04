@@ -273,8 +273,8 @@ async fn normalize_create(
         .create_object(collection, mutation_id, ciphertext)
         .await
     {
-        Ok(created) if created.replayed => CandidateResult::Replayed(created.write),
-        Ok(created) => CandidateResult::Created(created.write),
+        Ok(created) if created.replayed == Some(false) => CandidateResult::Created(created.write),
+        Ok(created) => CandidateResult::Replayed(created.write),
         Err(error) if error.is(413) => CandidateResult::TooLarge,
         Err(error) => CandidateResult::Failed(error.status),
     }

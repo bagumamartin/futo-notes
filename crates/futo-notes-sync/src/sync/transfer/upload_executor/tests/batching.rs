@@ -199,6 +199,82 @@ async fn completed_stale_upload_leaves_a_newer_local_edit_dirty() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn edit_before_replay_response_still_runs_the_successor_update() {
+    let root = TempRoot::new();
+    std::fs::write(root.path().join("note.md"), "candidate content").unwrap();
+    let server = MockServer::start().await;
+    let object_id = "01890000-0000-7000-8000-00000000c003";
+    let replay_response = ResponseGate::default();
+    let response_gate = replay_response.clone();
+    Mock::given(method("POST"))
+        .and(path("/api/collections/collection/blob-objects"))
+        .and(header("mutation-id", object_id))
+        .respond_with(move |_: &Request| {
+            response_gate.block_response();
+            ResponseTemplate::new(201).set_body_json(serde_json::json!({
+                "object": {
+                    "id": object_id,
+                    "version": 1,
+                    "change_seq": 1,
+                    "blob_key": "original-blob"
+                },
+                "collectionVersion": 1,
+                "replayed": true
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("PUT"))
+        .and(path(format!(
+            "/api/collections/collection/blob-objects/{object_id}"
+        )))
+        .and(query_param("version", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "object": {
+                "id": object_id,
+                "version": 2,
+                "change_seq": 2,
+                "blob_key": "candidate-blob"
+            },
+            "collectionVersion": 2
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut state = connected();
+    state.base_url = server.uri();
+    state.pending_creates.insert(
+        "note.md".into(),
+        PendingCreate {
+            mutation_id: object_id.into(),
+            original_name: "note.md".into(),
+            hash: hash_sha256("original create"),
+            size_bytes: 15,
+        },
+    );
+    let push_future = push(&state, root.path(), &no_progress, &no_pre_write);
+    tokio::pin!(push_future);
+    tokio::select! {
+        _ = replay_response.wait_until_blocked() => {}
+        result = &mut push_future => panic!("push finished before the replay response was blocked: {result:?}"),
+    }
+    std::fs::write(root.path().join("note.md"), "newer disk edit").unwrap();
+    replay_response.release();
+
+    let (summary, settled) = push_future.await.unwrap();
+
+    assert_eq!(summary.uploaded, 1);
+    assert!(settled.pending_creates.is_empty());
+    assert_eq!(settled.object_map["note.md"].version, 2);
+    assert_eq!(
+        settled.object_map["note.md"].hash.as_deref(),
+        Some(hash_sha256("candidate content").as_str())
+    );
+    assert!(settled.object_map["note.md"].mtime_ms.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn edit_during_replay_successor_remains_dirty_for_the_next_push() {
     let root = TempRoot::new();
     std::fs::write(root.path().join("note.md"), "old content").unwrap();

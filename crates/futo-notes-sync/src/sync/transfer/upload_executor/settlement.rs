@@ -1,23 +1,13 @@
-use std::path::Path;
-
-use futo_notes_core::hash::hash_sha256;
-
 use crate::checkpoint::{ConnectedState, ObjectState};
 use crate::sync::conflict_resolution::resolve_update_conflict;
 use crate::sync::encrypted_note::object_state;
 use crate::sync::transfer::{CandidateResult, UploadCandidate, UploadTarget};
-use crate::sync::vault::read_content;
 use crate::sync::vault_fs;
 use crate::sync::{FailureKind, SyncErrorKind, SyncFailure};
 
 use super::create_identity::{apply_replayed_create, create_fresh, Upload};
+use super::{candidate_disk_state, CandidateDiskState};
 use crate::sync::push::PushContext;
-
-fn candidate_matches_disk(root: &Path, candidate: &UploadCandidate) -> bool {
-    read_content(root, &candidate.file.name)
-        .ok()
-        .is_some_and(|content| hash_sha256(&content) == candidate.hash)
-}
 
 fn settle_created_identity(
     state: &mut ConnectedState,
@@ -155,8 +145,8 @@ fn install_applied_candidate(
     let Some((target, mut entry)) = applied else {
         return;
     };
-    let newer_local_edit =
-        target == candidate.file.name && !candidate_matches_disk(context.root, candidate);
+    let newer_local_edit = target == candidate.file.name
+        && candidate_disk_state(context.root, candidate) != CandidateDiskState::Matches;
     if newer_local_edit {
         entry.mtime_ms = None;
     } else if let Some(modified) = entry.mtime_ms {
@@ -174,7 +164,12 @@ pub(in crate::sync) async fn apply_candidate(
     candidate: UploadCandidate,
     result: CandidateResult,
 ) -> Result<(), SyncErrorKind> {
-    if !candidate_matches_disk(context.root, &candidate) {
+    if let CandidateResult::Replayed(write) = result {
+        let applied = apply_replayed_create(context, &candidate, write).await?;
+        install_applied_candidate(context, &candidate, applied);
+        return Ok(());
+    }
+    if candidate_disk_state(context.root, &candidate) != CandidateDiskState::Matches {
         keep_newer_local_edit_dirty(context, &candidate, result);
         return Ok(());
     }

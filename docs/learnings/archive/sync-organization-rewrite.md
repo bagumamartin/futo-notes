@@ -32,7 +32,7 @@ acceptance gate.
   lifecycle, debounce/backoff policy, and SSE framing.
 - `sync/mod.rs` owns only the push-first cycle sequence.
 - `sync/push/` and `sync/pull/` own their respective operations.
-- `sync/conflict_resolution.rs`, `sync/collision_resolution.rs`, and
+- `sync/conflict_resolution/`, `sync/collision_resolution.rs`, and
   `sync/tombstones.rs` own the three data-preservation policies that should be
   independently discoverable during review.
 - `sync/vault.rs`, `sync/encrypted_note.rs`, `sync/object_map.rs`, and

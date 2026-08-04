@@ -164,7 +164,7 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   in flight. Blobs ≥8 MiB, unknown-size objects, and singletons use the classic
   per-blob GET in an 8-concurrent pool. Known-size transfer timeouts are 30
   seconds plus the expected bytes at 128 KiB/s; unknown-size classic downloads
-  retain the legacy 120-second timeout for old-server compatibility. Objects
+  use the same 30-second baseline. Objects
   already current in the local map are filtered before download scheduling, so
   a cursor-zero heal or pinned-cursor re-list does not redownload the vault.
   A failed batch retries twice (0.5 s / 2 s),
@@ -200,9 +200,10 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   too-large, and server-error outcomes feed the existing conflict/failure
   handling. Each completed chunk is applied and checkpointed before another
   completion is awaited. If a file changes while its older ciphertext is in
-  flight — including during a replay's second, successor request — the completed
-  write is recorded with a dirty local map entry so the newer edit uploads on
-  the next cycle instead of being marked synced. Batch success responses are
+  flight — including before a replay response or during its second, successor
+  request — replay reconciliation first ensures that the in-flight candidate
+  bytes reached the server, then records the newer disk edit as dirty for the
+  next cycle. Batch success responses are
   accepted only when each status is compatible with its request and each
   returned update object ID matches its request, preventing a reordered or
   malformed response from corrupting the map. Creates adopt the server-generated
@@ -213,21 +214,51 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   the successful object mapping is durably settled. `created`, `replayed`, and
   `updated` remain distinct through the HTTP adapter: a replay proves the mutation
   exists but does not prove that newer retry bytes landed. An unchanged replay
-  is left deliberately stale for pull hydration; newer local bytes are sent as
-  a version-guarded successor update, and a failed successor stops the
-  push-first cycle before pull can overwrite it. Restart recovery rebinds a
+  records the returned object version and blob as its guarded baseline; newer
+  local bytes are sent as a version-guarded successor update. If the successor
+  conflicts after the file changes again, the client keeps the pending identity
+  and stops before conflict resolution or pull can overwrite the newest disk
+  bytes. Conflict-resolution writes and conflict-copy creation recheck the
+  candidate hash inside the vault mutation guard; an edit made during remote
+  fetch, merge, or conflict-copy upload therefore remains dirty instead of being
+  replaced by stale merge inputs. Renamed conflict targets must also remain
+  absent under that guard, so an unrelated destination note is never
+  overwritten; if only the destination is occupied, the resolved content stays
+  at the guarded source path so the cycle settles instead of retrying the same
+  rename forever. Delete-conflict recovery likewise distinguishes a recreated
+  source from an occupied destination: a note recreated during the blob fetch
+  stays dirty, while an occupied destination preserves both notes by restoring
+  the peer winner at the original deleted path. Conflict copies created before a guarded
+  adoption abort still count as local writes so native shells reload them. A
+  local deletion during a live replay keeps the returned version so the
+  next push can issue a valid guarded delete. A local deletion during an already
+  tombstoned replay clears the pending identity because both sides have reached
+  the requested absent state. If the file remains, the spent tombstoned identity
+  is discarded and checkpointed; the normal next push mints and persists the
+  replacement immediately before dispatch, avoiding a never-sent pending ID.
+  Checkpoints written by the earlier replay implementation with synthetic
+  version `0` verify the object still exists, then delete against the conservative
+  create baseline version `1`; a peer edit therefore produces the normal `409`
+  edit-wins recovery instead of being claimed by the deletion. Restart recovery rebinds a
   pending create only to one same-basename/same-hash file, blocks ambiguous
   matches, excludes pending-create files from ordinary rename inference, and
   reconciles a locally deleted pending create through the server's retained
-  create-mutation outcome, with a legacy object-ID lookup fallback. A pending-only
+  create-mutation outcome, with a legacy object-ID lookup fallback. If neither
+  lookup can resolve the server-generated object — as on an older server or after
+  retained outcomes expire — the pending deletion remains durable and the cycle
+  stops before pull rather than resurrecting the remote note. A pending-only
   restart skips bootstrap pull so recovery and its successor update run first.
   The pending field is additive: old checkpoints load with an empty map and
   older clients ignore it. New clients remain functional with older servers:
-  a missing batch route falls back to classic, a missing `replayed` field means
-  `false`, and the server-returned object ID always wins. An older server ignores
+  a missing batch route falls back to classic, a classic-create response that
+  omits `replayed` is treated as replay-uncertain, and the server-returned object
+  ID always wins. An unchanged uncertain create keeps the server-returned
+  version; if the local file has newer bytes, they are sent as a version-guarded
+  successor update instead of being falsely marked synced. A pre-Mutation-ID server ignores
   `Mutation-Id`, so exactly-once recovery after an ambiguous classic response
-  requires the upgraded server; server-first rollout is therefore required for
-  the durable guarantee.
+  still requires the upgraded server. Released older clients omit the header;
+  an upgraded server treats those creates as independent mutations, preserving
+  each successful retry body while retaining the legacy duplicate-object risk.
   → futo-notes-sync `server/` (frozen HTTP framing),
   `sync/transfer/{upload_executor,http_transport}/`, `sync/chunking.rs`,
   `sync/transfer_retry.rs`, and `sync/push/`;
@@ -238,8 +269,21 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   `create_identity_is_checkpointed_before_a_classic_request`,
   `pending_create_restart_pushes_before_any_pull`,
   `restart_after_a_lost_create_checkpoint_replays_without_a_new_identity`,
-  `restart_replaces_a_replayed_tombstone_identity_before_pull`,
+  `restart_discards_a_replayed_tombstone_identity_before_retrying`,
+  `legacy_create_response_with_newer_local_bytes_is_followed_by_an_update`,
+  `edit_before_replay_response_still_runs_the_successor_update`,
   `edit_during_replay_successor_remains_dirty_for_the_next_push`,
+  `replay_successor_conflict_does_not_merge_over_a_newer_disk_edit`,
+  `edit_during_replay_conflict_resolution_is_not_overwritten`,
+  `deletion_before_a_live_replay_response_keeps_the_server_version`,
+  `deletion_before_a_tombstoned_replay_response_clears_the_create_identity`,
+  `deleted_legacy_replay_placeholder_fetches_the_created_object_before_delete`,
+  `deleted_legacy_replay_placeholder_does_not_claim_a_peer_edit`,
+  `recreated_note_during_delete_conflict_recovery_is_not_overwritten`,
+  `occupied_delete_conflict_rename_uses_the_original_path`,
+  `occupied_remote_rename_falls_back_to_the_source_path`,
+  `guarded_replacement_does_not_overwrite_an_existing_target`,
+  `unresolved_deleted_pending_create_stops_before_pull_on_old_or_expired_servers`,
   `rename_detection_does_not_claim_a_pending_create_file`,
   `legacy_server_fallback_accepts_server_generated_create_ids`,
   `two_new_notes_use_one_batch_upload_request`,
@@ -249,7 +293,7 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   `failed_mapped_upload_does_not_allow_pull_to_overwrite_the_dirty_path` and
   `replay_hydration_rechecks_the_local_revision_before_writing`; F-series
   `f_batch_upload_first_push`; server: futo-notes-server
-  `src/objects/batch-upload.ts`
+  `src/objects/batch-upload/`
 - **The failure signal also fires a toast, on message change.** A toast —
   prefixed **"Sync error: "** so the source is clear outside the sync UI
   ("Sync error: N change(s) couldn't reach the server …") — appears on the
@@ -846,7 +890,7 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   object — instead of recording a divergence entry that the next push pushed
   over the never-reconciled remote (F6). → futo-notes-sync `sync/mod.rs`
   (`pull::pull_with_checkpoint(state, root, 0, ...)`) +
-  `sync/pull.rs` (`preserve_unmapped_target`)
+  `sync/pull/` (`preserve_unmapped_target`)
 - **Disconnect demotes sync state to ancestry; it never just deletes it.**
   Disconnect (all three clients) replaces `.e2ee-state.json` with
   `.e2ee-ancestry.json` — filename → {objectId, last-synced content hash} —

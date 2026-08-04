@@ -1,18 +1,65 @@
 use std::collections::HashSet;
 
-use futo_notes_core::files::{classify_incoming_sync_path, IncomingSyncPath};
 use futo_notes_core::image::is_syncable_filename;
 
 use crate::checkpoint::ObjectState;
 use crate::server::Mutation;
-use crate::session::connect::collection_error;
-use crate::sync::encrypted_note::{decrypt, state_from_remote};
 use crate::sync::outcome::note_id;
-use crate::sync::vault::write_content;
-use crate::sync::vault_fs;
 use crate::sync::{FailureKind, SyncErrorKind, SyncFailure};
 
 use super::PushContext;
+
+mod conflict;
+
+use conflict::apply_delete_conflict;
+
+const LEGACY_REPLAY_CREATE_VERSION: u64 = 1;
+
+async fn hydrate_legacy_replay_entry(
+    context: &mut PushContext<'_>,
+    name: &str,
+    entry: ObjectState,
+) -> Option<ObjectState> {
+    if entry.version != 0 {
+        return Some(entry);
+    }
+    match context
+        .http
+        .object(&context.state.collection_id, &entry.object_id)
+        .await
+    {
+        Ok(object) if object.deleted => {
+            context.state.max_version = context.state.max_version.max(object.change_seq);
+            context.state.object_map.remove(name);
+            context.summary.deleted += 1;
+            context.summary.deleted_ids.push(note_id(name));
+            None
+        }
+        Ok(object) => {
+            let hydrated = ObjectState {
+                object_id: object.id,
+                version: LEGACY_REPLAY_CREATE_VERSION,
+                blob_key: object.blob_key.unwrap_or_default(),
+                hash: entry.hash,
+                mtime_ms: None,
+                size_bytes: object.size_bytes.or(entry.size_bytes),
+            };
+            context
+                .state
+                .object_map
+                .insert(name.to_owned(), hydrated.clone());
+            Some(hydrated)
+        }
+        Err(error) => {
+            context.summary.failures.push(SyncFailure {
+                filename: name.to_owned(),
+                kind: FailureKind::Delete,
+                status_code: error.status,
+            });
+            None
+        }
+    }
+}
 
 fn eligible_deletions(
     missing: Vec<(String, ObjectState)>,
@@ -34,42 +81,6 @@ fn eligible_deletions(
         .collect()
 }
 
-async fn apply_delete_conflict(
-    context: &mut PushContext<'_>,
-    name: &str,
-    entry: &ObjectState,
-) -> Result<(), SyncErrorKind> {
-    let current = context
-        .http
-        .object(&context.state.collection_id, &entry.object_id)
-        .await
-        .map_err(collection_error)?;
-    let Ok(remote) = decrypt(context.http, &context.state.vault_key, &current).await else {
-        return Ok(());
-    };
-    let target = match classify_incoming_sync_path(&remote.name) {
-        IncomingSyncPath::Accept => remote.name.clone(),
-        IncomingSyncPath::Sanitize(name) => name,
-        _ => name.to_owned(),
-    };
-    write_content(context.root, &target, &remote.content, context.pre_write)
-        .map_err(SyncErrorKind::Io)?;
-    let remote_state = state_from_remote(&remote);
-    if let Some(mtime) = remote_state.mtime_ms {
-        let _ = vault_fs::set_mtime_ms(context.root, &target, mtime);
-    }
-    context.state.object_map.remove(name);
-    context
-        .state
-        .object_map
-        .insert(target.clone(), remote_state);
-    context.summary.downloaded += 1;
-    context.summary.conflicts += 1;
-    context.summary.local_writes_applied += 1;
-    context.summary.peer_updated_ids.push(note_id(&target));
-    Ok(())
-}
-
 pub(super) async fn delete_missing_objects(
     mut context: PushContext<'_>,
     missing: Vec<(String, ObjectState)>,
@@ -78,6 +89,9 @@ pub(super) async fn delete_missing_objects(
     let deleted = eligible_deletions(missing, claimed_missing, &context);
 
     for (name, entry) in deleted {
+        let Some(entry) = hydrate_legacy_replay_entry(&mut context, &name, entry).await else {
+            continue;
+        };
         match context
             .http
             .delete_object(

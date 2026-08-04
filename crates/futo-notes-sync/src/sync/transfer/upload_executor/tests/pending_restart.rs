@@ -17,7 +17,8 @@ async fn restart_rebinds_a_uniquely_renamed_pending_create() {
                 "change_seq": 1,
                 "blob_key": "blob"
             },
-            "collectionVersion": 1
+            "collectionVersion": 1,
+            "replayed": false
         })))
         .expect(1)
         .mount(&server)

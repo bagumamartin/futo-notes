@@ -186,6 +186,67 @@ async fn pending_create_restart_pushes_before_any_pull() {
 }
 
 #[tokio::test]
+async fn unresolved_deleted_pending_create_stops_before_pull_on_old_or_expired_servers() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let root = TempRoot::new();
+    let mutation_id = "01890000-0000-7000-8000-00000000f202";
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/collections/collection/create-mutations/{mutation_id}"
+        )))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/collections/collection/objects/{mutation_id}"
+        )))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut state = connected();
+    state.base_url = server.uri();
+    state.pending_creates.insert(
+        "deleted.md".into(),
+        crate::checkpoint::PendingCreate {
+            mutation_id: mutation_id.into(),
+            original_name: "deleted.md".into(),
+            hash: hash_sha256("deleted locally"),
+            size_bytes: 15,
+        },
+    );
+
+    let failure = cycle_with_checkpoint(
+        &state,
+        root.path(),
+        &|_| {},
+        &no_pre,
+        &checkpoint::save,
+        &crate::journal::SyncRunJournal::disabled(),
+    )
+    .await
+    .expect_err("an unresolved deleted create must stop before pull");
+
+    assert!(failure.state.pending_creates.contains_key("deleted.md"));
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.url.path().to_owned())
+            .collect::<Vec<_>>(),
+        vec![
+            format!("/api/collections/collection/create-mutations/{mutation_id}"),
+            format!("/api/collections/collection/objects/{mutation_id}"),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn failed_mapped_upload_does_not_allow_pull_to_overwrite_the_dirty_path() {
     use futo_notes_core::e2ee;
     use wiremock::matchers::{method, path, query_param};

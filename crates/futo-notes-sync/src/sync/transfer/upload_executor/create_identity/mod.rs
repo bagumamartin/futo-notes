@@ -1,10 +1,10 @@
-use std::path::Path;
-
 use crate::checkpoint::{ConnectedState, PendingCreate};
+use crate::sync::outcome::note_id;
 use crate::sync::outcome::record_checkpoint_failure;
+use crate::sync::push::PushContext;
 use crate::sync::transfer::{UploadCandidate, UploadTarget};
 use crate::sync::vault::LocalFile;
-use crate::sync::{SaveCheckpoint, SyncErrorKind, SyncSummary};
+use crate::sync::SyncErrorKind;
 
 mod fresh;
 mod replay;
@@ -60,21 +60,26 @@ fn fresh_pending_create(name: &str, hash: String, size_bytes: u64) -> PendingCre
     }
 }
 
-fn replace_deleted_identity(state: &mut ConnectedState, name: &str, hash: String, size_bytes: u64) {
-    state
-        .pending_creates
-        .insert(name.into(), fresh_pending_create(name, hash, size_bytes));
+fn discard_create_identity(state: &mut ConnectedState, name: &str) {
+    state.pending_creates.remove(name);
+    state.object_map.remove(name);
+    state.oversize_skip.remove(name);
 }
 
-fn persist_replacement_and_stop(
-    root: &Path,
-    state: &ConnectedState,
-    summary: &mut SyncSummary,
-    save_checkpoint: &SaveCheckpoint,
+fn settle_deleted_replay(context: &mut PushContext<'_>, name: &str) {
+    discard_create_identity(context.state, name);
+    context.summary.deleted += 1;
+    context.summary.deleted_ids.push(note_id(name));
+}
+
+fn discard_tombstoned_create_and_stop(
+    context: &mut PushContext<'_>,
+    name: &str,
     message: &str,
 ) -> SyncErrorKind {
-    if save_checkpoint(root, state).is_err() {
-        record_checkpoint_failure(summary);
+    discard_create_identity(context.state, name);
+    if (context.save_checkpoint)(context.root, context.state).is_err() {
+        record_checkpoint_failure(context.summary);
     }
     SyncErrorKind::Http(message.into())
 }

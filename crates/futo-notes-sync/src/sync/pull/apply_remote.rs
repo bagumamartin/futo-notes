@@ -10,8 +10,9 @@ use crate::sync::collision_resolution::place_collision;
 use crate::sync::encrypted_note::{state_from_remote, RemoteNote};
 use crate::sync::object_map::mapped_name;
 use crate::sync::outcome::note_id;
-use crate::sync::vault::{content_hash, park_local, path_exists, remove_local, write_content};
-use crate::sync::vault_fs;
+use crate::sync::vault::{
+    content_hash, park_local, path_exists, remove_local, write_content_if_changed,
+};
 use crate::sync::{FailureKind, PreWrite, RenamePair, SyncFailure, SyncSummary};
 
 fn ancestry_for<'a>(
@@ -192,16 +193,16 @@ fn commit_remote_file(
             ));
         }
     }
-    if content_hash(context.root, &target).as_deref() != Some(remote_hash) {
-        write_content(context.root, &target, &remote.content, context.pre_write)?;
-        context.summary.local_writes_applied += 1;
-    } else {
-        vault_fs::sync_parent(context.root, &target)?;
-    }
     let modified = timestamp_ms(&remote.object.updated_at);
-    if modified > 0 {
-        (context.pre_write)(&target);
-        let _ = vault_fs::set_mtime_ms(context.root, &target, modified);
+    if write_content_if_changed(
+        context.root,
+        &target,
+        &remote.content,
+        remote_hash,
+        modified,
+        context.pre_write,
+    )? {
+        context.summary.local_writes_applied += 1;
     }
     context
         .state

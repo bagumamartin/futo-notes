@@ -18,8 +18,8 @@ The resulting crate first established four responsibilities, then the
 - `session/`: connection lifecycle, session ownership, cycle serialization, live scheduling,
   and SSE framing
 - `sync/mod.rs`: the push-first orchestration sequence only
-- `sync/push/` plus `sync/{pull,conflict_resolution,collision_resolution,tombstones}.rs`: named sync
-  operations and data-safety boundaries
+- `sync/push/`, `sync/pull/`, `sync/conflict_resolution/`, `sync/collision_resolution.rs`, and
+  `sync/tombstones.rs`: named sync operations and data-safety boundaries
 - `sync/{vault,encrypted_note,object_map,outcome}.rs`: shared sync-owned transformations and
   contracts
 

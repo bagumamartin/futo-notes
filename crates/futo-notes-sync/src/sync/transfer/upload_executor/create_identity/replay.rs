@@ -6,7 +6,8 @@ use crate::sync::transfer::http_transport::dispatch_one_upload;
 use crate::sync::transfer::{CandidateResult, UploadCandidate, UploadTarget};
 use crate::sync::SyncErrorKind;
 
-use super::{fatal_upload_error, persist_replacement_and_stop, replace_deleted_identity};
+use super::super::{candidate_disk_state, CandidateDiskState};
+use super::{discard_tombstoned_create_and_stop, fatal_upload_error, settle_deleted_replay};
 use crate::sync::push::PushContext;
 
 pub(in crate::sync::transfer) async fn apply_replayed_create(
@@ -24,17 +25,13 @@ pub(in crate::sync::transfer) async fn apply_replayed_create(
     context.state.oversize_skip.remove(&candidate.file.name);
 
     if write.object.deleted {
-        replace_deleted_identity(
-            context.state,
+        if candidate_disk_state(context.root, candidate) == CandidateDiskState::Missing {
+            settle_deleted_replay(context, &candidate.file.name);
+            return Ok(None);
+        }
+        return Err(discard_tombstoned_create_and_stop(
+            context,
             &candidate.file.name,
-            candidate.hash.clone(),
-            candidate.file.size,
-        );
-        return Err(persist_replacement_and_stop(
-            context.root,
-            context.state,
-            context.summary,
-            context.save_checkpoint,
             "replayed create resolved to a deleted object; retrying with a fresh identity",
         ));
     }
@@ -44,14 +41,7 @@ pub(in crate::sync::transfer) async fn apply_replayed_create(
         context.summary.uploaded += 1;
         return Ok(Some((
             candidate.file.name.clone(),
-            ObjectState {
-                object_id: write.object.id,
-                version: 0,
-                blob_key: String::new(),
-                hash: Some(pending.hash.clone()),
-                mtime_ms: None,
-                size_bytes: Some(pending.size_bytes),
-            },
+            object_state(&write, pending.hash.clone(), pending.size_bytes),
         )));
     }
 
@@ -74,17 +64,9 @@ async fn apply_local_successor(
         dispatch_one_upload(context.http, &context.state.collection_id, successor).await;
     match result {
         CandidateResult::Updated(updated) if updated.object.deleted => {
-            replace_deleted_identity(
-                context.state,
+            Err(discard_tombstoned_create_and_stop(
+                context,
                 &candidate.file.name,
-                candidate.hash.clone(),
-                candidate.file.size,
-            );
-            Err(persist_replacement_and_stop(
-                context.root,
-                context.state,
-                context.summary,
-                context.save_checkpoint,
                 "replayed create was deleted while applying the local successor",
             ))
         }
@@ -97,6 +79,13 @@ async fn apply_local_successor(
             )))
         }
         CandidateResult::Conflict(conflict) => {
+            if candidate_disk_state(context.root, candidate) != CandidateDiskState::Matches {
+                restore_pending_create(context, candidate, pending);
+                return Err(SyncErrorKind::Http(
+                    "replayed create successor conflicted after the local file changed; stopping before pull"
+                        .into(),
+                ));
+            }
             let resolved = resolve_update_conflict(
                 context,
                 &candidate.file,

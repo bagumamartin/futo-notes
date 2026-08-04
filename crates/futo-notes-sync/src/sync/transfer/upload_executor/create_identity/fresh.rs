@@ -5,10 +5,61 @@ use crate::sync::transfer::http_transport::dispatch_one_upload;
 use crate::sync::transfer::{CandidateResult, UploadCandidate, UploadTarget};
 use crate::sync::{FailureKind, SyncErrorKind, SyncFailure};
 
+use super::super::{candidate_disk_state, CandidateDiskState};
 use super::{
-    fatal_upload_error, fresh_pending_create, persist_replacement_and_stop,
-    replace_deleted_identity, Upload,
+    discard_tombstoned_create_and_stop, fatal_upload_error, fresh_pending_create,
+    settle_deleted_replay, Upload,
 };
+
+enum CreateDispatch {
+    Written {
+        write: crate::server::Write,
+        replayed: bool,
+    },
+    SettledWithoutWrite,
+}
+
+fn apply_create_dispatch(
+    context: &mut PushContext<'_>,
+    candidate: &UploadCandidate,
+    result: CandidateResult,
+) -> CreateDispatch {
+    match result {
+        CandidateResult::Created(write) => CreateDispatch::Written {
+            write,
+            replayed: false,
+        },
+        CandidateResult::Replayed(write) => CreateDispatch::Written {
+            write,
+            replayed: true,
+        },
+        CandidateResult::TooLarge => {
+            context.state.pending_creates.remove(&candidate.file.name);
+            context
+                .state
+                .oversize_skip
+                .insert(candidate.file.name.clone(), candidate.file.mtime);
+            context.summary.conflicts += 1;
+            CreateDispatch::SettledWithoutWrite
+        }
+        CandidateResult::Failed(status_code) => {
+            context.summary.failures.push(SyncFailure {
+                filename: candidate.file.name.clone(),
+                kind: FailureKind::Upload,
+                status_code,
+            });
+            CreateDispatch::SettledWithoutWrite
+        }
+        CandidateResult::Conflict(_) | CandidateResult::Updated(_) => {
+            context.summary.failures.push(SyncFailure {
+                filename: candidate.file.name.clone(),
+                kind: FailureKind::Upload,
+                status_code: None,
+            });
+            CreateDispatch::SettledWithoutWrite
+        }
+    }
+}
 
 pub(in crate::sync) async fn create_fresh(
     context: &mut PushContext<'_>,
@@ -36,51 +87,23 @@ pub(in crate::sync) async fn create_fresh(
     let candidate = upload.into_candidate(UploadTarget::Create(pending.clone()), ciphertext);
     let (candidate, result) =
         dispatch_one_upload(context.http, &context.state.collection_id, candidate).await;
-    let (write, replayed) = match result {
-        CandidateResult::Created(write) => (write, false),
-        CandidateResult::Replayed(write) => (write, true),
-        CandidateResult::TooLarge => {
-            context.state.pending_creates.remove(&candidate.file.name);
-            context
-                .state
-                .oversize_skip
-                .insert(candidate.file.name, candidate.file.mtime);
-            context.summary.conflicts += 1;
-            return Ok(None);
-        }
-        CandidateResult::Failed(status_code) => {
-            context.summary.failures.push(SyncFailure {
-                filename: candidate.file.name,
-                kind: FailureKind::Upload,
-                status_code,
-            });
-            return Ok(None);
-        }
-        CandidateResult::Conflict(_) | CandidateResult::Updated(_) => {
-            context.summary.failures.push(SyncFailure {
-                filename: candidate.file.name,
-                kind: FailureKind::Upload,
-                status_code: None,
-            });
-            return Ok(None);
-        }
+    let CreateDispatch::Written { write, replayed } =
+        apply_create_dispatch(context, &candidate, result)
+    else {
+        return Ok(None);
     };
 
     context.state.max_version = context.state.max_version.max(write.collection_version);
     context.state.oversize_skip.remove(&candidate.file.name);
 
     if replayed && write.object.deleted {
-        replace_deleted_identity(
-            context.state,
+        if candidate_disk_state(context.root, &candidate) == CandidateDiskState::Missing {
+            settle_deleted_replay(context, &candidate.file.name);
+            return Ok(None);
+        }
+        return Err(discard_tombstoned_create_and_stop(
+            context,
             &candidate.file.name,
-            candidate.hash,
-            candidate.file.size,
-        );
-        return Err(persist_replacement_and_stop(
-            context.root,
-            context.state,
-            context.summary,
-            context.save_checkpoint,
             "replayed create resolved to a deleted object; retrying with a fresh identity",
         ));
     }
@@ -93,14 +116,7 @@ pub(in crate::sync) async fn create_fresh(
 
     context.state.pending_creates.remove(&candidate.file.name);
     if replayed {
-        Ok(Some(ObjectState {
-            object_id: write.object.id,
-            version: 0,
-            blob_key: String::new(),
-            hash: Some(pending.hash),
-            mtime_ms: None,
-            size_bytes: Some(pending.size_bytes),
-        }))
+        Ok(Some(object_state(&write, pending.hash, pending.size_bytes)))
     } else {
         Ok(Some(object_state(
             &write,
@@ -129,21 +145,11 @@ async fn apply_replayed_successor(
                 candidate.file.size,
             )))
         }
-        CandidateResult::Updated(_) => {
-            replace_deleted_identity(
-                context.state,
-                &candidate.file.name,
-                candidate.hash,
-                candidate.file.size,
-            );
-            Err(persist_replacement_and_stop(
-                context.root,
-                context.state,
-                context.summary,
-                context.save_checkpoint,
-                "replayed create was deleted while applying the local successor",
-            ))
-        }
+        CandidateResult::Updated(_) => Err(discard_tombstoned_create_and_stop(
+            context,
+            &candidate.file.name,
+            "replayed create was deleted while applying the local successor",
+        )),
         CandidateResult::Failed(status_code) => {
             Err(fatal_upload_error(status_code, "replayed create successor"))
         }

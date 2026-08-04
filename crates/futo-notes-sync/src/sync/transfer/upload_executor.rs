@@ -1,11 +1,14 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use futo_notes_core::hash::hash_sha256;
+
 use crate::checkpoint::ConnectedState;
 use crate::sync::outcome::record_checkpoint_failure;
 use crate::sync::transfer::http_transport::UploadDispatcher;
 use crate::sync::transfer::{CompletedUpload, UploadTarget};
-use crate::sync::vault::LocalFile;
+use crate::sync::vault::{read_content, LocalFile};
+use crate::sync::vault_fs;
 use crate::sync::{Progress, SaveCheckpoint, SyncErrorKind, SyncProgress, SyncSummary};
 
 use crate::sync::push::local_changes::prepare_upload;
@@ -17,6 +20,27 @@ mod settlement;
 mod tests;
 
 pub(in crate::sync) use create_identity::{create_fresh, recover_pending_creates, Upload};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CandidateDiskState {
+    Matches,
+    Changed,
+    Missing,
+}
+
+fn candidate_disk_state(
+    root: &Path,
+    candidate: &crate::sync::transfer::UploadCandidate,
+) -> CandidateDiskState {
+    match vault_fs::exists(root, &candidate.file.name) {
+        Ok(false) => CandidateDiskState::Missing,
+        Ok(true) => match read_content(root, &candidate.file.name) {
+            Ok(content) if hash_sha256(&content) == candidate.hash => CandidateDiskState::Matches,
+            _ => CandidateDiskState::Changed,
+        },
+        Err(_) => CandidateDiskState::Changed,
+    }
+}
 
 fn checkpoint_progress(
     root: &Path,

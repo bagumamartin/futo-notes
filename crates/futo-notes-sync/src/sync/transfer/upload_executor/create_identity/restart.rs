@@ -4,7 +4,7 @@ use std::path::Path;
 use futo_notes_core::hash::hash_sha256;
 
 use crate::checkpoint::{ConnectedState, ObjectState, PendingCreate};
-use crate::server::Http;
+use crate::server::{Http, HttpError};
 use crate::sync::vault::{read_content, LocalFile};
 use crate::sync::{FailureKind, SyncErrorKind, SyncFailure, SyncSummary};
 
@@ -39,7 +39,7 @@ async fn recover_missing_pending_create(
     name: String,
     pending: PendingCreate,
     summary: &mut SyncSummary,
-) {
+) -> Result<(), SyncErrorKind> {
     let recovered = match http
         .create_mutation(&state.collection_id, &pending.mutation_id)
         .await
@@ -69,16 +69,29 @@ async fn recover_missing_pending_create(
                 },
             );
         }
-        Err(error) if error.is(404) => {
-            state.pending_creates.remove(&name);
-        }
         Err(error) => {
             summary.failures.push(SyncFailure {
                 filename: name,
                 kind: FailureKind::Upload,
                 status_code: error.status,
             });
+            return Err(pending_create_recovery_error(&error));
         }
+    }
+    Ok(())
+}
+
+fn pending_create_recovery_error(error: &HttpError) -> SyncErrorKind {
+    let message = error
+        .status
+        .map(|status| {
+            format!("pending create recovery unresolved (HTTP {status}); stopping before pull")
+        })
+        .unwrap_or_else(|| "pending create recovery unresolved; stopping before pull".into());
+    if error.is(401) {
+        SyncErrorKind::Auth(message)
+    } else {
+        SyncErrorKind::Http(message)
     }
 }
 
@@ -126,7 +139,7 @@ pub(in crate::sync) async fn recover_pending_creates(
             continue;
         }
 
-        recover_missing_pending_create(http, state, name, pending, summary).await;
+        recover_missing_pending_create(http, state, name, pending, summary).await?;
     }
     Ok(blocked)
 }

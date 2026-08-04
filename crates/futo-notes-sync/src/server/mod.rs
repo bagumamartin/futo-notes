@@ -118,7 +118,7 @@ pub(crate) struct Write {
 #[derive(Debug, Clone)]
 pub(crate) struct CreateWrite {
     pub write: Write,
-    pub replayed: bool,
+    pub replayed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -140,8 +140,7 @@ struct WriteBody {
     object: Object,
     #[serde(rename = "collectionVersion", deserialize_with = "number")]
     collection_version: u64,
-    #[serde(default)]
-    replayed: bool,
+    replayed: Option<bool>,
 }
 
 impl From<WriteBody> for Write {
