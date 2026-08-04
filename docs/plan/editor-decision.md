@@ -235,7 +235,7 @@ scope.
 
 ## 7. Paradigm campaign — evidence from 2026-08-03/08-04
 
-> **Status: UNKNOWNS CLOSED, PRODUCT CALL OPEN.** The July decision (§6) was
+> **Status: UNKNOWNS CLOSED — product call made 2026-08-04, see §8.** The July decision (§6) was
 > about *implementation* — native engine vs CM6 webview. This section is about
 > the *paradigm*: Justin's stated preference (2026-08-03) is rich text where
 > syntax is never visible, formatting is state, and tables/images/checkboxes are
@@ -478,6 +478,8 @@ packaging) and the still-open U5.
 
 No path is killed, so no park-verdict is written yet: **§5 asks for park
 verdicts for whichever path loses, and on this evidence neither has.**
+*(Superseded 2026-08-04: the call in §8 parks TipTap and selects never-reveal
+on the shared engine as the mobile paradigm carrier.)*
 
 ### 7.7 Hygiene closed in this pass
 
@@ -537,3 +539,209 @@ Recorded so the numbers above are not read as more than they are.
   "one Markdown list mixing task items with plain items", which is a shape other
   people may write far more often. The rate is a property of the notes, not of
   the serializer, so it does not generalize.
+
+---
+
+## 8. Paradigm verdict and build plan — never-reveal native mobile (2026-08-04)
+
+> **Status: PARADIGM SET (Justin, 2026-08-04).** Mobile gets a never-reveal
+> rich-text editor on the shared Rust engine, behaving like a normal rich-text
+> editor (Apple Notes-class), built factory-style against Apple Notes on iOS as
+> the recorded behavioral oracle — restricted to what Markdown can persist.
+> TipTap is parked on both desktop and mobile. Desktop stays CM6 per the
+> 2026-07-17 addendum. This section is the executable plan; an implementing
+> agent should be able to follow it phase by phase without further product
+> input except where a gate explicitly says "Justin".
+
+### 8.1 The call and its grounds
+
+1. **Mobile paradigm carrier = never-reveal mode on the shared Rust engine**
+   (`crates/futo-notes-editor`), rendered by the parked TextKit 2 / EditText
+   adapters. Syntax is never visible; formatting is state; checkboxes, tables,
+   images are objects. Grounds: U3 cleared the one named structural risk
+   (0 violations over 14,534 steps, three bounded fixes); the engine has no
+   serializer, no round-trip loss class, and no open-time cliff (the source IS
+   the model).
+2. **TipTap is parked — desktop and mobile embeds.** Grounds: quadratic open
+   time requiring a combined incremental-parse + incremental-block-map project
+   (U4); ~19% edited-block source churn in a files-are-truth product (U2);
+   permanent serializer/round-trip infrastructure on the highest-churn
+   subsystem; and U1's demonstration that swapping webview editors mints new
+   seam bugs (the two-year-correct embed latch). Under §1's reversibility
+   asymmetry, TipTap needed to win outright and did not. Park verdict →
+   `docs/learnings/` (Phase 0).
+3. **Design decisions are recorded, not designed.** Justin's direction: the
+   editor should "just work like a normal rich text editor — Apple Notes,
+   Google Keep." Mark inheritance, backspace semantics, shortcut conversion,
+   selection/toggle, and copy/paste behavior are captured from Apple Notes on
+   iOS as fixtures. The oracle is the spec.
+4. **Scope rule: the Markdown intersection only.** Only behavior Markdown can
+   persist is mirrored. Files remain Markdown truth; sync and desktop CM6 are
+   untouched by this paradigm.
+5. **U5 waived as a decision gate** (Justin, 2026-08-04: assume live-keyboard
+   behavior is fine). It survives as a pre-flip QA smoke check (Phase 4), where
+   only regressions block — mirroring the §6 treatment of the waived iOS
+   physical rechecks.
+6. **Desktop stays CM6.** The 2026-07-17 addendum stands. When engine work
+   resumes (Phase 2), §6's suspended two-brains guard resumes with it for the
+   *rendering* contract: markdown-spec remains the CM6↔engine render contract;
+   the new rich-text-spec corpus (Phase 1) is an engine-only input-semantics
+   contract with no CM6 consumer.
+
+### 8.2 Scope — the Markdown intersection
+
+| In scope (mirror Apple Notes) | Out of scope (Notes-only, never mirrored) |
+| --- | --- |
+| Bold, italic, strikethrough | Underline, text color, fonts, highlight |
+| Headings | Paper styles, drawings, scanned docs |
+| Bullet / numbered lists, indent/outdent | Collaboration affordances |
+| Checklists (toggle, reorder behavior) | |
+| Tables (cell edit, tab/enter navigation, add/remove row+column) | |
+| Links (edit target/text without seeing syntax) | |
+| Inline images (caret adjacency, delete) | |
+| Blockquotes, horizontal rules | |
+
+Constructs Markdown has but Apple Notes lacks (inline code, code blocks,
+wikilinks) get **house cases**: fixtures marked `house: true`, behavior chosen
+by nearest analog (e.g. code span ≈ a mark; wikilink ≈ a link object) with a
+one-line rationale in the fixture. House cases are the only place a design
+decision is made by hand, and each one is reviewable in isolation.
+
+### 8.3 The factory — record the oracle
+
+- **Oracle**: Apple Notes (`com.apple.mobilenotes`) on an iOS simulator,
+  driven via `idb`/XCUITest scripted actions. **State extraction**: select-all
+  → copy → read the rich flavors off `UIPasteboard` (attributed
+  string/HTML) → normalize into the semantic model. No private API.
+- **Semantic outcome model** (the comparison unit — never bytes):
+  `{ blocks: [{ kind, attrs, inlines: [{ text, marks[] }] }], selection }`.
+  Both sides normalize into it: the oracle from the pasteboard, our editor
+  from engine state.
+- **Corpus**: `rich-text-spec/cases/<NN-topic>/*.yaml` on main, sibling to
+  `markdown-spec/` and in its style — `actions:` (typed steps: setCaret,
+  type, backspace, select, toggleMark, copy, paste, tab, enter) +
+  `expect:` (semantic model, and where relevant the persisted Markdown).
+- **Reuse, don't rebuild**: the `factory/` judge/daemon architecture (scenario
+  runner, divergence reporting, watch loop); the comparison shape from
+  `factories/rich-text-factory/` (`codex/tiptap-lossless-spike`); the
+  on-device gesture-diff pattern from `tests/interaction-judge/`
+  (`poc/full-native-editors`).
+
+### 8.4 Phases
+
+Each phase names its deliverable, done-when, and kill/iterate rule. Phases 0–2
+need no device beyond a simulator; run them before any adapter work.
+
+**Phase 0 — logistics + extraction spike (≈1–2 days).**
+
+- 0a. Write the TipTap park verdict: `docs/learnings/tiptap-park.md`, citing
+  §7's evidence rows (same discipline as the factory parking, per §5). The
+  spike branches stay parked as-is, never rebased.
+- 0b. Port the `hostContentEcho.ts` fix to main, replacing the one-shot
+  suppression latch at `src/editor-embed/main.ts:38` (§7.7 — worth landing
+  regardless; regression test comes with it).
+- 0c. **Extraction spike (the critical path)**: prove Apple Notes can be
+  driven and read. Script 5 scenarios (type bold text via toolbar, checklist
+  toggle, backspace at a bold boundary, list enter/outdent, partial-word
+  toggle), extract the semantic model after each, run the set twice, require
+  byte-identical normalized output across runs.
+  **Kill/iterate**: if the pasteboard/AX path cannot yield deterministic
+  formatted state, fall back to hand-recorded Notes fixtures (screen-recorded
+  sessions transcribed into YAML) plus Google Keep web (Playwright) as the
+  automated leg for common cases. The architecture is unchanged either way —
+  only recording throughput drops.
+
+**Phase 1 — record the contract.** Build the corpus by running scenario
+scripts against the oracle and capturing outcomes as fixtures. Categories, in
+priority order (these ARE the §8-open design decisions, now as data):
+
+1. Typing attributes / mark inheritance — caret at start/middle/end of each
+   mark kind, at mark↔plain boundaries, after selection collapse.
+2. Backspace semantics — at a mark boundary, at the start of a
+   list/checklist/heading/quote (unwrap vs delete), on an empty formatted
+   line, across an object (image, table edge).
+3. Shortcut conversion — which typed prefixes convert (`- `, `1. `, `[] `…),
+   what the oracle does with literal `**`/`#` (record it; house-case any gap).
+4. Selection + toggle — partial word, across a mark boundary, multi-block;
+   toggle on mixed-state selections.
+5. Copy/paste — internal rich copy→paste, paste plain text, paste external
+   rich text, copy-out flavor.
+6. Lists/checklists — enter, tab/shift-tab, toggle, enter-on-empty-item.
+7. Tables — tab/enter navigation, typing in a cell, add/remove row+column,
+   backspace at cell start.
+8. Links and images — caret adjacency, editing a link, deleting an object.
+
+Done-when: corpus checked into main under `rich-text-spec/`, runner script
+green, and Justin has spot-checked ~20 representative cases (including every
+`house: true` case) — that review is the design sign-off.
+
+**Phase 2 — engine, headless.** First transition task per §6: extract the
+engine crate from `poc/full-native-editors` onto main (port/cherry-pick;
+never rebase the spike branch). Then implement against the corpus:
+
+- Typing-attributes / mark-inheritance model (F6 item b — currently absent).
+- Edit primitives whose policy layer decides mark inheritance while edits
+  remain span edits on the Markdown source (source-is-model is non-negotiable).
+- Backspace-unwrap semantics; shortcut conversions; keep the U3 never-reveal
+  caret model (display-space motion, whole-run canonicalization) as-is.
+- A Rust corpus runner in the style of the 268-fixture conformance harness.
+
+Done-when: rich-text-spec green headless; the engine's existing 373 tests and
+the 268 markdown-spec render fixtures still green.
+**Kill/iterate**: a corpus case that cannot be implemented without breaking
+source-is-model (the persisted Markdown no longer round-trips the semantic
+state) is a paradigm conflict — stop and surface it to Justin (escalation
+rule §11.5); do not resolve it by weakening either side silently.
+
+**Phase 3 — adapters + on-device judge.** Per platform (iOS TextKit 2 first,
+then Android EditText):
+
+- Never-reveal rendering as the only mode (delete the reveal path in the
+  adapter, not the engine); format-state toolbar with active-mark indication —
+  toolbar surface stays generated from `packages/editor/src/toolbar.ts` (M8),
+  extended with a mark-state channel.
+- Object editing UX with no source reveal: in-place table cell editing (the
+  grid never dissolves to pipes — this replaces E4's reveal-based editing),
+  link edit popover, image adjacency/delete per the corpus.
+- Judge leg: extend `tests/interaction-judge/` to drive our app and Apple
+  Notes side-by-side on the simulator with identical gestures, diffing
+  semantic state (iOS). Android judges against the recorded fixtures (no
+  Notes on Android); remember M21 — synthetic input lies, use the playbooks.
+
+Done-when: all judge scenarios green with zero divergence assertions, and the
+feature-parity checklist vs `docs/spec/editor.md` (toolbar exec, wikilink
+autocomplete, image paste, link follow) passes for that platform.
+
+**Phase 4 — ship gates, then flip.** Per platform, unchanged from §6 except
+where noted:
+
+1. 10k perf re-measure in never-reveal mode (widgets are always on by
+   definition): open ≤1s, typing p95 ≤2× CM6, scroll hitch ≤2% — and close
+   the open Android typing iterate (p50 65ms vs the 64ms gate; suspected
+   per-flush lineStarts recompute + span churn).
+2. Device a11y pass (VoiceOver/TalkBack) on the engine-derived reading tree —
+   blocker, not launch-day surprise.
+3. Live-keyboard QA smoke (the U5 waiver's residue): GBoard + FUTO composition
+   at object/mark boundaries, iOS dictation on a fresh note. Only regressions
+   block.
+4. Flip: native editor lands behind the debug pref; default flips per platform
+   when 1–3 are green. `docs/spec/editor.md` is updated in the same MR (M19),
+   and the mobile-editor spec lines gain platform tags distinguishing the
+   never-reveal apps from CM6 desktop.
+
+### 8.5 Standing rules for the implementing agent
+
+- The spike branches (`codex/tiptap-desktop`, `codex/tiptap-lossless-spike`,
+  `poc/full-native-editors`) are never rebased; useful pieces are ported onto
+  main as small per-concern commits. Worktree map: §7.0.
+- Editor responsiveness is CRITICAL (M5): anything per-keystroke stays
+  synchronous in the engine hot path; judging, indexing, and extraction stay
+  out of it.
+- M9 applies throughout Phase 3: rebuild FFI bindings after every
+  engine-visible change before building a shell.
+- The rich-text-spec corpus is a contract like markdown-spec: behavior changes
+  land as fixture changes first, implementation second, and the corpus runner
+  joins CI + `release:gate.needs` when it lands (M14).
+- Nothing in this plan touches sync, `hash.rs`, the updater trust boundary, or
+  desktop CM6 behavior. If a phase appears to require any of those, stop and
+  ask (§11).
