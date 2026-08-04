@@ -244,6 +244,30 @@ scope.
 > (`codex/tiptap-desktop`) and never-reveal mode on the parked Rust engine
 > (`poc/full-native-editors`). Nothing here re-litigates §6.
 
+### 7.0 Where the work lives
+
+Nothing below is pushed; every commit is local. **The two spike branches trail
+main by hundreds of commits on purpose — build them as-is, do not rebase them**
+(§5's logistics rule still applies).
+
+| Branch | Worktree | Tip | What is on it |
+| --- | --- | --- | --- |
+| `codex/tiptap-desktop` | `.worktrees/tiptap-desktop` | `f3300ad2` | The TipTap experiment plus this campaign's four commits: `fa683046` (first-edit + block-separator fixes, U1), `96526e02` (marked trailing-space tolerance, U6), `f69022ad` (per-block round-trip verification, the edit sweep, narrowed fail-closed scan, CI wiring, spec, U2), `f3300ad2` (checked-in vault + parse-growth measurement harness) |
+| `poc/full-native-editors` | `.worktrees/native-never-reveal` | `2c46ea0e` | The parked native stack, plus `2c46ea0e` — the never-reveal caret model and its properties test (U3). Engine lives in `crates/futo-notes-editor`; the spike touches `src/motion.rs`, `src/headless.rs`, `tests/never-reveal-caret.rs` |
+| `codex/tiptap-lossless-spike` | `.worktrees/tiptap-lossless-spike` | `0d15f002` | The rich-text factory oracle (`factories/rich-text-factory/`). Untouched by this campaign; referenced only by §7.7's hygiene correction |
+| `main` | repo root | `0bad7fc1` | Documentation only: this section, and `docs/learnings/markdown-serializer-round-trip.md` |
+
+The native worktree carries its own cargo `target/`; remove the worktree when the
+spike no longer needs to be re-runnable. Key artifacts by unknown:
+
+- U1/U2 → `src/features/editor/tiptap/localizedMarkdown.ts`,
+  `localizedMarkdownEditSweep.test.ts`, `src/editor-embed/hostContentEcho.ts`
+  (on `codex/tiptap-desktop`)
+- U4/U6 → `src/features/editor/tiptap/vaultMeasurement.test.ts`
+  (on `codex/tiptap-desktop`, behind `FUTO_VAULT_MEASURE=1`)
+- U3 → `crates/futo-notes-editor/tests/never-reveal-caret.rs`
+  (on `poc/full-native-editors`)
+
 Every number below is reproducible from a checked-in test:
 `localizedMarkdownEditSweep.test.ts` (corpus sweep), `vaultMeasurement.test.ts`
 (vault census + real-edit outcomes, behind `FUTO_VAULT_MEASURE=1`), and
