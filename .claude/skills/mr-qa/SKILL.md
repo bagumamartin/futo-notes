@@ -77,10 +77,22 @@ among them (they may not know it's marked one). Re-query before every pass
      do NOT use `just tauri-dev` here — its auto-started server would
      collide with `qa-server` on the same slot port).
    - `just qa-server` if the pass includes sync (it usually should).
-3. **Spawn one `app-qa` agent per MR** (they're model-pinned to Sonnet).
-   Hand it: the worktree path, the claimed device ids, the server
-   port/password, what the MR changes (diff summary → spec surfaces), and
-   that apps are pre-built. Agents for different MRs run concurrently.
+3. **Spawn one `app-qa` agent per MR.** Hand it: the worktree path, the
+   claimed device ids, the server port/password, what the MR changes (diff
+   summary → spec surfaces), and that apps are pre-built. Agents for
+   different MRs run concurrently.
+
+   `app-qa` is pinned to Sonnet on purpose — a QA leg is long, tool-heavy,
+   and shallow per step (tap a label, read the a11y tree, compare to one
+   spec line), so a bigger model buys little. Its real failure mode is M21
+   (believing `axe tap`'s success or a stale screencap), which the
+   pre-brief in the learnings below addresses and a model upgrade would
+   not. What stays on the orchestrator's model is the judgment work, where
+   being wrong propagates: mapping the diff to spec surfaces, deciding a
+   FAIL belongs to the MR rather than the isolation layer, and declaring
+   coverage impossible. Hand fixes to `fixer` (Opus-pinned) rather than
+   asking a QA leg to fix what it found — a wrong fix is the most
+   expensive thing this pipeline can emit.
 4. **Aggregate**: one verdict table per MR (stories + sync-mesh legs, with
    evidence paths), FAIL details quoting the spec, and a cross-MR isolation
    note (any collision finding is a bug in the isolation layer — report it
