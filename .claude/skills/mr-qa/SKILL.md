@@ -1,6 +1,6 @@
 ---
 name: mr-qa
-description: Parallel QA of one or more merge requests across desktop/iOS/Android, including cross-client sync. Use when the user wants MRs tested — "test MR !123", "QA these five MRs in parallel", "spin up QA for my open MRs", "test this branch on mobile" — or wants a full spec pass. Works the open MRs oldest-first and skips drafts. Creates a git worktree per MR for isolation, pre-builds, fans out one app-qa subagent per MR/platform leg concurrently, and aggregates verdicts.
+description: Parallel QA of one or more merge requests across desktop/iOS/Android, including cross-client sync. Use when the user wants MRs tested — "test MR !123", "QA these five MRs in parallel", "spin up QA for my open MRs", "test this branch on mobile" — or wants a full spec pass. Works the open MRs oldest-first and skips drafts. Creates a git worktree per MR for isolation, pre-builds, fans out one app-qa subagent per MR/platform leg concurrently, aggregates verdicts, and calls SHIP/NO SHIP on each — merging the SHIPs.
 ---
 
 # MR QA — parallel by default
@@ -97,11 +97,54 @@ among them (they may not know it's marked one). Re-query before every pass
    evidence paths), FAIL details quoting the spec, and a cross-MR isolation
    note (any collision finding is a bug in the isolation layer — report it
    loudly).
-5. **Teardown per worktree**: `just qa-release --shutdown` (also stops that
+5. **Call SHIP or NO SHIP on every MR, then land the SHIPs** — see below.
+6. **Teardown per worktree**: `just qa-release --shutdown` (also stops that
    worktree's server), `just qa-server-stop --drop`, kill the desktop app if
    launched, then `git worktree remove` unless the user wants to iterate on
    that MR. Pool devices persist unclaimed for instant reuse; `just qa-gc`
    reaps devices belonging to deleted worktrees.
+
+## SHIP / NO SHIP — and merging the SHIPs
+
+Every MR in the pass gets an explicit **SHIP** or **NO SHIP** line. A pass
+that ends in a wall of evidence and no verdict pushes the decision back
+onto the user, which is the one thing the QA pass existed to take off their
+plate. If the evidence genuinely doesn't support a call, that is itself a
+verdict — **NO SHIP (insufficient coverage)** — and it should name the leg
+that was blocked rather than hedging.
+
+**A SHIP is authorization to merge it.** Don't stop to ask; merge, then
+report what landed. Merge the SHIPs oldest-first, one at a time, re-checking
+the next MR's mergeability after each — landing an old MR is exactly what
+puts a younger one into conflict.
+
+SHIP requires all of these. Any one missing makes it NO SHIP, not a
+judgment call:
+
+- No unexplained FAIL. A FAIL is either fixed on the branch, or shown to be
+  pre-existing on main / an infra flake **with the evidence for that claim**
+  (reproduce it on main; "probably the isolation layer" is not evidence).
+- Coverage actually matched the diff. An `apps/ios` MR whose iOS leg was
+  impossible is NO SHIP (insufficient coverage), however clean the desktop
+  leg looked — see the Tailscale Mac probe below before concluding iOS was
+  impossible.
+- GitLab says it can merge: green pipeline **on the head sha**, no
+  conflicts, no unresolved discussion threads, not a draft.
+- `just check` passes in the MR's worktree if the diff touches shared code.
+
+**Ask before merging, even on a SHIP**, when the MR touches anything on
+AGENTS.md's stop-and-ask list — `keys/`, the updater trust boundary, a
+CRITICAL guard (dev bundle id, `fake-notes` root, push-first sync,
+`release:gate.needs`, the dep-guard, `hash.rs`), anything that publishes,
+or a cross-cutting protocol change (sync payload, `BRIDGE_VERSION`,
+`AppState` schema). A clean QA pass says the code behaves; it doesn't
+say the trust boundary or the wire format should move. Report those as
+**SHIP (needs your merge)** with the reason, and leave them open.
+
+For a NO SHIP, say what would flip it — a fix, a rerun on a specific
+platform, or a decision only the user can make. Hand fixable ones to
+`fixer` if the user asked for fixes; otherwise leave the finding on the MR
+as a comment so the author has it.
 
 ## Learnings from practice (added 2026-07-08, 7-MR run on a Linux host)
 
