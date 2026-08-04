@@ -1,14 +1,58 @@
 ---
 name: mr-qa
-description: Parallel QA of one or more merge requests across desktop/iOS/Android, including cross-client sync. Use when the user wants MRs tested — "test MR !123", "QA these five MRs in parallel", "spin up QA for my open MRs", "test this branch on mobile" — or wants a full spec pass. Creates a worktree per MR, pre-builds, fans out app-qa agents concurrently, and aggregates verdicts.
+description: Parallel QA of one or more merge requests across desktop/iOS/Android, including cross-client sync. Use when the user wants MRs tested — "test MR !123", "QA these five MRs in parallel", "spin up QA for my open MRs", "test this branch on mobile" — or wants a full spec pass. Works the open MRs oldest-first and skips drafts. Creates a git worktree per MR for isolation, pre-builds, fans out one app-qa subagent per MR/platform leg concurrently, and aggregates verdicts.
 ---
 
 # MR QA — parallel by default
 
-One MR = one worktree = one isolated stack (own pooled devices, own sync
-server + database). Several MRs are QA'd **concurrently**; the isolation
-model in the `/verify` skill is what makes that safe. Battle-tested
-2026-07-02: two simultaneous full-stack passes, zero cross-talk.
+One MR = one worktree = one subagent = one isolated stack (own pooled
+devices, own sync server + database). Several MRs are QA'd
+**concurrently**; the isolation model in the `/verify` skill is what makes
+that safe. Battle-tested 2026-07-02: two simultaneous full-stack passes,
+zero cross-talk.
+
+**Don't QA an MR in the main checkout, and don't give one agent two MRs.**
+Both shortcuts feel faster and both cost more than they save. Checking an
+MR branch out in the main tree strands whatever the user had in flight
+there and re-invalidates the cargo/gradle caches on every switch, so the
+"saved" worktree setup gets paid back as cold builds. And one agent
+holding two MRs will eventually attribute one MR's failure to the other —
+that has already happened here (see the `driver_session` default-app trap
+below), and a misattributed FAIL costs a re-run plus the credibility of
+the rest of the report. A worktree is `git worktree add` + `pnpm install`;
+a subagent is one tool call. Neither is worth economizing on.
+
+So prefer more, smaller subagents over one long-lived one: give each
+`app-qa` agent a single (MR × platform) leg. Its context then stays about
+one diff on one device, which is what keeps its judgment about that diff
+sharp — and a session-limit death takes out one leg instead of the pass.
+
+## Pick the MR set — oldest first, drafts skipped
+
+Work **oldest → newest** by MR iid. Old MRs have had the most time to rot:
+their branch has drifted furthest from main, they're the likeliest to need
+a conflict resolved, and their author has been waiting longest. Landing
+them in that order also shrinks the diff every younger MR must rebase
+over, so later MRs get cheaper as you go.
+
+Skip drafts. GitLab exposes the flag as `"draft": true` (the title also
+carries the `Draft:` prefix) — it's the author explicitly saying "not
+ready", and a device pass on code that's about to change is the most
+expensive kind of wasted run. Name the skipped drafts in the report so the
+user can see they were considered, not overlooked.
+
+```bash
+curl -s --header "PRIVATE-TOKEN: $GITLAB_TOKEN" \
+  "https://gitlab.futo.org/api/v4/projects/futo-notes%2Ffuto-notes/merge_requests?state=opened&order_by=created_at&sort=asc&per_page=100" \
+  | jq -r '.[] | select(.draft == false) | "\(.iid)\t\(.source_branch)\t\(.title)"'
+```
+
+Ordering governs the *sequence you start* legs in, not a serialization —
+once launched they still run concurrently, and the oldest MR simply gets
+first claim on devices and build slots. If the user names specific MRs,
+honor their list, but still start oldest-first and still flag any draft
+among them (they may not know it's marked one). Re-query before every pass
+— the open set drifts mid-session (see the learnings below).
 
 ## Per MR (run these pipelines concurrently across MRs)
 
@@ -50,11 +94,24 @@ model in the `/verify` skill is what makes that safe. Battle-tested
 ## Learnings from practice (added 2026-07-08, 7-MR run on a Linux host)
 
 - **Check host capability before choosing a topology.** The pool/topology
-  assume an M-series Mac. On a **Linux host there is no Xcode → iOS QA is
-  impossible** (`xcrun` absent). First probe: `xcrun` (iOS), `adb devices` +
+  assume an M-series Mac. On a **Linux host there is no local Xcode**
+  (`xcrun` absent). First probe: `xcrun` (iOS), `adb devices` +
   `just qa-status` (Android pool), desktop (always available on Linux). Map
   each MR to the platforms its diff actually needs and state impossible
   coverage **explicitly per-MR** in the report — don't silently drop it.
+
+- **From Linux, try the Mac over Tailscale before writing iOS off.** Justin's
+  Mac is often reachable as `justins-macbook-pro` (`ssh justin@100.101.132.29`)
+  — probe it with a cheap `ssh -o ConnectTimeout=5 … 'xcrun -f xcodebuild'`
+  rather than assuming either way; it's a laptop, so it's sometimes asleep or
+  off-net. When it answers, iOS compile checks and `just test-ios-native` are
+  back on the table, which is worth a lot on an MR touching `apps/ios` or the
+  FFI. Treat that checkout as someone else's desk: `git status` first, do the
+  work in a throwaway `git worktree add /tmp/mr-<iid>-verify <branch>`, and
+  `git worktree remove` after — never switch its working tree. Simulator QA
+  over SSH is more limited than sitting at the machine (no GUI Simulator
+  window), so scope the remote leg to builds, unit tests, and `simctl`-driven
+  checks, and say in the report which iOS coverage was remote vs. absent.
 
 - **Idle ≠ progress — never passively wait on `idle_notification`s.** app-qa
   agents emit `idle_notification {reason: available}` BOTH while parked on a
