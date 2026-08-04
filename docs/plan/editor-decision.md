@@ -250,6 +250,17 @@ Nothing below is pushed; every commit is local. **The two spike branches trail
 main by hundreds of commits on purpose — build them as-is, do not rebase them**
 (§5's logistics rule still applies).
 
+**Portability: the `paradigm-campaign` anchor branch** makes the
+whole campaign one fetchable ref. Its tree is identical to main; its only
+purpose is that its four parents are main and the three spike tips below, so
+pushing/fetching that single branch transports every commit of all four
+histories. Never build or merge the anchor itself — after fetching it,
+materialize the real branches from its parents
+(`git branch codex/tiptap-desktop paradigm-campaign^2`, etc.; the parent
+order is recorded in the anchor's commit message). When a spike tip moves,
+recreate the anchor the same way (`git commit-tree` with updated parents) —
+it is a snapshot, not a tracking ref.
+
 | Branch | Worktree | Tip | What is on it |
 | --- | --- | --- | --- |
 | `codex/tiptap-desktop` | `.worktrees/tiptap-desktop` | `f3300ad2` | The TipTap experiment plus this campaign's four commits: `fa683046` (first-edit + block-separator fixes, U1), `96526e02` (marked trailing-space tolerance, U6), `f69022ad` (per-block round-trip verification, the edit sweep, narrowed fail-closed scan, CI wiring, spec, U2), `f3300ad2` (checked-in vault + parse-growth measurement harness) |
