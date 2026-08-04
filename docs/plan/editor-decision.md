@@ -255,7 +255,7 @@ main by hundreds of commits on purpose — build them as-is, do not rebase them*
 | `codex/tiptap-desktop` | `.worktrees/tiptap-desktop` | `f3300ad2` | The TipTap experiment plus this campaign's four commits: `fa683046` (first-edit + block-separator fixes, U1), `96526e02` (marked trailing-space tolerance, U6), `f69022ad` (per-block round-trip verification, the edit sweep, narrowed fail-closed scan, CI wiring, spec, U2), `f3300ad2` (checked-in vault + parse-growth measurement harness) |
 | `poc/full-native-editors` | `.worktrees/native-never-reveal` | `2c46ea0e` | The parked native stack, plus `2c46ea0e` — the never-reveal caret model and its properties test (U3). Engine lives in `crates/futo-notes-editor`; the spike touches `src/motion.rs`, `src/headless.rs`, `tests/never-reveal-caret.rs` |
 | `codex/tiptap-lossless-spike` | `.worktrees/tiptap-lossless-spike` | `0d15f002` | The rich-text factory oracle (`factories/rich-text-factory/`). Untouched by this campaign; referenced only by §7.7's hygiene correction |
-| `main` | repo root | `0bad7fc1` | Documentation only: this section, and `docs/learnings/markdown-serializer-round-trip.md` |
+| `main` | repo root | — | Documentation only: this section, and `docs/learnings/markdown-serializer-round-trip.md` |
 
 The native worktree carries its own cargo `target/`; remove the worktree when the
 spike no longer needs to be re-runnable. Key artifacts by unknown:
