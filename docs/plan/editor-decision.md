@@ -349,6 +349,26 @@ constant-factor miss, it is super-linear growth in the initial marked parse**,
 which is 98–100% of open time at scale. F4's "~92% initial marked parse" is
 confirmed and sharpened.
 
+Isolating marked's lexer from everything the adapter does after it shows the cost
+is **quadratic in the number of blank-line-separated blocks, and independent of
+inline syntax** — but that list-heavy documents escape it almost entirely. Each
+row doubles the line count, so ~2× is linear and ~4× is the quadratic signature:
+
+| Content shape | 1k → 2k | 2k → 4k | 4k → 8k | 8k lines vs bullets |
+| --- | --- | --- | --- | --- |
+| Plain prose (no inline syntax) | 3.9× | 3.9× | 4.6× | 135× slower |
+| `**bold**` on every line | 5.3× | 4.6× | 3.3× | 258× slower |
+| A link on every line | 3.6× | 4.1× | 4.1× | 231× slower |
+| Bullet list | 3.0× | 1.6× | 2.5× | — |
+
+So the pathology is marked's paragraph/blank-line path, not its inline lexer, and
+a long checklist opens fine while a long prose document does not. That fits the
+vault distribution (median 9 lines; the one note over budget is a 13.9k-line
+transcript). Absolute milliseconds move by 2–3× between runs depending on what
+else shares the process, so treat the ratios as the finding and the absolutes as
+indicative. Reproduce with `FUTO_VAULT_MEASURE=1 pnpm exec vitest run
+src/features/editor/tiptap/vaultMeasurement.test.ts`.
+
 The vault distribution is the mitigating half: p50 open 0.2 ms, p95 1.8 ms,
 p99 6.3 ms, and **exactly one note of 2,608 exceeds 1 s**. So the gate fails on
 a note the user actually has, but only one.
@@ -446,7 +466,50 @@ verdicts for whichever path loses, and on this evidence neither has.**
   so a blocked note can be diagnosed and counted instead of only observed to be
   unhappy.
 
-Still open: committing the rich-text-factory scenario source (the 107-scenario
-run remains irreproducible), and U7's cross-parser serializer conformance
-fixtures — which only need building if TipTap ships anywhere while CM6 or the
-Rust engine live elsewhere.
+**The rich-text-factory scenario source needs no commit** — the handoff's hygiene
+item rested on a wrong premise. `factories/rich-text-factory/judge/run.ts:69`
+derives its cases from the committed markdown-spec corpus via `loadSpecCases`,
+filtered to static cases; the corpus holds **259** such cases, not 107. What was
+never recorded is the `--max`/`--only` slice that particular run used, so the fix
+is recording the flags, not committing a corpus.
+
+**One fix here is worth porting to `main` regardless of the paradigm decision.**
+`src/editor-embed/main.ts:38` on main still carries the same one-shot
+"suppress the next change event" latch that caused §7.1's lost first edit. It is
+harmless with CM6, which replays a host content push synchronously and consumes
+the latch in the same task — but it is a latch whose correctness depends on an
+editor implementation detail, and the value-comparison replacement
+(`hostContentEcho.ts`) is strictly safer at the same cost.
+
+Still open: U7's cross-parser serializer conformance fixtures — which only need
+building if TipTap ships anywhere while CM6 or the Rust engine live elsewhere.
+
+### 7.8 Limits of this evidence
+
+Recorded so the numbers above are not read as more than they are.
+
+- **U3 tested caret motion, not typing.** The properties proven are atomicity,
+  progress, and reversibility under Left/Right. The handoff's torture list also
+  named typing at `**bold**` edges, backspace across invisible markers, and
+  tap-to-caret; none of those was directly exercised, and F6's item (b) —
+  mark inheritance / typing attributes without a mark tree — was **not
+  implemented at all**. "Never-reveal is coherent" is a claim about where the
+  caret can be, not yet about what typing there does.
+- **The round-trip verification's typing cost is unmeasured.** Every edited block
+  now costs one extra parse of that block per serialization. Editor
+  responsiveness is a CRITICAL constraint (AGENTS.md M5), so this needs a
+  keystroke-latency measurement before it could ship, not just a correctness
+  argument.
+- **The corpus sweep's byte check skipped 6 of 268 cases.** Reference definitions
+  are re-emitted as orphans once their owning block is dropped, which breaks the
+  span derivation, so those cases got no byte check rather than a wrong one. The
+  meaning check still ran on all of them.
+- **The 18.94% churn figure is one edit shape.** A 3-character insert at each
+  block's FIRST text offset — the most churn-prone position, since it perturbs
+  list markers and table padding. Deletions, formatting toggles, and mid-block
+  typing were not measured. Treat it as directional evidence that churn is
+  common, not as the churn rate.
+- **`exact-only` = 5 is one person's vault.** Four of those five notes are
+  "one Markdown list mixing task items with plain items", which is a shape other
+  people may write far more often. The rate is a property of the notes, not of
+  the serializer, so it does not generalize.
