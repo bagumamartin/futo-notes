@@ -40,34 +40,14 @@ async fn recover_missing_pending_create(
     pending: PendingCreate,
     summary: &mut SyncSummary,
 ) -> Result<(), SyncErrorKind> {
-    let recovered = match http
+    let object = match http
         .create_mutation(&state.collection_id, &pending.mutation_id)
         .await
     {
-        Ok(created) => Ok(created.write.object),
+        Ok(created) => created.write.object,
         Err(error) if error.is(404) => {
-            http.object(&state.collection_id, &pending.mutation_id)
-                .await
-        }
-        Err(error) => Err(error),
-    };
-    match recovered {
-        Ok(object) if object.deleted => {
             state.pending_creates.remove(&name);
-        }
-        Ok(object) => {
-            state.pending_creates.remove(&name);
-            state.object_map.insert(
-                name,
-                ObjectState {
-                    object_id: object.id,
-                    version: 1,
-                    blob_key: object.blob_key.unwrap_or_default(),
-                    hash: Some(pending.hash),
-                    mtime_ms: None,
-                    size_bytes: Some(pending.size_bytes),
-                },
-            );
+            return Ok(());
         }
         Err(error) => {
             summary.failures.push(SyncFailure {
@@ -77,6 +57,20 @@ async fn recover_missing_pending_create(
             });
             return Err(pending_create_recovery_error(&error));
         }
+    };
+    state.pending_creates.remove(&name);
+    if !object.deleted {
+        state.object_map.insert(
+            name,
+            ObjectState {
+                object_id: object.id,
+                version: 1,
+                blob_key: object.blob_key.unwrap_or_default(),
+                hash: Some(pending.hash),
+                mtime_ms: None,
+                size_bytes: Some(pending.size_bytes),
+            },
+        );
     }
     Ok(())
 }

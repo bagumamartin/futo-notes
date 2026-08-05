@@ -81,14 +81,8 @@ async fn restart_does_not_guess_between_ambiguous_pending_rename_matches() {
     assert!(next.object_map.is_empty());
 }
 
-/// A pending create whose request never reached the server, for a note the user
-/// then deleted, has nothing left to recover: no local bytes, no server object.
-/// Dropping it is the only outcome that lets sync continue — returning an error
-/// leaves the entry in the checkpoint, and because the cycle stops before the
-/// pull whenever the push fails, every later sync fails identically and no peer
-/// data is ever delivered again.
 #[tokio::test]
-async fn restart_drops_an_unrecoverable_pending_create_instead_of_wedging_sync() {
+async fn restart_drops_pending_create_the_server_never_committed() {
     let root = TempRoot::new();
     let mutation_id = "01890000-0000-7000-8000-00000000e007";
     let server = MockServer::start().await;
@@ -97,6 +91,7 @@ async fn restart_drops_an_unrecoverable_pending_create_instead_of_wedging_sync()
             "/api/collections/collection/create-mutations/{mutation_id}"
         )))
         .respond_with(ResponseTemplate::new(404))
+        .expect(1)
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -104,6 +99,7 @@ async fn restart_drops_an_unrecoverable_pending_create_instead_of_wedging_sync()
             "/api/collections/collection/objects/{mutation_id}"
         )))
         .respond_with(ResponseTemplate::new(404))
+        .expect(0)
         .mount(&server)
         .await;
     let mut state = connected();
@@ -120,16 +116,14 @@ async fn restart_drops_an_unrecoverable_pending_create_instead_of_wedging_sync()
 
     let (_, settled) = push(&state, root.path(), &no_progress, &no_pre_write)
         .await
-        .expect("an unrecoverable pending create must not fail the push");
+        .expect("a never-committed create must not fail the push");
 
     assert!(settled.pending_creates.is_empty());
     assert!(settled.object_map.is_empty());
 
-    // The wedge is that the entry survives to poison every later cycle, so the
-    // settled checkpoint must also push clean.
     let (_, again) = push(&settled, root.path(), &no_progress, &no_pre_write)
         .await
-        .expect("the next sync must not inherit the unrecoverable pending create");
+        .expect("the next sync must not inherit the pending create");
     assert!(again.pending_creates.is_empty());
 }
 

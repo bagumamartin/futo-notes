@@ -186,7 +186,7 @@ async fn pending_create_restart_pushes_before_any_pull() {
 }
 
 #[tokio::test]
-async fn unresolved_deleted_pending_create_stops_before_pull_on_old_or_expired_servers() {
+async fn never_committed_pending_create_is_cleared_before_pull() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -206,7 +206,76 @@ async fn unresolved_deleted_pending_create_stops_before_pull_on_old_or_expired_s
             "/api/collections/collection/objects/{mutation_id}"
         )))
         .respond_with(ResponseTemplate::new(404))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/collections/collection/objects"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "objects": []
+        })))
         .expect(1)
+        .mount(&server)
+        .await;
+    let mut state = connected();
+    state.base_url = server.uri();
+    state.pending_creates.insert(
+        "deleted.md".into(),
+        crate::checkpoint::PendingCreate {
+            mutation_id: mutation_id.into(),
+            original_name: "deleted.md".into(),
+            hash: hash_sha256("deleted locally"),
+            size_bytes: 15,
+        },
+    );
+
+    let Ok((_, settled)) = cycle_with_checkpoint(
+        &state,
+        root.path(),
+        &|_| {},
+        &no_pre,
+        &checkpoint::save,
+        &crate::journal::SyncRunJournal::disabled(),
+    )
+    .await
+    else {
+        panic!("the durable lookup proves the create never committed");
+    };
+
+    assert!(settled.pending_creates.is_empty());
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.url.path().to_owned())
+            .collect::<Vec<_>>(),
+        vec![
+            format!("/api/collections/collection/create-mutations/{mutation_id}"),
+            "/api/collections/collection/objects".to_owned(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn in_progress_pending_create_stops_before_pull_and_remains_pending() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let root = TempRoot::new();
+    let mutation_id = "01890000-0000-7000-8000-00000000f203";
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!(
+            "/api/collections/collection/create-mutations/{mutation_id}"
+        )))
+        .respond_with(ResponseTemplate::new(409))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/api/collections/collection/objects"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(0)
         .mount(&server)
         .await;
     let mut state = connected();
@@ -230,20 +299,9 @@ async fn unresolved_deleted_pending_create_stops_before_pull_on_old_or_expired_s
         &crate::journal::SyncRunJournal::disabled(),
     )
     .await
-    .expect_err("an unresolved deleted create must stop before pull");
+    .expect_err("an in-progress create must stop before pull");
 
     assert!(failure.state.pending_creates.contains_key("deleted.md"));
-    let requests = server.received_requests().await.unwrap();
-    assert_eq!(
-        requests
-            .iter()
-            .map(|request| request.url.path().to_owned())
-            .collect::<Vec<_>>(),
-        vec![
-            format!("/api/collections/collection/create-mutations/{mutation_id}"),
-            format!("/api/collections/collection/objects/{mutation_id}"),
-        ]
-    );
 }
 
 #[tokio::test]

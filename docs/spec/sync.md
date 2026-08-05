@@ -242,14 +242,16 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   edit-wins recovery instead of being claimed by the deletion. Restart recovery rebinds a
   pending create only to one same-basename/same-hash file, blocks ambiguous
   matches, excludes pending-create files from ordinary rename inference, and
-  reconciles a locally deleted pending create through the server's retained
-  create-mutation outcome, with a legacy object-ID lookup fallback. If neither
-  lookup can resolve the server-generated object — as on an older server or after
-  retained outcomes expire — the pending deletion remains durable and the cycle
-  stops before pull rather than resurrecting the remote note. A pending-only
+  reconciles a locally deleted pending create through the server's durable
+  create-mutation outcome. A found outcome adopts the server object; `409`
+  means the original create is still staging, so the client retains its pending
+  state and stops before pull; `404` proves the create never committed, so the
+  client discards the pending entry and continues syncing. The server providing
+  durable successful-create outcomes must be deployed before this client. A pending-only
   restart skips bootstrap pull so recovery and its successor update run first.
   The pending field is additive: old checkpoints load with an empty map and
-  older clients ignore it. New clients remain functional with older servers:
+  older clients ignore it. Apart from durable pending-create recovery, new clients
+  remain functional with older servers:
   a missing batch route falls back to classic, a classic-create response that
   omits `replayed` is treated as replay-uncertain, and the server-returned object
   ID always wins. An unchanged uncertain create keeps the server-returned
@@ -283,7 +285,9 @@ serialization boundaries are fixed by [desktop-rust.md](desktop-rust.md).
   `occupied_delete_conflict_rename_uses_the_original_path`,
   `occupied_remote_rename_falls_back_to_the_source_path`,
   `guarded_replacement_does_not_overwrite_an_existing_target`,
-  `unresolved_deleted_pending_create_stops_before_pull_on_old_or_expired_servers`,
+  `never_committed_pending_create_is_cleared_before_pull`,
+  `in_progress_pending_create_stops_before_pull_and_remains_pending`,
+  `restart_drops_pending_create_the_server_never_committed`,
   `rename_detection_does_not_claim_a_pending_create_file`,
   `legacy_server_fallback_accepts_server_generated_create_ids`,
   `two_new_notes_use_one_batch_upload_request`,
