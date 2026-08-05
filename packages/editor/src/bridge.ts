@@ -178,6 +178,12 @@ export interface PickImageMessage {
 export interface CursorContextMessage {
   type: 'cursorContext';
   onListLine: boolean;
+  /** Semantic inline marks active at the selection/caret, when the editor exposes them. */
+  activeFormats?: {
+    bold: boolean;
+    italic: boolean;
+    strikethrough: boolean;
+  };
 }
 
 /**

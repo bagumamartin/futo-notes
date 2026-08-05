@@ -430,8 +430,16 @@ final class EditorHost: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
             }
         case .cursorContext:
             // Deduped by the embed — drives Indent/Outdent visibility in the
-            // native toolbar.
+            // native toolbar and selected styling for semantic inline marks.
             toolbarState.onListLine = (body["onListLine"] as? Bool) ?? false
+            if let formats = body["activeFormats"] as? [String: Any] {
+                toolbarState.activeFormats = Set(
+                    ["bold", "italic", "strikethrough"].filter {
+                        (formats[$0] as? Bool) == true
+                    })
+            } else {
+                toolbarState.activeFormats = []
+            }
         case .openNote:
             // User tapped a RESOLVED wikilink — the bound note view navigates.
             if let id = body["id"] as? String {

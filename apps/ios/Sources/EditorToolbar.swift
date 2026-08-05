@@ -22,6 +22,8 @@ enum ToolbarMetrics {
 final class EditorToolbarState: ObservableObject {
     /// Cursor is on a list line — shows the Indent/Outdent items.
     @Published var onListLine = false
+    /// Semantic inline marks active at the current selection/caret.
+    @Published var activeFormats: Set<String> = []
 }
 
 /// Native SwiftUI rendering of the shared toolbar manifest
@@ -210,17 +212,22 @@ struct EditorToolbarView: View {
     }
 
     private func button(for item: ToolbarItemSpec, foreground: Color = .primary) -> some View {
-        Button {
+        let isActive = state.activeFormats.contains(item.id)
+        return Button {
             perform(item)
         } label: {
             Image(systemName: item.sfSymbol)
                 .font(.system(size: 17, weight: .medium))
                 .foregroundStyle(foreground)
                 .frame(width: 44, height: ToolbarMetrics.buttonHeight)
+                .background(
+                    isActive ? Color.primary.opacity(0.12) : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 8))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(item.label)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 }
 

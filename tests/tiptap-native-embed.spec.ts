@@ -69,6 +69,59 @@ test.describe('TipTap native editor bridge', () => {
     'The native TipTap bundle is opt-in during the staged rollout',
   );
 
+  test('native text input advertises iOS smart punctuation traits', async ({ page }) => {
+    await openEmbeddedTiptap(page);
+
+    const attributes = await page.getByTestId('tiptap-editor').evaluate((element) => ({
+      autocorrect: element.getAttribute('autocorrect'),
+      autocapitalize: element.getAttribute('autocapitalize'),
+      enterkeyhint: element.getAttribute('enterkeyhint'),
+    }));
+
+    expect(attributes).toEqual({
+      autocorrect: 'on',
+      autocapitalize: 'sentences',
+      enterkeyhint: 'return',
+    });
+  });
+
+  test('native cursor context reports active inline formatting', async ({ page }) => {
+    await page.addInitScript(() => {
+      const testWindow = window as unknown as EmbeddedTiptapWindow;
+      testWindow.__nativeMessages = [];
+      testWindow.futoBridge = {
+        postMessage(json: string) {
+          testWindow.__nativeMessages?.push(JSON.parse(json) as Record<string, unknown>);
+        },
+      };
+    });
+    await openEmbeddedTiptap(page);
+    await page.evaluate(() => {
+      const api = (window as unknown as EmbeddedTiptapWindow).FutoEditor;
+      api.setNoteId('mobile active marks');
+      api.setContent('**Bold** *italic* ~~strike~~ plain\n');
+      api.setNativeToolbar(true);
+    });
+
+    await placeCaret(page, 'Bold', 2);
+
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const messages = (window as unknown as EmbeddedTiptapWindow).__nativeMessages ?? [];
+          return messages.findLast((message) => message.type === 'cursorContext') ?? null;
+        }),
+      )
+      .toMatchObject({
+        type: 'cursorContext',
+        activeFormats: {
+          bold: true,
+          italic: false,
+          strikethrough: false,
+        },
+      });
+  });
+
   test('native toolbar commands stay semantic and never reveal Markdown syntax', async ({
     page,
   }) => {

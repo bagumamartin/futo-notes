@@ -29,7 +29,14 @@
     content?: string;
     onchange?: (content: string) => void;
     onfocuschange?: (focused: boolean) => void;
-    oncursorcontext?: (ctx: { onListLine: boolean }) => void;
+    oncursorcontext?: (ctx: {
+      onListLine: boolean;
+      activeFormats: {
+        bold: boolean;
+        italic: boolean;
+        strikethrough: boolean;
+      };
+    }) => void;
     scrollParent?: HTMLElement | null;
     nativeShell?: boolean;
     recoveryId?: string;
@@ -87,9 +94,16 @@
     return false;
   }
 
-  function publishCursorContext(current: Editor): void {
-    editorRevision += 1;
-    oncursorcontext?.({ onListLine: cursorIsOnList(current) });
+  function publishCursorContext(current: Editor, refreshLocalToolbar = true): void {
+    if (refreshLocalToolbar) editorRevision += 1;
+    oncursorcontext?.({
+      onListLine: cursorIsOnList(current),
+      activeFormats: {
+        bold: current.isActive('bold'),
+        italic: current.isActive('italic'),
+        strikethrough: current.isActive('strike'),
+      },
+    });
   }
 
   function isActive(name: string): boolean {
@@ -308,7 +322,10 @@
         attributes: {
           class: 'tiptap',
           'data-testid': 'tiptap-editor',
+          autocorrect: 'on',
+          autocapitalize: 'sentences',
           spellcheck: 'true',
+          enterkeyhint: 'return',
         },
         handleClick: (_view, _position, event) => handleLinkClick(event),
         handlePaste: (_view, event): boolean => {
@@ -475,7 +492,9 @@
 
   export function exec(commandId: string): void {
     const current = editor;
-    if (current) runTiptapToolbarCommand(current, commandId, openLinkEditor);
+    if (!current) return;
+    runTiptapToolbarCommand(current, commandId, openLinkEditor);
+    publishCursorContext(current, false);
   }
 
   export function insertImage(filename: string): void {

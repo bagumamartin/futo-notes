@@ -26,7 +26,11 @@ describe('futoBridge contract', () => {
       { type: 'openUrl', url: 'https://futo.org' },
       { type: 'pickImage', source: 'camera' },
       { type: 'pickImage', source: 'library' },
-      { type: 'cursorContext', onListLine: true },
+      {
+        type: 'cursorContext',
+        onListLine: true,
+        activeFormats: { bold: true, italic: false, strikethrough: false },
+      },
       { type: 'saveImageData', data: 'aGk=', ext: 'png' },
       { type: 'pasteClipboardImage' },
     ];

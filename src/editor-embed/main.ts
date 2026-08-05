@@ -13,7 +13,12 @@
 import { mount } from 'svelte';
 import '../styles/app.css';
 import EmbedToolbar from './EmbedToolbar.svelte';
-import { BRIDGE_VERSION, postToHost, type FutoEditorApi } from '@futo-notes/editor';
+import {
+  BRIDGE_VERSION,
+  postToHost,
+  type CursorContextMessage,
+  type FutoEditorApi,
+} from '@futo-notes/editor';
 import { getAllNotes } from '../features/notes/notes.svelte';
 import { resolveWikilink } from '$shared/note/wikilinks';
 import { hasNativeHost, pickImageInBrowser } from './hostBridge';
@@ -51,7 +56,7 @@ let toolbar: EmbeddedToolbarHandle | null = null;
 
 let nativeToolbar = false;
 
-let lastPostedOnListLine: boolean | null = null;
+let lastPostedCursorContext = '';
 
 const editor = mount(EmbeddedEditor, {
   target,
@@ -67,12 +72,13 @@ const editor = mount(EmbeddedEditor, {
       if (!nativeToolbar) toolbar?.setFocused(focused);
       post({ type: 'focus', focused });
     },
-    oncursorcontext: (ctx: { onListLine: boolean }) => {
+    oncursorcontext: (ctx: Omit<CursorContextMessage, 'type'>) => {
       if (!nativeToolbar) toolbar?.setCursorContext(ctx.onListLine);
-      if (ctx.onListLine !== lastPostedOnListLine) {
-        lastPostedOnListLine = ctx.onListLine;
-        post({ type: 'cursorContext', onListLine: ctx.onListLine });
-      }
+      const message: CursorContextMessage = { type: 'cursorContext', ...ctx };
+      const serialized = JSON.stringify(message);
+      if (serialized === lastPostedCursorContext) return;
+      lastPostedCursorContext = serialized;
+      post(message);
     },
     onopenlink: (title: string, _event: MouseEvent) => {
       const resolved = resolveWikilink(

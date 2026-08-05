@@ -112,6 +112,15 @@ below.
   an iOS simulator and Android emulator 2026-07-16. →
   `tiptap/toolbar.ts`, `editor-embed/createFutoEditorApi.ts`,
   `EditorWebView.swift`, `EditorWebView.kt`, `tiptap-native-embed.spec.ts`
+- The iOS TipTap editor opts into system autocorrection, sentence
+  capitalization, and the Return-key input hint, so the standard software
+  keyboard double-Space gesture inserts a period followed by a space. Bold,
+  Italic, and Strikethrough buttons in the native keyboard toolbar show a
+  rounded darker background whenever that semantic mark is active at the
+  selection or caret; moving to plain text clears the highlight. Verified with
+  real software-key taps on the iOS simulator 2026-08-05. →
+  `TiptapMarkdownEditor.svelte`, `editor-embed/main.ts`,
+  `EditorToolbar.swift`, `tiptap-native-embed.spec.ts`
 - The manual large-note release harness measures initial opening, a tail
   keystroke, 64 KB Markdown paste, undo, and save at 1/5/10 MB while asserting
   unchanged source stays exact. After single-pass parsing, Chromium measurements
