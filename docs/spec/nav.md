@@ -95,18 +95,12 @@ navigation below. Desktop multi-tab lives in [tabs.md](tabs.md).
   leading gutter (`--macos-traffic-lights-width`) for them in one place,
   independent of sidebar state — so collapsing the sidebar never exposes or
   crowds the buttons. → configureWindowChrome.ts, desktop-shell.css
-- On macOS the traffic lights are centred on the sidebar toggle's glyph and sit
-  the same distance (13px) from the window's left and top edges;
-  `--macos-traffic-lights-width` is the gutter that ends where they do, derived
-  from `trafficLightPosition.x` plus three buttons and two gaps, so moving one
-  moves the other. `trafficLightPosition` must be restated in every window
-  config that declares `app.windows` — Tauri merges configs with JSON Merge
-  Patch, which replaces arrays wholesale. → tauri.conf.json,
-  configureWindowChrome.ts, configureWindowChrome.test.ts
+- On macOS the traffic lights sit on the sidebar toggle's centre line, with even
+  spacing above them and to their left. → tauri.conf.json,
+  configureWindowChrome.ts
 - With the sidebar collapsed the toggle carries 20px of visible air on each
-  side — to the last traffic light and to the first tab. The glyph's own optical
-  inset (7px of button padding plus 2.25px of stroke) is part of that gap, so
-  the authored padding is smaller than 20px. → desktop-shell.css, tabsStrip.css
+  side — to the last traffic light and to the first tab. → desktop-shell.css,
+  tabsStrip.css
 - On Linux the app renders its own 36px title bar ("FUTO Notes" +
   minimize/maximize/close) above the top band; macOS and Windows use native
   window chrome instead. → configureWindowChrome.ts, TitleBar.svelte
