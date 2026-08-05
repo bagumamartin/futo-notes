@@ -895,36 +895,28 @@ async function rapidReconnect(a, _b, server) {
 async function offlineAccumulation(a, b, server) {
   await a.connectSync(server.url, server.password);
   await b.connectSync(server.url, server.password);
-  // Keep all 10 creates on each peer local until the explicit syncs. This
-  // exercises both batch upload and batch pull instead of racing the live loop
-  // one object at a time.
+  // Pause live sync so the explicit cycles exercise batch upload and download.
   await a.pauseAutoSync();
   await b.pauseAutoSync();
 
-  // A writes 10 unique notes without syncing
   for (let i = 0; i < 10; i++) {
     await a.writeNote(`a only ${i}`, `# A Note ${i}`);
   }
 
-  // B writes 10 different unique notes without syncing
   for (let i = 0; i < 10; i++) {
     await b.writeNote(`b only ${i}`, `# B Note ${i}`);
   }
 
-  // A uploads its 10 notes in one explicit cycle.
   const aResult = await a.syncNow();
   assertEqual(aResult.summary.uploaded, 10, 'A batch upload count');
 
-  // B uploads its 10 and downloads A's 10 in one explicit cycle.
   const bResult = await b.syncNow();
   assertEqual(bResult.summary.uploaded, 10, 'B batch upload count');
   assertEqual(bResult.summary.downloaded, 10, 'B batch download count');
 
-  // A syncs again to pick up B's notes
   const aResult2 = await a.syncNow();
   assertEqual(aResult2.summary.downloaded, 10, 'A second batch download count');
 
-  // Both should have all 20 notes
   for (let i = 0; i < 10; i++) {
     assert(await a.noteExists(`b only ${i}`), `A should have b only ${i}`);
     assert(await b.noteExists(`a only ${i}`), `B should have a only ${i}`);

@@ -552,8 +552,6 @@ async fn offline_accumulation_batch() {
     common::cleanup(&vb);
 }
 
-// ── F-series: batch blob download ───────────────────────────────────────
-
 #[tokio::test]
 #[ignore = "requires a running FUTO_TEST_SERVER with batch download v1"]
 async fn f_batch_download_first_sync() {
