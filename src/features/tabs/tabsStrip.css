@@ -1,18 +1,24 @@
 /* The tab strip fills the trailing part of the desktop top band (see
-     `.desktop-topband` in desktop-shell.css). The band's height comes from
-     `--tabs-strip-height` (48px on macOS to seat the traffic lights, 40px
-     elsewhere); the strip simply stretches to it. The macOS traffic-light
-     clearance lives in `.topband-chrome`, never here — so the strip needs no
-     sidebar-state-specific padding. */
+     `.desktop-topband` in desktop-shell.css), stretching to the band's height
+     (`--tabs-strip-height`, 40px). The macOS traffic-light clearance lives in
+     `.topband-chrome`, never here; the one thing the strip owns is dropping its
+     leading inset when the sidebar collapses, because the collapsed chrome
+     column then owns the gap on both sides of the toggle.
+     Tabs float: each pill is inset by `--tab-inset` top and bottom and centred
+     in the band, so a pill's own centre IS the band's centre line — which is
+     what puts every tab label on the same line as the traffic lights and the
+     toggle glyph, with air above and below the pill. */
 .tabs-strip {
+  --tab-inset: 4px;
   flex: 1 1 auto;
   display: flex;
-  align-items: flex-end;
+  align-items: center;
   gap: 2px;
   min-width: 0;
   padding: 0 8px;
   background: var(--color-surface, var(--color-bg));
-  /* Inset so the active tab can cover it; overflow-y clips the tab at the padding box. */
+  /* Divides the band from the editor across its full width — floating tabs
+     never reach it, so nothing interrupts it. */
   box-shadow: inset 0 -1px 0 var(--color-border);
   overflow-x: auto;
   overflow-y: hidden;
@@ -25,24 +31,22 @@
   padding-left: 0;
 }
 
-/* Tabs sit at the bottom of the strip with rounded-top corners and a
-     1px bottom margin trick that lets the active tab merge into the
-     editor surface below: the active tab's background is `--color-bg`
-     (matches the editor) and its `margin-bottom: -1px` covers the
-     hairline between strip and editor, so the active tab visually
-     "becomes" the top of the editor card. */
+/* A tab is a floating, fully rounded pill: it does not extend to the band's
+     base and does not merge into the editor, so it is outlined on all four
+     sides. The active pill takes the editor's background so the open note reads
+     as the surface below it. Height is whatever the band leaves after the inset
+     on both sides, which keeps the pill centred however tall the band is. */
 .tab-pill {
   display: inline-flex;
   align-items: center;
   flex: 0 1 200px;
   min-width: 96px;
   max-width: 220px;
-  height: 32px;
-  margin: 0 0 -1px 0;
+  height: calc(var(--tabs-strip-height, 40px) - 2 * var(--tab-inset));
+  margin: 0;
   padding: 0 6px 0 12px;
   border: 1px solid transparent;
-  border-bottom: none;
-  border-radius: 8px 8px 0 0;
+  border-radius: 8px;
   background: transparent;
   color: var(--color-muted, #888);
   font: inherit;
@@ -60,8 +64,8 @@
 }
 
 .tab-pill.active {
-  /* Same background as the editor body — looks like the editor
-       surface "extends up" through this tab. */
+  /* Same background as the editor body, so the open note's tab reads as a
+       lifted piece of the surface below it. */
   background: var(--color-bg);
   color: var(--color-text);
   border-color: var(--color-border);
@@ -105,13 +109,15 @@
   color: var(--color-text);
 }
 
-/* "+" button — sits at the same baseline as tab pills, smaller and
-     icon-like (not styled as a tab itself). */
+/* "+" button — centred on the band's centre line with the tab labels and
+     the toggle, smaller and icon-like (not styled as a tab itself). It opts
+     out of the strip's `stretch` so it keeps its 28px icon box. */
 .tab-new-btn {
   flex: 0 0 auto;
+  align-self: center;
   width: 28px;
   height: 28px;
-  margin: 0 0 2px 4px;
+  margin: 0 0 0 4px;
   border-radius: 8px;
   border: none;
   background: transparent;
