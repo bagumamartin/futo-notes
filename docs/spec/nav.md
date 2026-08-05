@@ -98,6 +98,9 @@ navigation below. Desktop multi-tab lives in [tabs.md](tabs.md).
 - On macOS the traffic lights sit on the sidebar toggle's centre line, with even
   spacing above them and to their left. → tauri.conf.json,
   configureWindowChrome.ts
+- Everything in the band shares that one centre line: the traffic lights, the
+  toggle's glyph, every tab's title and close button, and the "+".
+  → tabsStrip.css, desktop-shell.css
 - With the sidebar collapsed the toggle carries 20px of visible air on each
   side — to the last traffic light and to the first tab. → desktop-shell.css,
   tabsStrip.css
