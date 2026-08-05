@@ -5,9 +5,9 @@ use futo_notes_core::image::is_syncable_filename;
 use crate::checkpoint::ObjectState;
 use crate::server::Mutation;
 use crate::sync::outcome::note_id;
-use crate::sync::{FailureKind, SyncErrorKind, SyncFailure};
+use crate::sync::{decision, FailureKind, SyncErrorKind, SyncFailure, SyncPhase};
 
-use super::PushContext;
+use super::{reason, status_detail, PushContext};
 
 mod conflict;
 
@@ -106,15 +106,30 @@ pub(super) async fn delete_missing_objects(
                 context.state.object_map.remove(&name);
                 context.summary.deleted += 1;
                 context.summary.deleted_ids.push(note_id(&name));
+                context.summary.decide(
+                    SyncPhase::Push,
+                    &name,
+                    decision::DELETED_REMOTE,
+                    reason::LOCAL_FILE_GONE,
+                );
             }
             Ok(Mutation::Conflict(_)) => {
                 apply_delete_conflict(&mut context, &name, &entry).await?;
             }
-            Err(error) => context.summary.failures.push(SyncFailure {
-                filename: name,
-                kind: FailureKind::Delete,
-                status_code: error.status,
-            }),
+            Err(error) => {
+                context.summary.failures.push(SyncFailure {
+                    filename: name.clone(),
+                    kind: FailureKind::Delete,
+                    status_code: error.status,
+                });
+                context.summary.decide_with(
+                    SyncPhase::Push,
+                    &name,
+                    decision::FAILED,
+                    reason::DELETE_ERROR,
+                    status_detail(error.status),
+                );
+            }
         }
     }
     Ok(())

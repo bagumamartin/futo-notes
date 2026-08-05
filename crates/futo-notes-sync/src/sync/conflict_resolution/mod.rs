@@ -21,6 +21,16 @@ use super::transfer::upload_executor::{create_fresh, Upload};
 use super::vault::LocalFile;
 use super::{SyncErrorKind, SyncFailure};
 
+pub(super) mod reason {
+    pub(super) const REMOTE_ALREADY_HOLDS_LOCAL: &str = "remote_already_holds_local_content";
+    pub(super) const THREE_WAY_MERGE_WAS_CLEAN: &str = "three_way_merge_was_clean";
+    pub(super) const MERGE_IMPOSSIBLE: &str = "concurrent_edit_could_not_merge";
+    pub(super) const SERVER_REJECTED_413: &str = "server_rejected_413";
+    pub(super) const REMOTE_OBJECT_DELETED: &str = "remote_object_was_deleted";
+    pub(super) const CONFLICT_COPY_UPLOAD: &str = "conflict_copy_upload";
+    pub(super) const REMOTE_HAS_NO_BLOB: &str = "remote_object_has_no_blob";
+}
+
 pub(super) type ConflictResolution = Option<(String, ObjectState)>;
 
 struct LiveRemoteConflict<'a> {
@@ -40,6 +50,7 @@ pub(super) async fn create_from_content(
     hash: String,
     size: u64,
     mtime: i64,
+    reason: &'static str,
 ) -> Result<ConflictResolution, SyncErrorKind> {
     create_fresh(
         context,
@@ -49,7 +60,7 @@ pub(super) async fn create_from_content(
             hash,
             size,
             mtime,
-            reason: "conflict_resolution",
+            reason,
         },
     )
     .await
@@ -78,9 +89,10 @@ async fn recreate_local_file(
     file: &LocalFile,
     local: &str,
     local_hash: String,
+    reason: &'static str,
 ) -> Result<ConflictResolution, SyncErrorKind> {
     create_from_content(
-        context, &file.name, local, local_hash, file.size, file.mtime,
+        context, &file.name, local, local_hash, file.size, file.mtime, reason,
     )
     .await
 }
@@ -162,14 +174,22 @@ pub(super) async fn resolve_update_conflict(
     local_was_rename: bool,
 ) -> Result<ConflictResolution, SyncErrorKind> {
     if conflict.current_blob_key.is_none() {
-        return recreate_local_file(context, file, local, local_hash).await;
+        return recreate_local_file(context, file, local, local_hash, reason::REMOTE_HAS_NO_BLOB)
+            .await;
     }
 
     let Some(current) = fetch_current_object(context, file, existing).await else {
         return Ok(None);
     };
     if current.deleted {
-        return recreate_local_file(context, file, local, local_hash).await;
+        return recreate_local_file(
+            context,
+            file,
+            local,
+            local_hash,
+            reason::REMOTE_OBJECT_DELETED,
+        )
+        .await;
     }
 
     resolve_live_remote_conflict(

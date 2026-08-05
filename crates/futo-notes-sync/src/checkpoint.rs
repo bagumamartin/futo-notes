@@ -339,10 +339,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        assert_eq!(
-            pending.mutation_id,
-            "01890000-0000-7000-8000-00000000c003"
-        );
+        assert_eq!(pending.mutation_id, "01890000-0000-7000-8000-00000000c003");
     }
 
     #[test]

@@ -27,6 +27,9 @@ fn transfer_timeout(payload_bytes: u64) -> Duration {
     REQUEST_TIMEOUT + Duration::from_secs(payload_bytes / TRANSFER_FLOOR_BYTES_PER_SEC)
 }
 
+// Downloads scale by a server-reported size, which is untrusted; cap it so a
+// corrupt or hostile size cannot stretch the deadline. Uploads scale by the
+// real payload length and stay uncapped.
 fn download_timeout(expected_bytes: u64) -> Duration {
     transfer_timeout(expected_bytes.min(MAX_TRANSFER_BYTES))
 }
@@ -73,6 +76,8 @@ where
     }
 }
 
+// Advisory only (timeout scaling); an unparseable value must degrade to None
+// rather than abort deserialization of a whole objects list.
 fn optional_number<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
 where
     D: Deserializer<'de>,
@@ -594,6 +599,8 @@ pub(crate) fn timestamp_ms(value: &str) -> i64 {
         .unwrap_or(0) as i64
 }
 
+// Test-only stalled-HTTP fixture, shared with the sync flow tests that need a
+// server which accepts a request and then never (or only on release) responds.
 #[cfg(test)]
 pub(crate) mod stalled_http {
     use std::io::{Read, Write};
@@ -736,6 +743,8 @@ Content-Type: application/json\r\nConnection: close\r\n\r\n";
         }
     }
 
+    // Yields until the spawned request task observes its (paused-clock) timeout
+    // firing and runs to completion; there is no event to await, only progress.
     pub(crate) async fn allow_timeout_task_to_finish<T>(task: &tokio::task::JoinHandle<T>) {
         for _ in 0..10 {
             if task.is_finished() {
@@ -745,6 +754,8 @@ Content-Type: application/json\r\nConnection: close\r\n\r\n";
         }
     }
 
+    // Yields long enough for reqwest's connection task to send the request and
+    // park in a pending read, so a later clock advance hits the armed timeout.
     pub(crate) async fn allow_network_task_to_settle() {
         for _ in 0..100 {
             tokio::task::yield_now().await;

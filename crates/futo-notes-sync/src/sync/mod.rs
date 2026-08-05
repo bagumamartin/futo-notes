@@ -19,6 +19,7 @@ mod transfer_retry;
 mod vault;
 mod vault_fs;
 
+use crate::journal::{elapsed_ms, PhaseTimings, SyncRunJournal};
 use outcome::combine;
 pub(super) use outcome::SyncPhase;
 pub(crate) use outcome::{decision, ReconcileDecision};
@@ -28,7 +29,6 @@ pub use outcome::{
 };
 pub(crate) use pull::pull;
 pub(crate) use push::push;
-use crate::journal::{elapsed_ms, PhaseTimings, SyncRunJournal};
 pub(crate) type SaveCheckpoint = dyn Fn(&Path, &ConnectedState) -> Result<(), String> + Send + Sync;
 
 pub(crate) struct CycleFailure {

@@ -9,9 +9,9 @@ use crate::sync::outcome::note_id;
 use crate::sync::transfer::{UploadCandidate, UploadTarget};
 use crate::sync::vault::{read_content, LocalFile};
 use crate::sync::vault_fs;
-use crate::sync::{FailureKind, RenamePair, SyncFailure, SyncSummary};
+use crate::sync::{decision, FailureKind, RenamePair, SyncFailure, SyncPhase, SyncSummary};
 
-use super::PushContext;
+use super::{reason, PushContext};
 
 pub(super) fn missing_local_files(
     state: &ConnectedState,
@@ -75,6 +75,13 @@ pub(super) fn detect_local_renames(
         state.object_map.insert(file.name.clone(), entry.clone());
         claimed_missing.insert(old.clone());
         renamed_files.insert(file.name.clone());
+        summary.decide_with(
+            SyncPhase::Push,
+            old,
+            decision::RENAME_DETECTED,
+            reason::SAME_HASH_AND_BASENAME,
+            file.name.clone(),
+        );
         summary.renamed.push(RenamePair {
             from_id: note_id(old),
             to_id: note_id(&file.name),
@@ -113,6 +120,12 @@ pub(in crate::sync) fn prepare_upload(
 ) -> Option<UploadCandidate> {
     if context.state.oversize_skip.get(&file.name) == Some(&file.mtime) {
         context.summary.conflicts += 1;
+        context.summary.decide(
+            SyncPhase::Push,
+            &file.name,
+            decision::SKIPPED_OVERSIZE,
+            reason::UNCHANGED_SINCE_413,
+        );
         return None;
     }
     let existing = context.state.object_map.get(&file.name).cloned();
@@ -131,6 +144,12 @@ pub(in crate::sync) fn prepare_upload(
                 kind: FailureKind::Upload,
                 status_code: None,
             });
+            context.summary.decide(
+                SyncPhase::Push,
+                &file.name,
+                decision::FAILED,
+                reason::READ_ERROR,
+            );
             return None;
         }
     };
@@ -149,6 +168,12 @@ pub(in crate::sync) fn prepare_upload(
                 kind: FailureKind::Upload,
                 status_code: None,
             });
+            context.summary.decide(
+                SyncPhase::Push,
+                &file.name,
+                decision::FAILED,
+                reason::ENCRYPT_ERROR,
+            );
             return None;
         }
     };

@@ -11,7 +11,8 @@ use super::outcome::{append_derived_renames, record_checkpoint_failure};
 use super::tombstones::{apply_tombstone, recover_stale_claims};
 use super::transfer::download_executor::download_stage;
 use super::{
-    FailureKind, PreWrite, Progress, SaveCheckpoint, SyncErrorKind, SyncFailure, SyncSummary,
+    decision, FailureKind, PreWrite, Progress, SaveCheckpoint, SyncErrorKind, SyncFailure,
+    SyncPhase, SyncSummary,
 };
 
 mod apply_remote;
@@ -65,6 +66,12 @@ struct PullContext<'a> {
 
 fn record_apply_failure(context: &mut PullContext<'_>, object: &Object, filename: String) {
     context.cursor.fail(object.change_seq);
+    context.summary.decide(
+        SyncPhase::Pull,
+        &filename,
+        decision::FAILED,
+        apply_remote::reason::APPLY_ERROR,
+    );
     context.summary.failures.push(SyncFailure {
         filename,
         kind: FailureKind::Download,

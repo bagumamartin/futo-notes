@@ -10,9 +10,9 @@ use super::super::encrypted_note::{state_from_remote, RemoteNote};
 use super::super::outcome::note_id;
 use super::super::push::PushContext;
 use super::super::vault::{conflict_date, copy_content_if_hash_matches, local_files, LocalFile};
-use super::super::{FailureKind, RenamePair, SyncErrorKind, SyncFailure};
-use super::create_from_content;
+use super::super::{decision, FailureKind, RenamePair, SyncErrorKind, SyncFailure, SyncPhase};
 use super::guarded_adoption::{replace_with_source_fallback, GuardedReplacement};
+use super::{create_from_content, reason};
 
 fn conflict_copy_name(context: &mut PushContext<'_>, file: &LocalFile) -> Option<String> {
     let names: HashSet<String> = match local_files(context.root) {
@@ -63,6 +63,7 @@ async fn create_conflict_copy(
         hash_sha256(local),
         local.len() as u64,
         file.mtime,
+        reason::CONFLICT_COPY_UPLOAD,
     )
     .await?
     {
@@ -89,6 +90,13 @@ fn record_conflict_pair(
             to_id: note_id(settled_name),
         });
     }
+    context.summary.decide_with(
+        SyncPhase::Push,
+        &file.name,
+        decision::CONFLICT_COPY,
+        reason::MERGE_IMPOSSIBLE,
+        copy.to_owned(),
+    );
 }
 
 fn adopt_remote_conflict_winner(

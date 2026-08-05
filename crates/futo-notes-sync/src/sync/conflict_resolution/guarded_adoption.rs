@@ -5,7 +5,8 @@ use super::super::encrypted_note::{state_from_remote, RemoteNote};
 use super::super::outcome::note_id;
 use super::super::push::PushContext;
 use super::super::vault::{replace_content_if_hash_matches, GuardedWriteOutcome, LocalFile};
-use super::super::{FailureKind, RenamePair, SyncFailure};
+use super::super::{decision, FailureKind, RenamePair, SyncFailure, SyncPhase};
+use super::reason;
 
 pub(super) enum GuardedReplacement {
     Applied(String),
@@ -115,6 +116,13 @@ pub(super) fn adopt_matching_remote(
     if settled_name != file.name {
         record_remote_rename(context, &file.name, &settled_name);
     }
+    context.summary.decide_with(
+        SyncPhase::Push,
+        &file.name,
+        decision::ADOPTED_REMOTE,
+        reason::REMOTE_ALREADY_HOLDS_LOCAL,
+        settled_name.clone(),
+    );
     Some((settled_name, state_from_remote(remote)))
 }
 

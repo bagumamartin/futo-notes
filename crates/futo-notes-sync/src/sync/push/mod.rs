@@ -20,6 +20,25 @@ use super::transfer::upload_executor::{recover_pending_creates, upload_local_fil
 use delete_local::delete_missing_objects;
 use local_changes::{detect_local_renames, missing_local_files};
 
+pub(in crate::sync) mod reason {
+    pub(in crate::sync) const NOT_ON_SERVER: &str = "not_on_server";
+    pub(in crate::sync) const REMOTE_OBJECT_DELETED: &str = "remote_object_was_deleted";
+    pub(in crate::sync) const LOCAL_CONTENT_CHANGED: &str = "local_content_changed";
+    pub(in crate::sync) const SERVER_REJECTED_413: &str = "server_rejected_413";
+    pub(in crate::sync) const UNCHANGED_SINCE_413: &str = "unchanged_since_413";
+    pub(in crate::sync) const LOCAL_FILE_GONE: &str = "local_file_gone";
+    pub(in crate::sync) const SAME_HASH_AND_BASENAME: &str = "same_hash_and_basename";
+    pub(in crate::sync) const DELETE_LOST_TO_REMOTE_EDIT: &str = "delete_lost_to_remote_edit";
+    pub(in crate::sync) const ENCRYPT_ERROR: &str = "encrypt_error";
+    pub(in crate::sync) const READ_ERROR: &str = "read_error";
+    pub(in crate::sync) const UPLOAD_ERROR: &str = "upload_error";
+    pub(in crate::sync) const DELETE_ERROR: &str = "delete_error";
+}
+
+pub(in crate::sync) fn status_detail(status: Option<u16>) -> String {
+    status.map_or_else(|| "no status".to_owned(), |status| format!("HTTP {status}"))
+}
+
 pub(super) struct PushContext<'a> {
     pub(super) http: &'a Http,
     pub(super) state: &'a mut ConnectedState,

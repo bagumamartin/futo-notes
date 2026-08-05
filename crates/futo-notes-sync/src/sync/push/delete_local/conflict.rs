@@ -5,9 +5,9 @@ use crate::session::connect::collection_error;
 use crate::sync::encrypted_note::{decrypt, state_from_remote, RemoteNote};
 use crate::sync::outcome::note_id;
 use crate::sync::vault::{write_content_if_source_and_target_absent, GuardedWriteOutcome};
-use crate::sync::SyncErrorKind;
+use crate::sync::{decision, SyncErrorKind, SyncPhase};
 
-use super::super::PushContext;
+use super::super::{reason, PushContext};
 
 enum DeleteConflictPlacement {
     Applied(String),
@@ -95,6 +95,13 @@ fn settle_remote_winner(
         .summary
         .peer_updated_ids
         .push(note_id(&settled_name));
+    context.summary.decide_with(
+        SyncPhase::Push,
+        name,
+        decision::DOWNLOADED,
+        reason::DELETE_LOST_TO_REMOTE_EDIT,
+        settled_name,
+    );
 }
 
 pub(super) async fn apply_delete_conflict(
