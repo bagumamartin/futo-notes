@@ -5,7 +5,11 @@
 // reach a usable state.
 
 import { startDesktopTauriInstance } from '../../lib/tauri-instance.mjs';
-import { drainPerfEvents, waitForPerfCourseHook } from '../perfCourseProbe.mjs';
+import {
+  drainPerfEvents,
+  prepareFrameMeasurementWindow,
+  waitForPerfCourseHook,
+} from '../perfCourseProbe.mjs';
 
 export const COLD_START_LEG_NAME = 'cold-start';
 
@@ -29,6 +33,7 @@ export async function runColdStartLeg({ instanceName, repoRoot, notesDir }) {
         'Either the vault never finished loading or the build predates the perf seam.',
     );
   }
+  await prepareFrameMeasurementWindow(client);
 
   return {
     client,

@@ -25,6 +25,28 @@ export async function waitForPerfCourseHook(client, timeoutMs = 60_000) {
   );
 }
 
+/**
+ * Give frame-based legs a visible webview. Repeated bare-binary launches can
+ * leave a macOS window occluded: the app is responsive to bridge calls, but
+ * WebKit suspends requestAnimationFrame and every paint measurement wedges.
+ */
+export async function prepareFrameMeasurementWindow(client, timeoutMs = 10_000) {
+  await client._executeMutation(
+    `(async () => {
+      const currentWindow = window.__TAURI__.window.getCurrentWindow();
+      await currentWindow.setFocus();
+      return true;
+    })()`,
+    'focus perf-course window',
+    { timeoutMs },
+  );
+  await client.waitForCondition(
+    `document.visibilityState === 'visible'`,
+    timeoutMs,
+    'visible perf-course window',
+  );
+}
+
 /** Drain and clear the app's buffered perf events. */
 export async function drainPerfEvents(client) {
   const events = await client.readWebview('window.__perfCourse.drain()', 'perf drain');

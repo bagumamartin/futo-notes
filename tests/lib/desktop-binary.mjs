@@ -10,7 +10,31 @@
 
 import { spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
+
+const HARNESS_INPUT_DIRECTORIES = [
+  'src',
+  'packages/editor/src',
+  'crates',
+  'apps/tauri/src-tauri/src',
+  'apps/tauri/src-tauri/capabilities',
+  'dist',
+];
+
+const HARNESS_INPUT_FILES = [
+  'Cargo.toml',
+  'Cargo.lock',
+  'package.json',
+  'pnpm-lock.yaml',
+  'tsconfig.json',
+  'vite.config.ts',
+  'apps/tauri/src-tauri/Cargo.toml',
+  'apps/tauri/src-tauri/build.rs',
+  'apps/tauri/src-tauri/tauri.conf.json',
+  'apps/tauri/src-tauri/tauri.dev.conf.json',
+  'apps/tauri/src-tauri/tauri.macos.conf.json',
+  'apps/tauri/src-tauri/tauri.windows.conf.json',
+];
 
 /**
  * Ensure `target/debug/futo-notes-tauri` exists, embeds a dist/ built with the
@@ -58,18 +82,27 @@ export function ensureDesktopDebugBinary(repoRoot, { distMarkers = ['__testSync'
       'Desktop binary was rebuilt outside the harness (likely `cargo tauri dev`) — rebuilding with harness config…',
     );
     rebuildDesktopBinary(repoRoot);
+    return;
+  }
+  const newerInput = findNewerHarnessInput(repoRoot, Number(binMtime));
+  if (newerInput) {
+    console.log(
+      `${relative(repoRoot, newerInput)} is newer than the desktop harness binary — rebuilding…`,
+    );
+    rebuildDesktopBinary(repoRoot, { clean: false });
   }
 }
 
-function rebuildDesktopBinary(repoRoot) {
-  // cargo clean -p so the tauri build script re-runs and re-embeds dist/ with
-  // the test hooks: a futo-notes-tauri crate cached from a build without
-  // VITE_INCLUDE_TEST_HOOKS can otherwise re-link a hooks-free binary. This
-  // guard lived in the CI job script; it belongs here so every rebuild —
-  // local or CI — gets it, and CI doesn't pay for a second identical build.
-  runOrThrow('cargo', ['clean', '-p', 'futo-notes-tauri'], {
-    cwd: join(repoRoot, 'apps', 'tauri'),
-  });
+function rebuildDesktopBinary(repoRoot, { clean = true } = {}) {
+  // Provenance/hook failures need cargo clean -p so a Tauri crate cached from
+  // a build without VITE_INCLUDE_TEST_HOOKS cannot re-link a hooks-free
+  // binary. Ordinary source freshness uses Cargo's dependency graph instead,
+  // avoiding a 1.4 GiB clean on every performance iteration.
+  if (clean) {
+    runOrThrow('cargo', ['clean', '-p', 'futo-notes-tauri'], {
+      cwd: join(repoRoot, 'apps', 'tauri'),
+    });
+  }
   runOrThrow('cargo', ['tauri', 'build', '--debug', '--no-bundle'], {
     cwd: join(repoRoot, 'apps', 'tauri'),
     env: { ...process.env, VITE_INCLUDE_TEST_HOOKS: 'true' },
@@ -95,6 +128,32 @@ function findMissingMarker(distJsFiles, markers) {
 
 export function findMissingDistMarker(repoRoot, markers) {
   return findMissingMarker(findDistJsFiles(repoRoot), markers);
+}
+
+export function findNewerHarnessInput(repoRoot, binaryMtimeMs) {
+  for (const relativePath of HARNESS_INPUT_FILES) {
+    const path = join(repoRoot, relativePath);
+    if (existsSync(path) && statSync(path).mtimeMs > binaryMtimeMs) return path;
+  }
+  for (const relativePath of HARNESS_INPUT_DIRECTORIES) {
+    const newer = findNewerFile(join(repoRoot, relativePath), binaryMtimeMs);
+    if (newer) return newer;
+  }
+  return null;
+}
+
+function findNewerFile(directory, binaryMtimeMs) {
+  if (!existsSync(directory)) return null;
+  for (const entry of readdirSync(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      const newer = findNewerFile(path, binaryMtimeMs);
+      if (newer) return newer;
+    } else if (entry.isFile() && statSync(path).mtimeMs > binaryMtimeMs) {
+      return path;
+    }
+  }
+  return null;
 }
 
 function fileContains(path, needle) {
