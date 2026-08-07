@@ -1,4 +1,5 @@
 import { getPlatformFS } from '$lib/platform';
+import { recordPerfEvent } from '$shared/perf/perfEvents';
 import { getCachedPreferences, loadPreferences } from '$shared/state/appState';
 import { initNotes } from '$features/notes/notes.svelte';
 import { initSyncPassword } from '$features/sync/syncServiceE2ee';
@@ -50,7 +51,12 @@ export function createAppBootstrap(deps: AppBootstrapDeps): AppBootstrap {
     void initSyncPassword().catch((error) => console.warn('Sync password init failed:', error));
 
     void initNotes()
-      .then(() => deps.installDevelopmentHooks())
+      .then(() => {
+        // Duration since timeOrigin: how long after process start the note
+        // list became available (perf obstacle-course startup metric).
+        recordPerfEvent('startup:notes-loaded', performance.now());
+        return deps.installDevelopmentHooks();
+      })
       .catch((error) => console.warn('Notes init failed:', error));
 
     return () => {

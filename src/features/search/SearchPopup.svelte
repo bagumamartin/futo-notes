@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { beginPerfSpan } from '$shared/perf/perfEvents';
   import type { SearchResultItem } from '$shared/types/search';
   import { search } from '$features/notes/notes.svelte';
 
@@ -37,9 +38,15 @@
     }
 
     const timer = setTimeout(() => {
+      // A stale response fails the requestId guard and never ends its span,
+      // so it records nothing instead of ending a newer query's measurement.
+      const endSearchSpan = beginPerfSpan('search:query', q);
       search(q)
         .then((r) => {
-          if (requestId === keywordRequestId && q === query) results = r;
+          if (requestId === keywordRequestId && q === query) {
+            results = r;
+            endSearchSpan(`→ ${r.length} results`);
+          }
         })
         .catch(() => {
           if (requestId === keywordRequestId && q === query) results = [];

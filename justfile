@@ -395,6 +395,15 @@ test-ui:
 test-desktop-smoke:
   node tests/desktop-smoke.mjs
 
+# Desktop performance obstacle course: a fixed sequence of stress legs against
+# the real Tauri DEBUG app on a generated 5000-note vault. Debug-build numbers,
+# so they are only comparable to other runs on the same machine. Results land
+# in perf-results/ (gitignored) and each run prints a diff against the previous
+# one. Rebuilds the debug binary on first run — budget several minutes.
+# See tests/perf-course/README.md.
+perf-course *args:
+  node tests/perf-course/run.mjs {{args}}
+
 test-rust:
   cargo test -p futo-notes-model --test conformance
 

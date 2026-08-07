@@ -1,5 +1,6 @@
 import { hasFileSystem } from '$lib/platform';
 import { sanitizeFilename } from '$lib/rules';
+import { beginPerfSpan, type EndPerfSpan } from '$shared/perf/perfEvents';
 import { markNoteSwitch } from '$shared/perf/noteSwitchTimeline';
 import type { NotePreview } from '$shared/types/note';
 
@@ -40,7 +41,7 @@ function getNextUntitledTitle(notes: NotePreview[]): string {
 export function createNoteLoader(options: CreateNoteLoaderOptions) {
   let loadVersion = 0;
 
-  function finishNewNote(version: number, title: string): void {
+  function finishNewNote(version: number, title: string, endNoteOpenSpan: EndPerfSpan): void {
     options.patchState({
       title,
       content: '',
@@ -53,11 +54,21 @@ export function createNoteLoader(options: CreateNoteLoaderOptions) {
       if (version !== loadVersion) return;
       options.autoResizeTitle();
       options.focusEditor();
+      // Second frame: the empty note has painted, so the note-open span
+      // measures open-to-paint rather than open-to-schedule.
+      requestAnimationFrame(() => {
+        if (version === loadVersion) endNoteOpenSpan();
+      });
     });
   }
 
   async function load(id: string | null): Promise<void> {
     const version = ++loadVersion;
+    // Begin before flushSave: saving the outgoing note is part of the
+    // user-perceived note-open latency. A superseded load's span is simply
+    // never ended, so it records nothing. Clearing the editor (no id) is not
+    // a note open, so it gets a no-op span.
+    const endNoteOpenSpan: EndPerfSpan = id ? beginPerfSpan('note-open', id) : () => {};
     await options.flushSave();
     markNoteSwitch('saveFlushed');
     if (version !== loadVersion) return;
@@ -74,7 +85,7 @@ export function createNoteLoader(options: CreateNoteLoaderOptions) {
 
     options.patchState({ originalId: id !== 'new' ? id : null });
     if (id === 'new') {
-      finishNewNote(version, getNextUntitledTitle(options.getNotes()));
+      finishNewNote(version, getNextUntitledTitle(options.getNotes()), endNoteOpenSpan);
       return;
     }
     if (!hasFileSystem) {
@@ -103,7 +114,13 @@ export function createNoteLoader(options: CreateNoteLoaderOptions) {
         options.patchState({ content: editorContent, savedContent: editorContent });
       }
       requestAnimationFrame(() => {
-        if (version === loadVersion) options.autoResizeTitle();
+        if (version !== loadVersion) return;
+        options.autoResizeTitle();
+        // Second frame: the note content has painted, so the note-open span
+        // measures open-to-paint rather than open-to-schedule.
+        requestAnimationFrame(() => {
+          if (version === loadVersion) endNoteOpenSpan();
+        });
       });
     } catch {
       if (version !== loadVersion) return;

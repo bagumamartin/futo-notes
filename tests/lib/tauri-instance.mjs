@@ -9,9 +9,19 @@ import { tmpdir } from 'node:os';
 import { discoverPort, connectWs } from './mcp-client.mjs';
 import { TauriTestClient, waitForTestHooks } from './tauri-test-client.mjs';
 
-export async function startDesktopTauriInstance(name, repoRoot) {
+/**
+ * Launch the desktop debug binary against a private data dir.
+ *
+ * `notesDir` adopts an already-populated vault instead of creating an empty
+ * one, so a harness that measures cold start sees the full vault at launch.
+ */
+export async function startDesktopTauriInstance(
+  name,
+  repoRoot,
+  { notesDir: existingNotesDir } = {},
+) {
   const dataDir = mkdtempSync(join(tmpdir(), `sf-${name}-`));
-  const notesDir = mkdtempSync(join(tmpdir(), `sf-notes-${name}-`));
+  const notesDir = existingNotesDir ?? mkdtempSync(join(tmpdir(), `sf-notes-${name}-`));
 
   writeFileSync(join(dataDir, 'notes-dir-override.json'), JSON.stringify({ notesDir }));
 

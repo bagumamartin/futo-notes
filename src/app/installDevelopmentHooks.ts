@@ -7,10 +7,12 @@ import {
   moveNote,
 } from '$features/notes/notes.svelte';
 import { installTestSync } from '$features/sync/testSync';
+import { installPerfCourse } from '$shared/perf/installPerfCourse';
 
 export async function installDevelopmentHooks(): Promise<void> {
   if (!(import.meta.env.DEV || import.meta.env.VITE_INCLUDE_TEST_HOOKS === 'true')) return;
 
+  installPerfCourse();
   const notes = await getLocalNoteStore();
   Object.assign(window, {
     __testNotes: {
