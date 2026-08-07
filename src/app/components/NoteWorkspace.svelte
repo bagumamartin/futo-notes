@@ -21,6 +21,7 @@
     getView: () => EditorView | null;
     refreshDecorations: () => void;
     placeCaretAtEnd: () => void;
+    revealLine: (line: number) => void;
   }
 
   interface Props {

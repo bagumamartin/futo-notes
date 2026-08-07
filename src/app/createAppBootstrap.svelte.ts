@@ -2,6 +2,7 @@ import { getPlatformFS } from '$lib/platform';
 import { getCachedPreferences, loadPreferences } from '$shared/state/appState';
 import { initNotes } from '$features/notes/notes.svelte';
 import { initSyncPassword } from '$features/sync/syncServiceE2ee';
+import { applyDensityPreference } from '$features/system/density';
 import {
   applyThemePreference,
   watchSystemThemeTauri,
@@ -37,9 +38,13 @@ export function createAppBootstrap(deps: AppBootstrapDeps): AppBootstrap {
     const applyCurrentTheme = (systemTheme?: ResolvedTheme) =>
       void applyThemePreference(getCachedPreferences().appearance.theme, systemTheme);
     applyCurrentTheme();
+    applyDensityPreference(getCachedPreferences().appearance.density);
     disposeThemeWatch = watchSystemThemeTauri(applyCurrentTheme);
     void loadPreferences()
-      .then((prefs) => applyThemePreference(prefs.appearance.theme))
+      .then((prefs) => {
+        applyDensityPreference(prefs.appearance.density);
+        return applyThemePreference(prefs.appearance.theme);
+      })
       .catch((error) => console.warn('Failed to load preferences:', error));
 
     void getPlatformFS().catch((error) => console.warn('Platform FS unavailable:', error));

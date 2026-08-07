@@ -24,6 +24,14 @@
     oncursorcontext?: (ctx: { onListLine: boolean }) => void;
     scrollParent?: HTMLElement | null;
     nativeShell?: boolean;
+    /**
+     * Render the document with the full live-preview pipeline but refuse every
+     * edit. Used by the split-view reference pane: a second EDITABLE surface
+     * would need a second NoteSession, and two sessions racing the same save
+     * lock and sync reconcile is exactly how dirty edits get lost — so the
+     * second pane reads, and all editing stays in the primary pane.
+     */
+    readOnly?: boolean;
     onopenlink: (title: string, event: MouseEvent) => void;
     onopenurl?: (url: string) => void;
   }
@@ -41,6 +49,7 @@
     oncursorcontext,
     scrollParent = null,
     nativeShell = false,
+    readOnly = false,
     onopenlink,
     onopenurl,
   }: Props = $props();
@@ -80,7 +89,12 @@
     const v = new EditorView({
       state: EditorState.create({
         doc: content,
-        extensions: runtime.extensions,
+        // `readOnly` blocks document changes; `editable` also stops the
+        // contenteditable from taking focus or showing a caret. Read at mount
+        // only — a pane never flips mode in place, it is created per role.
+        extensions: readOnly
+          ? [runtime.extensions, EditorState.readOnly.of(true), EditorView.editable.of(false)]
+          : runtime.extensions,
       }),
       parent: container,
     });
@@ -88,7 +102,9 @@
     view = v;
     currentScrollAnchoring.attachView(v);
 
-    if (!nativeShell) {
+    // A read-only pane must never grab focus — it would pull the caret out of
+    // the note the user is actually editing.
+    if (!nativeShell && !readOnly) {
       requestAnimationFrame(() => {
         if (!view) return;
         view.focus();
@@ -209,6 +225,19 @@
 
   export function getView(): EditorView | null {
     return view;
+  }
+
+  /** Put a 0-based document line at the top of the viewport and the caret on
+   *  it. Drives the outline rail's jump-to-heading. */
+  export function revealLine(line: number): void {
+    if (!view) return;
+    const target = Math.max(1, Math.min(line + 1, view.state.doc.lines));
+    const { from } = view.state.doc.line(target);
+    view.dispatch({
+      selection: { anchor: from },
+      effects: EditorView.scrollIntoView(from, { y: 'start', yMargin: 8 }),
+    });
+    view.focus();
   }
 
   export function warmScroll(): { grew: number; steps: number } | null {

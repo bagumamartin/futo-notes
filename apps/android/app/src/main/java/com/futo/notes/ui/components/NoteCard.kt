@@ -1,6 +1,5 @@
 package com.futo.notes.ui.components
 
-import android.text.format.DateUtils
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.LocalIndication
@@ -84,7 +83,7 @@ fun NoteCard(
                 )
                 Spacer(Modifier.size(8.dp))
                 Text(
-                    text = relativeTime(note.modifiedMs),
+                    text = relativeNoteTime(note.modifiedMs),
                     style = FutoType.caption,
                     color = c.textMuted,
                     maxLines = 1,
@@ -121,11 +120,3 @@ fun NoteCard(
     }
 }
 
-private fun relativeTime(timeMs: Long): String {
-    if (timeMs <= 0L) return ""
-    return DateUtils.getRelativeTimeSpanString(
-        timeMs,
-        System.currentTimeMillis(),
-        DateUtils.MINUTE_IN_MILLIS,
-    ).toString()
-}

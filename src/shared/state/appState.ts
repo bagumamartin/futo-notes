@@ -8,6 +8,11 @@
  */
 
 import { getPlatformFS, hasFileSystem } from '$lib/platform';
+import {
+  DEFAULT_DENSITY,
+  isDensityPreference,
+  type DensityPreference,
+} from '$features/system/density';
 
 // ── Types ──────────────────────────────────────────────────────────────
 
@@ -16,6 +21,7 @@ export interface AppState {
 
   preferences: {
     theme: 'auto' | 'dark' | 'light';
+    density: DensityPreference;
   };
 
   crashReporting: {
@@ -73,6 +79,7 @@ function defaultState(): AppState {
     deviceId: generateDeviceId(),
     preferences: {
       theme: 'auto',
+      density: DEFAULT_DENSITY,
     },
     crashReporting: {
       enabled: true,
@@ -184,6 +191,7 @@ function sanitize(raw: unknown): AppState {
       theme: ['auto', 'dark', 'light'].includes(rawPrefs.theme as string)
         ? (rawPrefs.theme as 'auto' | 'dark' | 'light')
         : 'auto',
+      density: isDensityPreference(rawPrefs.density) ? rawPrefs.density : DEFAULT_DENSITY,
     },
     crashReporting: {
       enabled: typeof rawCrash.enabled === 'boolean' ? rawCrash.enabled : true,
@@ -225,6 +233,9 @@ async function migrateFromLegacy(): Promise<AppState | null> {
     if (prefsData) {
       const prefs = JSON.parse(prefsData);
       if (prefs.appearance?.theme) state.preferences.theme = prefs.appearance.theme;
+      if (isDensityPreference(prefs.appearance?.density)) {
+        state.preferences.density = prefs.appearance.density;
+      }
       if (prefs.crashReporting) {
         if (typeof prefs.crashReporting.enabled === 'boolean')
           state.crashReporting.enabled = prefs.crashReporting.enabled;
@@ -373,6 +384,7 @@ export async function updateAppState(
 export interface AppPreferences {
   appearance: {
     theme: 'auto' | 'dark' | 'light';
+    density: DensityPreference;
   };
   crashReporting: {
     enabled: boolean;
@@ -392,7 +404,7 @@ export interface AppPreferences {
 function stateToPrefs(): AppPreferences {
   const s = getAppState();
   return {
-    appearance: { theme: s.preferences.theme },
+    appearance: { theme: s.preferences.theme, density: s.preferences.density },
     crashReporting: { ...s.crashReporting },
     updates: { ...s.updates },
     sync: {
@@ -415,7 +427,11 @@ export function getCachedPreferences(): AppPreferences {
 
 export async function savePreferences(prefs: AppPreferences): Promise<void> {
   await updateAppState({
-    preferences: { ...getAppState().preferences, theme: prefs.appearance.theme },
+    preferences: {
+      ...getAppState().preferences,
+      theme: prefs.appearance.theme,
+      density: prefs.appearance.density,
+    },
     crashReporting: prefs.crashReporting,
     updates: prefs.updates,
     lastSyncedAt: prefs.sync.lastSyncedAt,

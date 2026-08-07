@@ -1,6 +1,7 @@
 <script lang="ts">
   import { isTauri } from '$lib/platform';
   import { getConfig, setNotesDir } from '$lib/platform/tauri';
+  import { applyDensityPreference, type DensityPreference } from '$features/system/density';
   import { applyThemePreference, watchSystemTheme } from '$features/system/theme';
   import { getAppVersion } from '$features/system/crashHandler';
   import { updateChecker } from '$features/system/updateChecker.svelte';
@@ -73,6 +74,12 @@
   function changeTheme(theme: AppPreferences['appearance']['theme']): void {
     preferences.appearance.theme = theme;
     void applyThemePreference(theme);
+    void persistPreferences();
+  }
+
+  function changeDensity(density: DensityPreference): void {
+    preferences.appearance.density = density;
+    applyDensityPreference(density);
     void persistPreferences();
   }
 
@@ -203,7 +210,9 @@
         />
         <AppearanceSettingsSection
           preference={preferences.appearance.theme}
+          density={preferences.appearance.density}
           onchange={changeTheme}
+          ondensitychange={changeDensity}
         />
         <SyncSettingsSection
           {sync}

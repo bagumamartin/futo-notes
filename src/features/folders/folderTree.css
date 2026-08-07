@@ -16,10 +16,10 @@
 .folder-empty-row {
   display: flex;
   align-items: center;
-  height: 48px;
+  height: var(--row-height, 44px);
   /* margin-block only — the shared row-indent rule owns margin-left. */
-  margin-block: 1px;
-  padding: 0 12px;
+  margin-block: var(--row-gap, 1px);
+  padding: 0 var(--row-padding-x, 12px);
   box-sizing: border-box;
   color: var(--color-muted, #888);
   font-size: 0.95rem;
@@ -48,22 +48,21 @@
 }
 .folder-row,
 .note-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
   /* Width (from the shared row-indent rule above) is what forces .note-row —
      a <button> that would otherwise shrink-wrap to its title text — into the
-     same uniform column as the <div>-based rows. */
-  height: 48px;
+     same uniform column as the <div>-based rows.
+     Height, radius, and padding come from the density level (styles/density.css)
+     so every list in the app moves together when the user changes it. */
+  height: var(--row-height, 44px);
   border: none;
-  border-radius: 10px;
+  border-radius: var(--row-radius, 10px);
   background: transparent;
   color: inherit;
   text-align: left;
   cursor: pointer;
-  padding: 0 12px;
+  padding: 0 var(--row-padding-x, 12px);
   /* margin-block only — must not reset the margin-left indent set above. */
-  margin-block: 1px;
+  margin-block: var(--row-gap, 1px);
   box-sizing: border-box;
   user-select: none;
   -webkit-tap-highlight-color: transparent;
@@ -74,6 +73,68 @@
      outline change doesn't trigger reflow/repaint of siblings. Dropped
      p95 frame time noticeably during long drags through 2k-row trees. */
   contain: layout style paint;
+}
+.folder-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+/* The note row is a 3-fact row — title, preview, relative time — laid out on a
+   grid so the density level can rearrange it without changing the markup.
+   Comfortable stacks the preview under the title; compact and dense run it
+   inline between the title and the time. */
+.note-row {
+  display: grid;
+  align-content: center;
+  column-gap: 8px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'title time'
+    'preview preview';
+}
+.note-title {
+  grid-area: title;
+  font-size: var(--row-title-size, 14px);
+  line-height: 1.35;
+  align-self: center;
+}
+.note-time {
+  grid-area: time;
+  font-size: var(--row-meta-size, 11.5px);
+  line-height: 1.35;
+  color: var(--color-muted, #888);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  align-self: center;
+}
+.note-preview-line {
+  grid-area: preview;
+  display: var(--row-preview-display, block);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  font-size: var(--row-preview-size, 12px);
+  line-height: 1.3;
+  color: var(--color-muted, #888);
+  opacity: 0.85;
+  align-self: center;
+}
+:root[data-density='compact'] .note-row,
+:root[data-density='dense'] .note-row {
+  grid-template-columns: minmax(0, max-content) minmax(0, 1fr) auto;
+  grid-template-areas: 'title preview time';
+  column-gap: 8px;
+}
+:root[data-density='compact'] .note-preview-line,
+:root[data-density='dense'] .note-preview-line {
+  display: var(--row-preview-inline-display, block);
+}
+/* Selected/hover already carry the row; a dimmed preview under a selected
+   title just muddies it, so lift it to the same emphasis as the title. */
+.note-row.selected .note-preview-line,
+.note-row.selected .note-time {
+  opacity: 1;
 }
 .folder-row:focus-visible,
 .note-row:focus-visible {
@@ -114,10 +175,12 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 0.95rem;
   color: var(--color-text);
 }
 .folder-name {
+  /* Folder rows track the same type scale as note rows so a mixed tree reads
+     as one list at every density. */
+  font-size: var(--row-title-size, 14px);
   font-weight: 500;
   flex: 1 1 auto;
   min-width: 0;

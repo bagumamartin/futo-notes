@@ -17,5 +17,6 @@
 @import './editor-ux.css';
 @import './fonts.css';
 @import './theme.css';
+@import './density.css';
 @import './stacking.css';
 @import './base.css';

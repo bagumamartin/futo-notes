@@ -60,6 +60,39 @@
   border-right-color: transparent;
 }
 
+.notes-shell.desktop-layout .topband-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 8px;
+  background: var(--color-surface, var(--color-bg));
+}
+
+.notes-shell.desktop-layout .topband-action-btn {
+  width: 28px;
+  height: 28px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-muted, #888);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.15s ease;
+}
+
+.notes-shell.desktop-layout .topband-action-btn:hover {
+  background: color-mix(in srgb, var(--color-bg) 70%, transparent);
+  color: var(--color-text);
+}
+
+.notes-shell.desktop-layout .topband-action-btn.active {
+  background: rgba(var(--primary-rgb), 0.14);
+  color: var(--color-primary-hover);
+}
+
 .notes-shell.desktop-layout .sidebar-toggle-btn {
   flex: 0 0 auto;
   width: 32px;
@@ -117,7 +150,9 @@
 }
 
 .notes-shell.desktop-layout .note-title-row {
-  padding-top: 60px;
+  /* 60px cleared window chrome the top band now owns; the title only needs
+     breathing room from the band. */
+  padding-top: 22px;
   max-width: 740px;
   margin-left: auto;
   margin-right: auto;
@@ -170,23 +205,77 @@
 /* Desktop sidebar — no safe-area insets. The sidebar now starts below the
    top band, so the traffic lights are cleared by the band's chrome gutter and
    the header needs no extra top inset. */
+/* Sidebar chrome diet: the header, search field, and create actions used to
+   spend ~150px of column height before the first note appeared, and the note
+   list reserved another 80px at the bottom for FABs that float over it. On a
+   pointer device that is a phone pattern paying desktop rent — the create
+   actions now sit in flow (see `.fab-row` below) and the reserve is gone. */
 .notes-shell.desktop-layout .sidebar-header {
-  padding: 16px 16px 0;
+  padding: 10px 12px 0;
 }
 
 .notes-shell.desktop-layout .drawer-search-area {
-  padding: 12px 12px 0;
+  padding: 8px 10px 0;
 }
 
 .notes-shell.desktop-layout .notes-drawer .notes-list-scroll {
-  padding: 8px 8px 80px;
+  padding: 4px 6px 12px;
 }
 
-.notes-shell.desktop-layout .notes-drawer .fab {
-  bottom: 16px;
-  right: 16px;
+/* Desktop create actions: an in-flow row under the view selector, not two
+   absolutely-positioned pills stacked on the same corner of the list. */
+.notes-shell.desktop-layout .fab-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px 4px;
 }
+
+.notes-shell.desktop-layout .notes-drawer .fab-row .fab {
+  position: static;
+  height: 28px;
+  flex: 1 1 auto;
+  border-radius: 8px;
+  font-size: 13px;
+  gap: 5px;
+  padding: 0 10px;
+  box-shadow: none;
+}
+
+.notes-shell.desktop-layout .notes-drawer .fab-row .fab-folder {
+  flex: 0 0 auto;
+  padding: 0 9px;
+  background: rgba(var(--ink-rgb), 0.06);
+  color: var(--color-text);
+}
+
+.notes-shell.desktop-layout .notes-drawer .fab-row .fab svg {
+  width: 15px;
+  height: 15px;
+}
+
 .notes-shell.desktop-layout .notes-drawer .settings-fab {
   bottom: 16px;
   left: 16px;
+}
+
+/* Desktop brand line: 22px serif was sized for a phone header. */
+.notes-shell.desktop-layout .brand-text {
+  font-size: 17px;
+}
+
+.notes-shell.desktop-layout .sidebar-settings-btn,
+.notes-shell.desktop-layout .sidebar-collapse-btn {
+  width: 28px;
+  height: 28px;
+}
+
+.notes-shell.desktop-layout .search-button {
+  height: 32px;
+  font-size: 13px;
+  border-radius: 8px;
+}
+
+.notes-shell.desktop-layout .folder-tree-scroll {
+  padding: 4px 6px 12px;
 }

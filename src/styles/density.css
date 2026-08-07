@@ -1,0 +1,56 @@
+/* ===========================
+   UI density
+   ===========================
+   One `data-density` attribute on <html> (see features/system/density.ts)
+   drives every list row's height, type scale, and how many subordinate lines
+   it shows. Rows read these variables instead of hard-coding sizes so the
+   folder tree, tag view, and any future list stay on one grid.
+
+   `--row-layout-*` are the only "switches" here: a row's markup is identical at
+   every level, and the level decides whether the preview sits on its own line
+   (comfortable), inline after the title (compact/dense), or is hidden.
+
+   Unlayered on purpose — same as theme.css. These are custom-property
+   definitions on :root, and keeping them out of @layer(components) means a
+   component rule can consume them without a layer-ordering surprise. */
+
+:root {
+  /* Comfortable — the shipped default. Two lines: title + relative time, then
+     a dimmed preview. Slightly shorter than the old fixed 48px because the
+     second line now earns the height instead of padding it out. */
+  --row-height: 44px;
+  --row-gap: 1px;
+  --row-padding-x: 12px;
+  --row-title-size: 14px;
+  --row-meta-size: 11.5px;
+  --row-preview-size: 12px;
+  --row-preview-display: block;
+  --row-preview-inline-display: none;
+  --row-radius: 10px;
+}
+
+:root[data-density='compact'] {
+  /* One line: title + relative time, preview appended inline when it fits. */
+  --row-height: 30px;
+  --row-gap: 0px;
+  --row-padding-x: 10px;
+  --row-title-size: 13.5px;
+  --row-meta-size: 11px;
+  --row-preview-size: 11.5px;
+  --row-preview-display: none;
+  --row-preview-inline-display: block;
+  --row-radius: 7px;
+}
+
+:root[data-density='dense'] {
+  /* Maximum notes per screen; same three facts, smaller type, no row gap. */
+  --row-height: 24px;
+  --row-gap: 0px;
+  --row-padding-x: 8px;
+  --row-title-size: 12.5px;
+  --row-meta-size: 10.5px;
+  --row-preview-size: 11px;
+  --row-preview-display: none;
+  --row-preview-inline-display: block;
+  --row-radius: 5px;
+}

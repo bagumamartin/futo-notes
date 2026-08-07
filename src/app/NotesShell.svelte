@@ -17,8 +17,11 @@
   import { keyboard } from '$features/editor/keyboard.svelte';
   import { showGlobalToast, currentToastMessage } from '$shared/notifications/toastBus.svelte';
 
+  import NoteOutlineRail from '$features/editor/NoteOutlineRail.svelte';
+
   import DesktopTopBand from './components/DesktopTopBand.svelte';
   import NoteWorkspace, { type EditorApi } from './components/NoteWorkspace.svelte';
+  import ReferencePane from './components/ReferencePane.svelte';
   import { createCurrentNoteActions } from './createCurrentNoteActions.svelte';
   import { createTabNoteTransition } from './createTabNoteTransition';
   import { installNotesShellTestHook } from './installNotesShellTestHook';
@@ -35,6 +38,10 @@
 
   const DEFAULT_SIDEBAR_WIDTH = 280;
   const SIDEBAR_VIEW_KEY = 'futo-notes:sidebarView';
+  // Pane layout is UI state, not a note preference — same localStorage lane as
+  // the sidebar view/collapsed flags rather than `.app-state.json`.
+  const RAIL_OPEN_KEY = 'futo-notes:outlineRailOpen';
+  const SPLIT_NOTE_KEY = 'futo-notes:splitNoteId';
 
   let editor: EditorApi | undefined = $state();
   let noteBody: HTMLElement | undefined = $state();
@@ -45,6 +52,9 @@
   let sidebarView = $state<SidebarView>(readSidebarView());
   let settingsOpen = $state(false);
   let searchOpen = $state(false);
+  let railOpen = $state(readStoredFlag(RAIL_OPEN_KEY));
+  let splitOpen = $state(readStoredString(SPLIT_NOTE_KEY) !== null);
+  let splitNoteId = $state<string | null>(readStoredString(SPLIT_NOTE_KEY));
   let lastWikilinkEditor: EditorApi | undefined;
   let lastWikilinkNoteIds = '';
 
@@ -83,6 +93,11 @@
     reconcileOpenNote: (id, parkedDraft) => reconcileOpenNote(id, parkedDraft),
     navigate,
   });
+
+  const activeNote = $derived(notes.find((note) => note.id === session.originalId) ?? null);
+  // Never show the same note in both columns — a read-only twin of the note
+  // you are typing into is the one pairing that is actively confusing.
+  const splitCandidates = $derived(notes.filter((note) => note.id !== session.originalId));
 
   const sync = createSyncManager({
     session,
@@ -140,6 +155,60 @@
       // Best-effort: localStorage may be unavailable; the default is fine.
     }
     return 'notes';
+  }
+
+  function readStoredFlag(key: string): boolean {
+    try {
+      return localStorage.getItem(key) === 'true';
+    } catch {
+      // Best-effort: localStorage may be unavailable; the default is fine.
+      return false;
+    }
+  }
+
+  function readStoredString(key: string): string | null {
+    try {
+      const stored = localStorage.getItem(key);
+      return stored && stored.length > 0 ? stored : null;
+    } catch {
+      // Best-effort: localStorage may be unavailable; the default is fine.
+      return null;
+    }
+  }
+
+  function writeStored(key: string, value: string | null): void {
+    try {
+      if (value === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, value);
+    } catch {
+      // Best-effort: localStorage may be unavailable; the default is fine.
+    }
+  }
+
+  function toggleOutlineRail(): void {
+    railOpen = !railOpen;
+    writeStored(RAIL_OPEN_KEY, railOpen ? 'true' : 'false');
+  }
+
+  function toggleSplitView(): void {
+    splitOpen = !splitOpen;
+    if (!splitOpen) {
+      splitNoteId = null;
+      writeStored(SPLIT_NOTE_KEY, null);
+      return;
+    }
+    // Opening with nothing chosen yet: seed the most recently modified note
+    // that isn't the one being edited, so the column is useful immediately.
+    if (!splitNoteId) selectSplitNote(splitCandidates[0]?.id ?? null);
+  }
+
+  function selectSplitNote(noteId: string | null): void {
+    splitNoteId = noteId;
+    writeStored(SPLIT_NOTE_KEY, noteId);
+  }
+
+  function jumpToOutlineLine(line: number): void {
+    editor?.revealLine(line);
   }
 
   function writeHash(noteId: string | null): void {
@@ -314,7 +383,15 @@
   style:--vv-offset={`${keyboard.offsetTop}px`}
 >
   {#if isDesktop}
-    <DesktopTopBand {sidebarCollapsed} ontoggle={toggleSidebar} {notes} />
+    <DesktopTopBand
+      {sidebarCollapsed}
+      ontoggle={toggleSidebar}
+      {notes}
+      {splitOpen}
+      {railOpen}
+      ontogglesplit={toggleSplitView}
+      ontogglerail={toggleOutlineRail}
+    />
   {/if}
 
   <div class="desktop-body">
@@ -387,6 +464,25 @@
         </button>
       {/if}
     </main>
+
+    {#if isDesktop && splitOpen}
+      <ReferencePane
+        noteId={splitNoteId}
+        notes={splitCandidates}
+        onselect={selectSplitNote}
+        onclose={toggleSplitView}
+        onopenlink={openWikilink}
+      />
+    {/if}
+
+    {#if isDesktop && railOpen}
+      <NoteOutlineRail
+        content={session.content}
+        note={activeNote}
+        onjump={jumpToOutlineLine}
+        onclose={toggleOutlineRail}
+      />
+    {/if}
   </div>
 </div>
 

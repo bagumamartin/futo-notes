@@ -48,6 +48,16 @@ android {
         versionName = System.getenv("VERSION_NAME") ?: "0.1.0"
         manifestPlaceholders["appLabel"] = "FUTO Notes"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // PROTOTYPE (github#15 "optional compact mode"): pick the note-list row
+        // design at build time so the candidates can be installed side by side on
+        // separate emulators. `./gradlew :app:installDebug -PnoteRowStyle=flat`.
+        // Throwaway — the shipped version becomes a user setting, not a build flag.
+        buildConfigField(
+            "String",
+            "NOTE_ROW_STYLE",
+            "\"${project.findProperty("noteRowStyle") ?: "card"}\"",
+        )
     }
 
     signingConfigs {

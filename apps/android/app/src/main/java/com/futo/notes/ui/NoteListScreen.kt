@@ -74,7 +74,8 @@ import com.futo.notes.ui.components.ConfirmDialog
 import com.futo.notes.ui.components.FolderPickerSheet
 import com.futo.notes.ui.components.MicroLabel
 import com.futo.notes.ui.components.NewFolderDialog
-import com.futo.notes.ui.components.NoteCard
+import com.futo.notes.ui.components.NoteListRow
+import com.futo.notes.ui.components.NoteRowStyle
 import com.futo.notes.ui.components.pressScale
 import com.futo.notes.ui.theme.FutoRadius
 import com.futo.notes.ui.theme.FutoTheme
@@ -227,21 +228,25 @@ internal fun NoteListScreen(
             if (notes.isEmpty()) {
                 Box(Modifier.padding(padding).fillMaxSize()) { EmptyState() }
             } else {
+                // The flat candidates (github#15) paint their own 16.dp inset and
+                // separate themselves with hairlines, so the list must not add a
+                // gap or a second inset on top.
+                val flatRows = NoteRowStyle.current.isFlat
                 LazyColumn(
                     state = listState,
                     contentPadding = PaddingValues(
-                        start = 16.dp,
-                        end = 16.dp,
+                        start = if (flatRows) 0.dp else 16.dp,
+                        end = if (flatRows) 0.dp else 16.dp,
                         top = padding.calculateTopPadding() + 8.dp,
                         bottom = 96.dp,
                     ),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(if (flatRows) 0.dp else 10.dp),
                 ) {
                     items(notes, key = { it.id }) { note ->
                         // Long-press actions menu on each card [list.md:62].
                         var menu by remember { mutableStateOf(false) }
                         Box {
-                            NoteCard(
+                            NoteListRow(
                                 note,
                                 onClick = { onOpenNote(note.id) },
                                 onLongClick = { menu = true },
