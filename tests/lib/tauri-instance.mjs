@@ -9,9 +9,19 @@ import { tmpdir } from 'node:os';
 import { discoverPort, connectWs } from './mcp-client.mjs';
 import { TauriTestClient, waitForTestHooks } from './tauri-test-client.mjs';
 
-export async function startDesktopTauriInstance(name, repoRoot) {
+/**
+ * Launch the desktop debug binary against a private data dir.
+ *
+ * `notesDir` adopts an already-populated vault instead of creating an empty
+ * one, so a harness that measures cold start sees the full vault at launch.
+ */
+export async function startDesktopTauriInstance(
+  name,
+  repoRoot,
+  { notesDir: existingNotesDir } = {},
+) {
   const dataDir = mkdtempSync(join(tmpdir(), `sf-${name}-`));
-  const notesDir = mkdtempSync(join(tmpdir(), `sf-notes-${name}-`));
+  const notesDir = existingNotesDir ?? mkdtempSync(join(tmpdir(), `sf-notes-${name}-`));
 
   writeFileSync(join(dataDir, 'notes-dir-override.json'), JSON.stringify({ notesDir }));
 
@@ -61,8 +71,8 @@ export async function startDesktopTauriInstance(name, repoRoot) {
     ws = await connectWs(port);
     // Probe immediately: the MCP bridge often becomes discoverable only after
     // the webview is already ready. Retries preserve the same 90s CI budget
-    // without charging every successful launch a fixed five-second delay.
-    await waitForTestHooks(ws, name, { initialDelayMs: 0, attempts: 45, intervalMs: 2_000 });
+    // without charging successful launches a coarse readiness-poll delay.
+    await waitForTestHooks(ws, name, { initialDelayMs: 0, attempts: 3_600, intervalMs: 25 });
   } catch (err) {
     proc.kill('SIGKILL');
     throw new Error(`${name}: desktop startup failed — ${err.message}`);

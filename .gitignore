@@ -138,3 +138,8 @@ apps/tauri/src-tauri/redist/
 
 # Scratch verification scripts
 /tmp-*.mjs
+
+# Desktop perf obstacle course: local-only measurements + the cached vault.
+# Numbers are debug-build and machine-specific, so they never belong in git.
+perf-results/
+.perf-course-cache/

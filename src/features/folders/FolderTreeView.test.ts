@@ -183,6 +183,22 @@ describe('FolderTreeView virtualization', () => {
     expect(rowCount()).toBeLessThan(300);
   });
 
+  it('mounts the destination slice inside the scroll event before WebKit can paint a gap', () => {
+    const items = Array.from({ length: 300 }, (_, i) => note(`note-${String(i).padStart(3, '0')}`));
+    mountWithViewport(items, VIEWPORT_PX);
+
+    const scroller = target.querySelector('.folder-tree-scroll') as HTMLElement;
+    let firstIdDuringScroll: string | null = null;
+    scroller.addEventListener('scroll', () => {
+      firstIdDuringScroll = target.querySelector('.note-row')?.getAttribute('data-note-id') ?? null;
+    });
+
+    scroller.scrollTop = 150 * ROW_PITCH;
+    scroller.dispatchEvent(new Event('scroll'));
+
+    expect(firstIdDuringScroll).toBe('note-142');
+  });
+
   it('renders every row when no viewport height is measurable', () => {
     // jsdom's default (clientHeight 0) stands in for the frame before the
     // ResizeObserver first reports: guessing a window there would hide rows a

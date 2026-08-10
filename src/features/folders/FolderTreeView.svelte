@@ -1,7 +1,7 @@
 <script lang="ts">
   import './folderTree.css';
 
-  import { onDestroy } from 'svelte';
+  import { flushSync, onDestroy } from 'svelte';
   import type { NotePreview } from '$shared/types/note';
   import { isFolderOpen, toggleFolderOpen } from './folderExpansion.svelte';
   import { buildFolderTree, flattenFolderTree, type FlatNode, type FolderNode } from './folderTree';
@@ -121,7 +121,14 @@
   const visible = $derived(flat.slice(window_.start, window_.end));
 
   function handleScroll(): void {
-    if (scroller) scrollTop = scroller.scrollTop;
+    if (!scroller) return;
+    // WebKit can paint the new scroll offset before Svelte's normal microtask
+    // flush. With only the old virtual window mounted, a large wheel/thumb
+    // jump then shows spacer-only blank rows for one frame. Mount the
+    // destination slice inside the scroll event so every paint has labels.
+    flushSync(() => {
+      scrollTop = scroller?.scrollTop ?? scrollTop;
+    });
   }
 
   // Two adjacent mounted rows give the real pitch including collapsed margins,

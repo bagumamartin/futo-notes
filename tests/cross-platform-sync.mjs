@@ -17,11 +17,12 @@
  *   - Frontend built with: VITE_INCLUDE_TEST_HOOKS=true pnpm run build
  */
 
-import { writeFileSync, mkdirSync, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { ensureDesktopDebugBinary } from './lib/desktop-binary.mjs';
 import { startDesktopTauriInstance } from './lib/tauri-instance.mjs';
 import { startServer } from './lib/sync-test-server.mjs';
 import { sleep } from './lib/mcp-client.mjs';
@@ -1926,85 +1927,9 @@ process.on('SIGTERM', () => process.exit(1));
 //
 // The harness is meant to be run ad-hoc — user can invoke it regardless of
 // whether the app is open, the server is up, or the emulator is running.
-// We verify/rebuild artifacts here so a stale production build doesn't
-// silently break test-hook detection.
-
-function ensureDesktopDebugBinary() {
-  const binPath = join(REPO_ROOT, 'target', 'debug', 'futo-notes-tauri');
-  if (!existsSync(binPath)) {
-    console.log('Desktop debug binary missing — building with test hooks…');
-    rebuildDesktopBinary();
-    return;
-  }
-  // If dist/ lacks __testSync, the last `cargo tauri build` (or any
-  // `npm run build`) produced a hooks-free bundle. Rebuild — the Rust
-  // codegen embeds whatever dist/ currently contains.
-  const distJs = findDistIndexJs();
-  if (!distJs || !fileContains(distJs, '__testSync')) {
-    console.log('dist/ was built without VITE_INCLUDE_TEST_HOOKS — rebuilding desktop binary…');
-    rebuildDesktopBinary();
-    return;
-  }
-  // Provenance check: `cargo tauri dev` (and plain `cargo build`) write the
-  // SAME target/debug/futo-notes-tauri path, but bake a dev config into it —
-  // a dev-server devUrl and a per-worktree identifier. Launched by this
-  // harness, such a binary loads its UI from a live vite dev server and
-  // shares the WebKit data container with any running dev instance, which
-  // silently corrupts scenarios (empty notes dirs, no-op syncs). Rebuild
-  // whenever the binary on disk is not the one rebuildDesktopBinary() last
-  // produced.
-  const stamp = join(REPO_ROOT, 'target', 'debug', '.harness-binary-stamp');
-  const binMtime = String(statSync(binPath).mtimeMs);
-  if (!existsSync(stamp) || readFileSync(stamp, 'utf8').trim() !== binMtime) {
-    console.log(
-      'Desktop binary was rebuilt outside the harness (likely `cargo tauri dev`) — rebuilding with harness config…',
-    );
-    rebuildDesktopBinary();
-  }
-}
-
-function rebuildDesktopBinary() {
-  // cargo clean -p so the tauri build script re-runs and re-embeds dist/ with
-  // the test hooks: a futo-notes-tauri crate cached from a build without
-  // VITE_INCLUDE_TEST_HOOKS can otherwise re-link a hooks-free binary. This
-  // guard lived in the CI job script; it belongs here so every rebuild —
-  // local or CI — gets it, and CI doesn't pay for a second identical build.
-  runOrThrow('cargo', ['clean', '-p', 'futo-notes-tauri'], {
-    cwd: join(REPO_ROOT, 'apps', 'tauri'),
-  });
-  runOrThrow('cargo', ['tauri', 'build', '--debug', '--no-bundle'], {
-    cwd: join(REPO_ROOT, 'apps', 'tauri'),
-    env: { ...process.env, VITE_INCLUDE_TEST_HOOKS: 'true' },
-  });
-  const binPath = join(REPO_ROOT, 'target', 'debug', 'futo-notes-tauri');
-  writeFileSync(
-    join(REPO_ROOT, 'target', 'debug', '.harness-binary-stamp'),
-    String(statSync(binPath).mtimeMs),
-  );
-}
-
-function findDistIndexJs() {
-  const assetsDir = join(REPO_ROOT, 'dist', 'assets');
-  if (!existsSync(assetsDir)) return null;
-  const files = readdirSync(assetsDir).filter((n) => /^index-.*\.js$/.test(n));
-  if (files.length === 0) return null;
-  return join(assetsDir, files[0]);
-}
-
-function fileContains(path, needle) {
-  try {
-    return readFileSync(path, 'utf8').includes(needle);
-  } catch {
-    return false;
-  }
-}
-
-function runOrThrow(cmd, argv, opts) {
-  const res = spawnSync(cmd, argv, { stdio: 'inherit', ...opts });
-  if (res.status !== 0) {
-    throw new Error(`${cmd} ${argv.join(' ')} failed with exit ${res.status}`);
-  }
-}
+// ensureDesktopDebugBinary (tests/lib/desktop-binary.mjs) verifies/rebuilds
+// the debug binary so a stale production build doesn't silently break
+// test-hook detection.
 
 function killStalePreviewAndClients() {
   // A vite preview left behind by an interrupted previous run will keep port
@@ -2059,7 +1984,7 @@ async function main() {
   // Bootstrap artifacts and clean up stale state from a prior run.
   const bootstrapStartedAt = Date.now();
   killStalePreviewAndClients();
-  ensureDesktopDebugBinary();
+  ensureDesktopDebugBinary(REPO_ROOT);
   timings.bootstrapMs = Date.now() - bootstrapStartedAt;
 
   // Filter scenarios if --scenario is set

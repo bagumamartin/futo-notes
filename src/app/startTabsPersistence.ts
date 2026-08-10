@@ -3,6 +3,7 @@ import { getConfig, saveConfig } from '$lib/platform/tauri';
 import { getAllNotes, whenNotesReady } from '$features/notes/notes.svelte';
 import { clampSidebarWidth } from '$features/sidebar/sidebarWidth';
 import { tabsStore } from '$features/tabs/tabsStore.svelte';
+import { recordPerfEvent } from '$shared/perf/perfEvents';
 
 export const SIDEBAR_COLLAPSED_KEY = 'futo-notes:sidebarCollapsed';
 
@@ -30,6 +31,7 @@ export function startTabsPersistence(deps: TabsPersistenceDeps): () => void {
     if (isTauri) {
       try {
         const config = await getConfig();
+        recordPerfEvent('startup:tabs-config-ready', performance.now());
         if (disposed) return;
         if (typeof config.sidebarWidth === 'number') {
           deps.setSidebarWidth(clampSidebarWidth(config.sidebarWidth));
@@ -41,6 +43,7 @@ export function startTabsPersistence(deps: TabsPersistenceDeps): () => void {
     }
 
     const readiness = await whenNotesReady();
+    recordPerfEvent('startup:tabs-notes-ready', performance.now());
     if (disposed) return;
 
     if (readiness === 'failed') {
@@ -54,6 +57,7 @@ export function startTabsPersistence(deps: TabsPersistenceDeps): () => void {
 
     const validIds = new Set(getAllNotes().map((note) => note.id));
     tabsStore.hydrate(persistedTabs, (id) => validIds.has(id), deps.getRequestedNoteId());
+    recordPerfEvent('startup:tabs-hydrated', performance.now());
     if (disposed) return;
 
     if (isTauri) {
