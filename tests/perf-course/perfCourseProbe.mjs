@@ -31,14 +31,15 @@ export async function waitForPerfCourseHook(client, timeoutMs = 60_000) {
  * WebKit suspends requestAnimationFrame and every paint measurement wedges.
  */
 export async function prepareFrameMeasurementWindow(client, timeoutMs = 10_000) {
-  await client._executeMutation(
+  await client.executeQuickIdempotentMutation(
     `(async () => {
       const currentWindow = window.__TAURI__.window.getCurrentWindow();
+      await currentWindow.show();
+      await currentWindow.unminimize();
       await currentWindow.setFocus();
       return true;
     })()`,
     'focus perf-course window',
-    { timeoutMs },
   );
   await client.waitForCondition(
     `document.visibilityState === 'visible'`,

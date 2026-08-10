@@ -37,6 +37,7 @@ export async function runColdStartLeg({ instanceName, repoRoot, notesDir }) {
 
   return {
     client,
+    launchStartedAt,
     leg: {
       name: COLD_START_LEG_NAME,
       // startup:notes-loaded carries performance.now() at the moment the note
@@ -49,10 +50,10 @@ export async function runColdStartLeg({ instanceName, repoRoot, notesDir }) {
         perfCourseReadyMs,
       },
       samples: { startupEvent: notesLoaded },
-      // The launcher discovers the bridge port and probes for hooks on 2s
-      // polls, so the two wall-clock numbers are quantized to ~2s and are
-      // only useful as a coarse "did launch get much worse" signal.
-      notes: 'wall-clock launch numbers are quantized to the launcher’s 2s polling interval',
+      // These wall clocks include process scheduling, bridge startup, and the
+      // launcher's 25ms discovery/readiness polls. Keep the in-page span as the
+      // precise headline while retaining these as end-to-end diagnostics.
+      notes: 'wall-clock launch numbers include harness startup and 25ms polling granularity',
       events,
     },
   };

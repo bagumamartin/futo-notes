@@ -48,7 +48,11 @@ export async function discoverPort(logFile, timeoutMs = 120_000) {
     } catch {
       // file may not exist yet
     }
-    await sleep(2_000);
+    // The desktop obstacle course measures process spawn through the first
+    // visible editor character. A coarse discovery poll becomes measurement
+    // overhead, so observe the log promptly instead of charging every launch
+    // a fixed two seconds.
+    await sleep(25);
   }
   throw new Error(`MCP bridge port not found in ${logFile} after ${timeoutMs}ms`);
 }

@@ -71,8 +71,8 @@ export async function startDesktopTauriInstance(
     ws = await connectWs(port);
     // Probe immediately: the MCP bridge often becomes discoverable only after
     // the webview is already ready. Retries preserve the same 90s CI budget
-    // without charging every successful launch a fixed five-second delay.
-    await waitForTestHooks(ws, name, { initialDelayMs: 0, attempts: 45, intervalMs: 2_000 });
+    // without charging successful launches a coarse readiness-poll delay.
+    await waitForTestHooks(ws, name, { initialDelayMs: 0, attempts: 3_600, intervalMs: 25 });
   } catch (err) {
     proc.kill('SIGKILL');
     throw new Error(`${name}: desktop startup failed — ${err.message}`);

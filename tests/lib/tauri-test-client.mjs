@@ -90,6 +90,13 @@ export class TauriTestClient {
     return this._executeRead(expression, label);
   }
 
+  // For idempotent mutations that are guaranteed to finish within the MCP
+  // bridge's five-second execute_js budget. Unlike _executeMutation, this does
+  // not add the async-slot poll interval after an already-completed operation.
+  async executeQuickIdempotentMutation(expression, label) {
+    return this._executeRead(expression, label);
+  }
+
   async externalWriteNote(id, content) {
     if (!this.capabilities.supportsHostExternalMutation || !this.notesDir) {
       throw new Error(

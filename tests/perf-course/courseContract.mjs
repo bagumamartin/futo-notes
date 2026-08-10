@@ -6,7 +6,7 @@
 // hill — bump COURSE_VERSION in the same change so history entries recorded
 // under the old course are never silently compared against the new one.
 
-export const COURSE_VERSION = 1;
+export const COURSE_VERSION = 2;
 
 /**
  * Every leg, in the order the runner must execute them. Order is part of the
@@ -16,6 +16,7 @@ export const COURSE_VERSION = 1;
  */
 export const LEG_ORDER = [
   'cold-start',
+  'jot-first-character',
   'open-monster',
   'typing-monster',
   'note-switching',

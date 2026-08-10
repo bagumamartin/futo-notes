@@ -5,7 +5,7 @@
 // thing AGENTS.md calls sacred (M5), so this is the leg that would catch a
 // regression in it.
 
-import { drainPerfEvents } from '../perfCourseProbe.mjs';
+import { drainPerfEvents, prepareFrameMeasurementWindow } from '../perfCourseProbe.mjs';
 import { summarizeDurations } from '../perfSamples.mjs';
 import {
   assertTypingRunIsReal,
@@ -18,6 +18,7 @@ export const TYPING_MONSTER_LEG_NAME = 'typing-monster';
 export const TYPING_MONSTER_KEYSTROKES = 100;
 
 export async function runTypingMonsterLeg(client) {
+  await prepareFrameMeasurementWindow(client);
   const cursor = await placeCursorAtDocumentEnd(client);
   const run = await measureTypingLatency(
     client,

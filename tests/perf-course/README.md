@@ -27,20 +27,21 @@ just perf-course --seed 7 --notes 20000 --keep-vault
 
 ## The legs
 
-| #   | Leg                        | What it measures                                                                                                                     | Headline                                             |
-| --- | -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------- |
-| 1   | `cold-start`               | Launch against a full vault: the app's own `startup:notes-loaded` span plus the harness's wall-clock to hooks-ready                  | notes loaded (ms)                                    |
-| 2   | `open-monster`             | Five opens of the ~2MB `monster` note, each preceded by a medium note so it is a genuine open                                        | monster open p50                                     |
-| 3   | `typing-monster`           | 100 single-character `execCommand('insertText')` keystrokes at the end of the monster note, each timed to the second frame after it  | keystroke p50                                        |
-| 4   | `note-switching`           | Three rounds over ten medium notes; round 1 is first-open, rounds 2–3 are steady state                                               | steady-state open p50                                |
-| 5   | `list-scroll`              | Waits for the main thread to recover from leg 3 (reported as `settleAfterTypingMs`), then runs the app's rAF probe while the 5000-row sidebar is animated top→bottom→top over 4s | frame p95 (+ % of frames over 33.4ms, longest stall) |
-| 6   | `search-engine`            | `__testSearch.search()` — the real store boundary — five times each on a rare (3 notes), mid (50) and common (2000) planted token    | rare-token p50 (+ index warm-up)                     |
-| 7   | `search-ui`                | The popup as a user drives it: Cmd/Ctrl+P, then `checklist` typed a character at a time 150ms apart, harvesting `search:query` spans | UI query p50                                         |
-| 8   | `typing-under-search-load` | Leg 3 again (60 keystrokes) with a background query every 150ms; the number that matters is the delta against leg 3                  | keystroke p50 under load                             |
+| #   | Leg                        | What it measures                                                                                                                                                                 | Headline                                             |
+| --- | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------- |
+| 1   | `cold-start`               | Launch against a full vault: the app's own `startup:notes-loaded` span plus the harness's wall-clock to hooks-ready                                                              | notes loaded (ms)                                    |
+| 2   | `jot-first-character`      | Process spawn → Cmd/Ctrl+N → CodeMirror input → two paint frames, failing unless the character is present in a visible editor; its draft is flushed only after the endpoint      | launch → first visible char                          |
+| 3   | `open-monster`             | Five opens of the ~2MB `monster` note, each preceded by a medium note so it is a genuine open                                                                                    | monster open p50                                     |
+| 4   | `typing-monster`           | 100 single-character `execCommand('insertText')` keystrokes at the end of the monster note, each timed to the second frame after it                                              | keystroke p50                                        |
+| 5   | `note-switching`           | Three rounds over ten medium notes; round 1 is first-open, rounds 2–3 are steady state                                                                                           | steady-state open p50                                |
+| 6   | `list-scroll`              | Waits for the main thread to recover from leg 4 (reported as `settleAfterTypingMs`), then runs the app's rAF probe while the 5000-row sidebar is animated top→bottom→top over 4s | frame p95 (+ % of frames over 33.4ms, longest stall) |
+| 7   | `search-engine`            | `__testSearch.search()` — the real store boundary — five times each on a rare (3 notes), mid (50) and common (2000) planted token                                                | rare-token p50 (+ index warm-up)                     |
+| 8   | `search-ui`                | The popup as a user drives it: Cmd/Ctrl+P, then `checklist` typed a character at a time 150ms apart, harvesting `search:query` spans                                             | UI query p50                                         |
+| 9   | `typing-under-search-load` | Leg 4 again (60 keystrokes) with a background query every 150ms; the number that matters is the delta against leg 4                                                              | keystroke p50 under load                             |
 
 Every leg asserts its own preconditions and **fails red rather than reporting zero samples**: a
 missing `startup:notes-loaded`, a scroll container that is not several screens tall, a typing run
-that did not change the document, an index that never returns the planted notes. Leg 7 is the one
+that did not change the document, an index that never returns the planted notes. Leg 8 is the one
 leg allowed to record a skip — the popup has no test hook and is driven through synthetic events —
 and a skip prints a loud `SKIPPED (reason)` line and is written into the results JSON.
 
@@ -78,16 +79,17 @@ measurement. `perf-results/` and `.perf-course-cache/` are gitignored on purpose
   hill, never as a claim about what shipped users experience.
 - **Same machine only.** CPU model, core count, memory, and thermal state all move the numbers. The
   comparison table refuses to cross hostnames for that reason.
-- **Cold-start wall clocks are coarse.** The shared launcher discovers the bridge port and probes
-  for test hooks on 2s polls, so `testHooksReadyMs`/`perfCourseReadyMs` are quantized to ~2s. The
-  in-page `startup:notes-loaded` span is the precise one, and is the leg's headline.
+- **Cold-start wall clocks include harness work.** The shared launcher discovers the bridge port
+  and probes for test hooks every 25ms, so `testHooksReadyMs`/`perfCourseReadyMs` include process,
+  bridge, and polling overhead. The in-page `startup:notes-loaded` span is the precise one, and is
+  the leg's headline.
 - **Other work on the box lands in the numbers.** Nothing pins CPU or disables turbo. Run the
   course twice before believing a small delta.
 
 ## The course is prescribed
 
 Changing a leg, its parameters, or the vault contract resets the hill: old history entries measured
-different work. `courseContract.mjs` owns `COURSE_VERSION` (currently **1**) and `LEG_ORDER`; the
+different work. `courseContract.mjs` owns `COURSE_VERSION` (currently **2**) and `LEG_ORDER`; the
 runner asserts it executed exactly that order. **Bump `COURSE_VERSION` in the same change that
 alters a leg or the vault** — history comparison keys on it, so bumping is what stops a new course's
 numbers from being silently diffed against the old one's.

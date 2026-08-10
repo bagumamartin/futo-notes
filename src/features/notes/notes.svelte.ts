@@ -134,6 +134,7 @@ export async function initNotes(onStep?: (label: string) => void): Promise<void>
       let observedRevision = projectionRevision;
       await new Promise<void>((resolve) => setTimeout(resolve, 0));
       const bootstrap = await store.bootstrap();
+      onStep?.('initNotes: hydration received');
       for (const warning of bootstrap.warnings) console.warn(`[local-notes] ${warning}`);
       let snapshot = bootstrap.snapshot;
       while (observedRevision !== projectionRevision) {
@@ -141,6 +142,7 @@ export async function initNotes(onStep?: (label: string) => void): Promise<void>
         snapshot = await store.snapshot();
       }
       replaceFromSnapshot(snapshot);
+      onStep?.('initNotes: hydration projected');
       settleNotesReadiness('ready');
       await store.waitUntilSearchReady(searchReadyTimeoutMs);
     })().catch((err) => {

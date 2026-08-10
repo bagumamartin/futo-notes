@@ -32,6 +32,7 @@ import {
 } from './courseResults.mjs';
 import { cloneCourseVault, ensurePristineCourseVault } from './courseVault.mjs';
 import { runColdStartLeg } from './legs/coldStart.mjs';
+import { runJotFirstCharacterLeg } from './legs/jotFirstCharacter.mjs';
 import { runListScrollLeg } from './legs/listScroll.mjs';
 import { runNoteSwitchingLeg } from './legs/noteSwitching.mjs';
 import { runOpenMonsterLeg } from './legs/openMonster.mjs';
@@ -94,6 +95,7 @@ async function runRepetition({ index, manifest, vaultDir, options }) {
     client = coldStart.client;
     spawnedClients.add(client);
     legs.push(reportLeg(coldStart.leg));
+    legs.push(reportLeg(await runJotFirstCharacterLeg(client, coldStart.launchStartedAt)));
 
     legs.push(reportLeg(await runOpenMonsterLeg(client, manifest)));
     const typingMonster = reportLeg(await runTypingMonsterLeg(client));
