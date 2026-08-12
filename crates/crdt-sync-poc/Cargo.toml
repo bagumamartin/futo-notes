@@ -1,0 +1,13 @@
+# PROTOTYPE — throwaway PoC, not part of the futo-notes workspace (see [workspace] below).
+# Question: does the unified CRDT op-log sync model work end-to-end with diamond-types?
+[package]
+name = "crdt-sync-poc"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+diamond-types = { git = "https://github.com/josephg/diamond-types.git", rev = "e143890a596aafdd7ba3e7ae25f9f3749f45acff" }
+
+# Deliberately standalone: keeps the prototype out of the real workspace graph/lockfile.
+[workspace]
