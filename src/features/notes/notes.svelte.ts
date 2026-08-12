@@ -1,7 +1,6 @@
 import type { NotePreview } from '$shared/types/note';
 import type { SearchResultItem } from '$shared/types/search';
 import {
-  currentLocalNoteStore,
   getLocalNoteStore,
   getLocalNoteStoreSync,
   type LocalNoteListingSnapshot,
@@ -318,7 +317,7 @@ export async function refreshNotesAfterSync(
   _deletedIds: string[],
 ): Promise<void> {
   await refreshNotesFromStorage();
-  await currentLocalNoteStore().rescan();
+  await getLocalNoteStoreSync().rescan();
 }
 
 export async function handleExternalFileChange(filename: string): Promise<NotePreview | null> {
@@ -349,7 +348,7 @@ export async function search(query: string): Promise<SearchResultItem[]> {
   // Never let a rejected readiness promise throw out of search — degrade to the
   // store query, which returns empty gracefully when the index isn't ready (A4).
   if (searchReady) await searchReady.catch(() => {});
-  const hits = await currentLocalNoteStore().search(query);
+  const hits = await getLocalNoteStoreSync().search(query);
   const byId = new Map(notesCache.map((note) => [note.id, note]));
   return hits.flatMap((hit) => {
     const note = byId.get(hit.noteId);
