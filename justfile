@@ -508,6 +508,10 @@ factory-down:
 factory-visual *args:
   pnpm exec tsx factory/judge/run.ts run --no-moves --visual-only {{args}}
 
+# PROTOTYPE (throwaway): interactive PoC for CRDT op-log sync — see crates/crdt-sync-poc/README.md
+crdt-poc *args:
+  cd crates/crdt-sync-poc && cargo run -q -- {{args}}
+
 factory-summary:
   @node -e "const r = require('./factory/captures/last-run.json'); \
     console.log(JSON.stringify(r.summary, null, 2)); \
