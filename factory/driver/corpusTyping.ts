@@ -145,6 +145,12 @@ export function installCorpusDriver(view: EditorView, extensions: Extension): vo
 
   const driver: CorpusDriver = {
     async reset() {
+      // A select-all-and-delete, which is a real user action — deliberately NOT
+      // a `setState`, so the view keeps the incremental state it accumulated on
+      // the previous document. That widens what the oracle can catch, at the
+      // cost of making a finding depend on its lane's history: re-run a single
+      // document in isolation with `--doc <content_hash prefix>` to tell the
+      // two apart.
       view.dispatch({
         changes: { from: 0, to: view.state.doc.length, insert: '' },
         selection: EditorSelection.cursor(0),
