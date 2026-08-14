@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { isIgnorableConsoleError } from './checkDoc.ts';
-import { toFailure } from './clusters.ts';
+import { capText, MAX_DETAIL, MAX_EXCERPT, toFailure } from './clusters.ts';
 
 describe('toFailure', () => {
   // The first full sweep filed 18 documents under "timeout" whose real detail
@@ -35,9 +35,26 @@ describe('toFailure', () => {
   });
 
   it('bounds what it copies out of the body', () => {
-    const failure = toFailure('hash', 'z'.repeat(10_000), 'boom');
-    expect(failure.excerpt.length).toBeLessThanOrEqual(200);
-    expect(failure.detail.length).toBeLessThanOrEqual(400);
+    const failure = toFailure('hash', 'z'.repeat(10_000), 'b'.repeat(10_000));
+    expect(failure.excerpt.length).toBeLessThanOrEqual(MAX_EXCERPT);
+    expect(failure.detail.length).toBeLessThanOrEqual(MAX_DETAIL);
+    // The cut must be visible — a silently truncated excerpt reads as if the
+    // document really ended there.
+    expect(failure.excerpt.endsWith('...')).toBe(true);
+  });
+
+  it('leaves a short body and message untouched', () => {
+    const failure = toFailure('hash', 'tiny body', 'tiny message');
+    expect(failure.excerpt).toBe('tiny body');
+    expect(failure.detail).toBe('tiny message');
+  });
+});
+
+describe('capText', () => {
+  it('never exceeds the limit, cut marker included', () => {
+    for (const limit of [4, 10, MAX_EXCERPT, MAX_DETAIL]) {
+      expect(capText('x'.repeat(5_000), limit).length).toBe(limit);
+    }
   });
 });
 

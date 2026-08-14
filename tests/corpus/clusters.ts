@@ -32,6 +32,14 @@ export interface Cluster {
 
 const MAX_SIGNATURE = 160;
 
+// The report's standing promise: a failure carries the corpus content_hash and
+// a bounded excerpt, never a whole body.
+export const MAX_EXCERPT = 200;
+export const MAX_DETAIL = 400;
+
+export const capText = (text: string, limit: number) =>
+  text.length <= limit ? text : text.slice(0, limit - 3) + '...';
+
 /** `U+0000` / `U+2028` / `'a'` — how a codepoint appears in a signature. */
 export function describeCodePoint(text: string, index: number): string {
   if (index >= text.length) return 'EOF';
@@ -133,8 +141,8 @@ export function toFailure(id: string, body: string, message: string): Failure {
     signature: timedOut
       ? 'doc exceeded the per-document budget'
       : normalizeErrorMessage(message.replace(/^page\.evaluate:\s*/, '')),
-    detail: message.slice(0, 400),
-    excerpt: body.slice(0, 200),
+    detail: capText(message, MAX_DETAIL),
+    excerpt: capText(body, MAX_EXCERPT),
   };
 }
 

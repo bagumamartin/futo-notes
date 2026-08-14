@@ -14,7 +14,13 @@
 import type { Page } from 'playwright';
 
 import { runLayoutInvariants } from '../../factory/judge/layoutInvariants.ts';
-import { normalizeErrorMessage, roundTripSignature } from './clusters.ts';
+import {
+  capText as cap,
+  MAX_DETAIL,
+  MAX_EXCERPT,
+  normalizeErrorMessage,
+  roundTripSignature,
+} from './clusters.ts';
 import type { Failure } from './clusters.ts';
 
 export interface PageErrorSink {
@@ -125,14 +131,17 @@ async function setDocAndCompare(page: Page, body: string): Promise<SetDocOutcome
     const shared = Math.min(actual.length, input.length);
     let at = 0;
     while (at < shared && actual.charCodeAt(at) === input.charCodeAt(at)) at += 1;
-    const window100 = (text: string) => text.slice(Math.max(0, at - 100), at + 100);
+    // 45 either side, not 100: the report promises a <=200-char excerpt per
+    // failure, and a round-trip excerpt has to carry BOTH the input and the
+    // output window plus their labels.
+    const window45 = (text: string) => text.slice(Math.max(0, at - 45), at + 45);
     return {
       ok: false,
       at,
       expectedLength: input.length,
       actualLength: actual.length,
-      expectedExcerpt: window100(input),
-      actualExcerpt: window100(actual),
+      expectedExcerpt: window45(input),
+      actualExcerpt: window45(actual),
       // The single code unit at the divergence, kept separate so the cluster
       // signature never depends on how much context we happened to slice.
       expectedAtPoint: input.slice(at, at + 2),
@@ -183,10 +192,12 @@ export async function checkDocument(
       detail:
         `document text changed at index ${at}: ` +
         `length ${outcome.expectedLength} -> ${outcome.actualLength}`,
-      // Both windows are already +/-100 chars around the divergence; this is
-      // the only place a corpus body ever reaches the report, and it is bounded
-      // by construction.
-      excerpt: `in: ${outcome.expectedExcerpt ?? ''} || out: ${outcome.actualExcerpt ?? ''}`,
+      // The only place a corpus body reaches the report, and bounded twice
+      // over: a +/-45 window each side in-page, then the hard cap here.
+      excerpt: cap(
+        `in: ${outcome.expectedExcerpt ?? ''} || out: ${outcome.actualExcerpt ?? ''}`,
+        MAX_EXCERPT,
+      ),
     });
   }
 
@@ -196,8 +207,10 @@ export async function checkDocument(
         id: doc.id,
         check: 'layout-invariant',
         signature: violation.invariant,
-        detail: violation.detail,
-        excerpt: doc.body.slice(0, 200),
+        // The blockquote invariant reports every line's x-position, which ran
+        // to 1,111 chars on real documents.
+        detail: cap(violation.detail, MAX_DETAIL),
+        excerpt: cap(doc.body, MAX_EXCERPT),
       });
     }
   }
@@ -211,8 +224,8 @@ export async function checkDocument(
       id: doc.id,
       check: 'exception',
       signature: normalizeErrorMessage(message),
-      detail: message.slice(0, 400),
-      excerpt: doc.body.slice(0, 200),
+      detail: cap(message, MAX_DETAIL),
+      excerpt: cap(doc.body, MAX_EXCERPT),
     });
   }
 
