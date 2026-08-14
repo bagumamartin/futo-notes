@@ -733,6 +733,16 @@ async function main(): Promise<number> {
           console.log(
             `[${String(completed).padStart(4)}/${sampled.length}] ${note.id.slice(0, 12)} ERROR ${message}`,
           );
+          // The condition that matters is "can a page still load the app",
+          // not "has the pnpm wrapper exited" — pnpm outlives a dead vite by
+          // long enough to turn one event into a hundred identical failures.
+          if (!devDied) {
+            const reachable = await tryFetch(DEV_URL).then(
+              () => true,
+              () => false,
+            );
+            if (!reachable) devDied = `${DEV_URL} stopped answering`;
+          }
           if (devDied) break;
         }
       }

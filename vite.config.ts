@@ -1,8 +1,32 @@
 import { defineConfig } from 'vite';
 import tailwindcss from '@tailwindcss/vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
+import fs from 'fs';
 import path from 'path';
 import { webPort } from './scripts/lib/slot.mjs';
+
+/**
+ * The code-fence grammars, read out of the file that owns them.
+ *
+ * Dev only. Vite discovers a lazily-imported dependency the first time it is
+ * actually requested, and re-optimizing forces a FULL PAGE RELOAD — so opening
+ * a note with a `python` fence reloads the editor mid-session, and a document
+ * with fences in six languages reloads it six times. `just corpus-type` types
+ * thousands of real notes through the dev server and turned that from an
+ * annoyance into a failure: the reload discarded the DEV driver, and repeated
+ * re-optimization killed the dev server outright partway through a run.
+ *
+ * Derived rather than listed, because a hand-copied list is exactly the kind
+ * that goes stale in silence: add a grammar to codeFenceLanguages.ts and this
+ * picks it up.
+ */
+function codeFenceGrammars(): string[] {
+  const source = fs.readFileSync(
+    path.resolve(__dirname, 'src/features/editor/codeFenceLanguages.ts'),
+    'utf8',
+  );
+  return [...source.matchAll(/import\('([^']+)'\)/g)].map((m) => m[1]);
+}
 
 // The CodeMirror packages the editor imports statically. Everything else under
 // `@codemirror`/`@lezer` is a code-fence grammar, reached only through the
@@ -45,6 +69,10 @@ export default defineConfig({
   plugins: [tailwindcss(), svelte()],
   root: '.',
   base: './',
+  // See codeFenceGrammars(): pre-bundle them at server start so no fence can
+  // trigger a mid-session re-optimize + full reload. Dev-server only — the
+  // production build still code-splits them (see manualChunks below).
+  optimizeDeps: { include: codeFenceGrammars() },
   build: {
     target: 'ES2020',
     outDir: 'dist',
