@@ -416,6 +416,8 @@ interface Repro {
   shrunkChars: number;
   evaluations: number;
   exhausted: boolean;
+  /** Did the shrunk text still fail on a page that had seen nothing else? */
+  verified: boolean;
   repro: string;
 }
 
@@ -474,6 +476,16 @@ async function shrinkTopClusters(
           options.docTimeoutMs,
           `shrink ${docId}`,
         );
+        // Same rule as the sweep worker: an editor that threw for THIS
+        // candidate cannot judge the next one. Skipping it here let a poisoned
+        // page answer "still fails" for candidates that do not reproduce at
+        // all, and ddmin duly over-shrank the crash cluster to `[](\n)` — which
+        // round-trips cleanly on a fresh page. The leading space is required.
+        if (failures.some((failure) => failure.check === 'exception')) {
+          const matched = failures.some(matchesCluster);
+          await editor.recycle();
+          return matched;
+        }
         return failures.some(matchesCluster);
       } catch (error) {
         // An in-page crash IS the failure for the exception clusters — the
@@ -490,6 +502,19 @@ async function shrinkTopClusters(
     };
 
     const result = await shrinkDocument(body, stillFails);
+
+    // Re-check the answer on a page that has seen nothing else. A repro that
+    // does not reproduce is worse than no repro: it sends whoever picks it up
+    // chasing a shape the editor never had a problem with. This caught a real
+    // over-shrink, so it stays in as a standing guard rather than a one-off.
+    await editor.recycle();
+    const verified = await stillFails(result.text);
+    if (!verified) {
+      console.warn(
+        `[corpus]   !! shrunk repro does NOT reproduce on a fresh page — reporting it unverified`,
+      );
+    }
+
     repros.push({
       check: cluster.check,
       signature: cluster.signature,
@@ -499,12 +524,15 @@ async function shrinkTopClusters(
       shrunkChars: result.text.length,
       evaluations: result.evaluations,
       exhausted: result.exhausted,
+      verified,
       repro: result.text,
     });
     console.log(
       `[corpus]   -> ${result.text.length} chars in ${result.evaluations} evaluations` +
-        (result.exhausted ? ' (budget exhausted)' : ''),
+        (result.exhausted ? ' (budget exhausted)' : '') +
+        (verified ? ' [verified on a fresh page]' : ' [UNVERIFIED]'),
     );
+    await editor.recycle();
   }
 
   await editor.page.close();
