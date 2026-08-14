@@ -158,6 +158,26 @@ async function tryFetch(url: string): Promise<void> {
   if (!res.ok) throw new Error(`${url} -> ${res.status}`);
 }
 
+/**
+ * Backstop for a wedged page. Every wait in this harness is on a condition
+ * except one: `page.evaluate` has no timeout, so a renderer that stops
+ * answering stalls a 300-document run forever with no output. There is no
+ * condition left to wait on at that point — the page IS the condition — so a
+ * deadline is the honest instrument. Generous enough that a slow document
+ * never trips it, and the timeout is REPORTED, never swallowed.
+ */
+const DOCUMENT_DEADLINE_MS = 300_000;
+
+function withDeadline<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout>;
+  return Promise.race([
+    work.finally(() => clearTimeout(timer)),
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${what} exceeded ${ms / 1000}s`)), ms);
+    }),
+  ]);
+}
+
 async function waitForUrl(url: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -708,12 +728,16 @@ async function main(): Promise<number> {
 
   await Promise.all(
     lanes.map(async (lane) => {
-      const worker = await openWorkerPage(browser);
+      let worker = await openWorkerPage(browser);
       for (const note of lane) {
         if (devDied) break;
         try {
           if (await worker.ensureReady()) recoveries += 1;
-          const result = await runDocument(worker, note, options);
+          const result = await withDeadline(
+            runDocument(worker, note, options),
+            DOCUMENT_DEADLINE_MS,
+            `document ${note.id.slice(0, 12)}`,
+          );
           keystrokes += result.keystrokes;
           comparisons += result.comparisons;
           comparedPositions += result.comparedPositions;
@@ -744,6 +768,12 @@ async function main(): Promise<number> {
             if (!reachable) devDied = `${DEV_URL} stopped answering`;
           }
           if (devDied) break;
+          if (message.includes('exceeded')) {
+            // The abandoned work is still running inside that page. Replace it
+            // rather than hand the next document a renderer we know is stuck.
+            await worker.page.close().catch(() => {});
+            worker = await openWorkerPage(browser);
+          }
         }
       }
       await worker.page.close().catch(() => {});
