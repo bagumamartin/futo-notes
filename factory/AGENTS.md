@@ -60,6 +60,7 @@ Both editors expose the same `__driver` API on their `window`, so the runner is 
 | `factory/driver/protocol.ts` | TS types for `Driver`, `DriverState`, `DriverEvent`, `DecoratedRange`, `ElementKind` |
 | `factory/driver/semanticKind.ts` | Maps raw CSS classes → canonical `ElementKind`. Order matters: marker classes (cm-formatting-*, cm-md-inline-marker) win over text classes (cm-em, cm-strong) |
 | `factory/driver/futoNotes.ts` | Installs `window.__driver` against the live CM6 view in dev builds. Wired from `src/features/editor/MarkdownEditor.svelte` inside the existing `if (import.meta.env.DEV)` block |
+| `factory/driver/corpusTyping.ts` | **Outlives the parity campaign.** Installs `window.__corpusDriver` for `just corpus-type` (`tests/corpus/typing/`): types a document one transaction at a time and compares the live decoration set against a fresh `EditorView` built from the same extension array. No Obsidian involved — it reuses this directory's `extractDecorations` walk, which is why it lives here. Do not remove it with the campaign |
 | `factory/judge/run.ts` | The whole show. Mutates Obsidian's vault registry, launches flatpak Obsidian with CDP, connects via Playwright, installs the Obsidian-side `__driver` in-page, runs the scenario loop, restores the registry on exit |
 | `factory/judge/diff.ts` | `diffStates(sf, ob) → Divergence[]` plus `summarize(reports)` |
 | `factory/judge/layoutInvariants.ts` | SF-only geometric / computed-style assertions — runs in one `page.evaluate` per scenario, surfaces `layout-violation` divergences |
