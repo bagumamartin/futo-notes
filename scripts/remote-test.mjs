@@ -151,6 +151,14 @@ export const CAVEATED = [
       'paint, compositing and IME/timing are not (M22).',
   ],
   [
+    'corpus-type',
+    'drives the CM6 editor in Linux Chromium and needs the corpus dataset ON THE BOX ' +
+      '(~/Developer/futo-notes-ml/dataset/, or $FUTO_CORPUS — env is not propagated, so pass ' +
+      '`--corpus <path>` as a recipe argument if it lives elsewhere). Decoration sets and ' +
+      'document state are engine-independent; the geometric layout invariants it also runs are ' +
+      'not, so a layout violation seen only here deserves a Mac re-check (M22).',
+  ],
+  [
     'test-cross-platform',
     'boots the real Tauri desktop app, which is WebKitGTK on Linux. The assertions are on sync ' +
       'state and files, which are engine-independent — but a rendering regression will not show up here.',
@@ -556,6 +564,9 @@ export const RSYNC_EXCLUDES = [
   '.build-device',
   '.build-device-release',
   'factory/captures',
+  // `just corpus-type` output. Regenerable, and it is the remote run that
+  // WRITES it — shipping the Mac's copy over would overwrite a live report.
+  'corpus-report',
   // The remote's own bookkeeping; deleting it forces a needless pnpm install.
   '.remote-test-pnpm-lock-hash',
 ];
