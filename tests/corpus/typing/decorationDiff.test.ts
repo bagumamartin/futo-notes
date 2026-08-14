@@ -3,8 +3,8 @@ import { describe, expect, it } from 'vitest';
 import type { DecoratedRange, ElementKind } from '../../../factory/driver/protocol.ts';
 import {
   bucketByKind,
+  coalesce,
   compareDecorations,
-  decorationKey,
   describeComparison,
   divergenceSignature,
   withinViewport,
@@ -15,10 +15,29 @@ function range(kind: ElementKind, from: number, to: number, replaced = false): D
   return { from: pos(from), to: pos(to), kind, replaced, classes: [], text: '' };
 }
 
-describe('decorationKey', () => {
-  it('distinguishes replaced widgets from marks over the same range', () => {
-    expect(decorationKey(range('list-marker', 0, 2))).toBe('0..2');
-    expect(decorationKey(range('list-marker', 0, 2, true))).toBe('0..2!');
+describe('coalesce', () => {
+  it('merges touching and overlapping ranges into maximal runs', () => {
+    expect(
+      coalesce([range('bold-text', 0, 1), range('bold-text', 1, 2), range('bold-text', 5, 9)]),
+    ).toEqual(['0..2', '5..9']);
+  });
+
+  it('is order-independent', () => {
+    expect(coalesce([range('bold-text', 5, 9), range('bold-text', 0, 2)])).toEqual([
+      '0..2',
+      '5..9',
+    ]);
+  });
+
+  it('keeps a gap of even one position', () => {
+    expect(coalesce([range('bold-text', 0, 2), range('bold-text', 3, 5)])).toEqual([
+      '0..2',
+      '3..5',
+    ]);
+  });
+
+  it('absorbs a range fully contained in another', () => {
+    expect(coalesce([range('bold-text', 0, 10), range('bold-text', 3, 5)])).toEqual(['0..10']);
   });
 });
 
@@ -34,14 +53,16 @@ describe('withinViewport', () => {
 });
 
 describe('bucketByKind', () => {
-  it('drops unknown kinds and counts duplicates', () => {
-    const buckets = bucketByKind([
-      range('unknown', 0, 1),
-      range('bold-text', 2, 4),
-      range('bold-text', 2, 4),
-    ]);
+  it('drops unknown kinds', () => {
+    const buckets = bucketByKind([range('unknown', 0, 1), range('bold-text', 2, 4)]);
     expect(buckets.has('unknown')).toBe(false);
-    expect(buckets.get('bold-text')?.get('2..4')).toBe(2);
+    expect([...(buckets.get('bold-text') ?? []).keys()]).toEqual(['2..4']);
+  });
+
+  it('never coalesces a replaced widget into a mark over the same text', () => {
+    const buckets = bucketByKind([range('list-marker', 0, 2, true), range('list-marker', 2, 4)]);
+    expect([...(buckets.get('list-marker!') ?? []).keys()]).toEqual(['0..2']);
+    expect([...(buckets.get('list-marker') ?? []).keys()]).toEqual(['2..4']);
   });
 });
 
@@ -63,7 +84,7 @@ describe('compareDecorations', () => {
     const fresh = [range('bold-text', 4, 8)];
     const comparison = compareDecorations(live, fresh);
     expect(comparison.equal).toBe(false);
-    expect(comparison.onlyLive).toEqual([{ kind: 'list-marker', key: '0..2!', count: 1 }]);
+    expect(comparison.onlyLive).toEqual([{ kind: 'list-marker!', key: '0..2', count: 1 }]);
     expect(comparison.onlyFresh).toEqual([]);
   });
 
@@ -72,12 +93,21 @@ describe('compareDecorations', () => {
     expect(comparison.onlyFresh).toEqual([{ kind: 'quote-marker', key: '0..2', count: 1 }]);
   });
 
-  it('is a multiset comparison, not a set comparison', () => {
-    const live = [range('bold-text', 0, 4), range('bold-text', 0, 4)];
-    const fresh = [range('bold-text', 0, 4)];
+  it('is blind to DOM fragmentation — the noise that would swamp a corpus run', () => {
+    // Typing `#` then ` ` leaves the live view with two adjacent heading-marker
+    // spans where a fresh render emits one. Same positions, same kind: equal.
+    const live = [range('heading-marker', 0, 1), range('heading-marker', 1, 2)];
+    const fresh = [range('heading-marker', 0, 2)];
+    expect(compareDecorations(live, fresh).equal).toBe(true);
+  });
+
+  it('still catches a decoration that covers one position too few', () => {
+    const live = [range('heading-marker', 0, 1)];
+    const fresh = [range('heading-marker', 0, 2)];
     const comparison = compareDecorations(live, fresh);
     expect(comparison.equal).toBe(false);
-    expect(comparison.onlyLive).toEqual([{ kind: 'bold-text', key: '0..4', count: 1 }]);
+    expect(comparison.onlyLive).toEqual([{ kind: 'heading-marker', key: '0..1', count: 1 }]);
+    expect(comparison.onlyFresh).toEqual([{ kind: 'heading-marker', key: '0..2', count: 1 }]);
   });
 
   it('treats a moved range as one missing and one extra', () => {
@@ -91,7 +121,7 @@ describe('divergenceSignature', () => {
   it('collapses positions so the same bug at different offsets clusters', () => {
     const a = compareDecorations([range('list-marker', 0, 2, true)], []);
     const b = compareDecorations([range('list-marker', 90, 92, true)], []);
-    expect(divergenceSignature(a)).toBe('+list-marker');
+    expect(divergenceSignature(a)).toBe('+list-marker!');
     expect(divergenceSignature(b)).toBe(divergenceSignature(a));
   });
 

@@ -4,8 +4,10 @@
 // view's decoration set must equal a fresh view's over the identical text and
 // selection. Both sides come from one `extractDecorations` walk, so — unlike
 // factory/judge/diff.ts, which compares FUTO Notes against Obsidian and has to
-// tolerate different decoration strategies — this diff can be exact: bucket by
-// semantic kind, then compare the MULTISET of `from..to|replaced` keys.
+// tolerate different decoration strategies — this diff can be sharp: bucket by
+// (semantic kind, replaced-or-not), coalesce each bucket's ranges into maximal
+// runs, and compare the multisets of runs. The coalescing step is load-bearing;
+// see `coalesce` for why comparing raw spans reports DOM fragmentation as a bug.
 //
 // Pure and browser-safe on purpose: factory/driver/corpusTyping.ts imports it
 // so the equality check runs in-page (one boolean per checkpoint instead of two
@@ -15,8 +17,9 @@
 import type { DecoratedRange } from '../../../factory/driver/protocol.ts';
 
 export interface DecorationDelta {
+  /** Semantic kind, suffixed `!` when the range is a replaced widget. */
   kind: string;
-  /** `from..to` (+`!` when the range is a replaced widget). */
+  /** A coalesced `from..to` run of doc positions carrying that kind. */
   key: string;
   /** How many more of this key the live set had than the fresh set (or vice versa). */
   count: number;
@@ -35,10 +38,6 @@ function usable(d: DecoratedRange): boolean {
   return d.kind !== 'unknown';
 }
 
-export function decorationKey(d: DecoratedRange): string {
-  return `${d.from.pos}..${d.to.pos}${d.replaced ? '!' : ''}`;
-}
-
 /**
  * Restrict to ranges fully inside `[from, to]`. CM6 only renders its viewport,
  * and the live view (inside the app's scroller) and the scratch view do not
@@ -53,18 +52,47 @@ export function withinViewport(
   return decorations.filter((d) => d.from.pos >= from && d.to.pos <= to);
 }
 
-/** kind -> (key -> count). */
+/**
+ * Merge touching or overlapping ranges into maximal runs.
+ *
+ * This is what makes the oracle usable. `extractDecorations` reads the DOM, and
+ * CM6 does NOT guarantee that an incrementally-updated line splits into the
+ * same spans as a freshly-rendered one — typing `#` then ` ` leaves two
+ * adjacent `heading-marker` spans (0..1, 1..2) where a fresh render emits one
+ * (0..2). That is DOM fragmentation, not a decoration difference: the set of
+ * positions carrying the kind is identical. Coalescing collapses it, while a
+ * genuinely missing, extra, or misplaced decoration still changes the runs.
+ */
+export function coalesce(ranges: DecoratedRange[]): string[] {
+  const sorted = ranges
+    .map((d) => ({ from: d.from.pos, to: d.to.pos }))
+    .sort((a, b) => a.from - b.from || a.to - b.to);
+  const runs: Array<{ from: number; to: number }> = [];
+  for (const range of sorted) {
+    const last = runs[runs.length - 1];
+    if (last && range.from <= last.to) last.to = Math.max(last.to, range.to);
+    else runs.push({ ...range });
+  }
+  return runs.map((r) => `${r.from}..${r.to}`);
+}
+
+/** `kind|replaced` -> (coalesced run -> count). */
 export function bucketByKind(decorations: DecoratedRange[]): Map<string, Map<string, number>> {
-  const buckets = new Map<string, Map<string, number>>();
+  const grouped = new Map<string, DecoratedRange[]>();
   for (const d of decorations) {
     if (!usable(d)) continue;
-    let bucket = buckets.get(d.kind);
-    if (!bucket) {
-      bucket = new Map();
-      buckets.set(d.kind, bucket);
-    }
-    const key = decorationKey(d);
-    bucket.set(key, (bucket.get(key) ?? 0) + 1);
+    // Replaced widgets and marks are different phenomena over the same text —
+    // never coalesce one into the other.
+    const bucket = `${d.kind}${d.replaced ? '!' : ''}`;
+    const list = grouped.get(bucket);
+    if (list) list.push(d);
+    else grouped.set(bucket, [d]);
+  }
+  const buckets = new Map<string, Map<string, number>>();
+  for (const [bucket, ranges] of grouped) {
+    const counts = new Map<string, number>();
+    for (const run of coalesce(ranges)) counts.set(run, (counts.get(run) ?? 0) + 1);
+    buckets.set(bucket, counts);
   }
   return buckets;
 }

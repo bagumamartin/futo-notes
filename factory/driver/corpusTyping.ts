@@ -62,7 +62,21 @@ export interface CorpusDriver {
   /** Number of characters typed since the last `reset()`. */
   typed(): number;
   doc(): string;
-  compare(): Promise<CorpusComparison>;
+  /**
+   * Move the caret without changing the document — the transaction shape an
+   * arrow key produces. Reveal decorations are recomputed off selection
+   * changes, so this is how the harness reaches the invalidation paths that
+   * forward-only typing never touches.
+   */
+  select(position: string): Promise<void>;
+  /**
+   * @param optionsJson optional `{"selectionOverride": n}` — build the fresh
+   * view with the cursor at `n` instead of the live cursor. Only the harness's
+   * boot-time self-test uses it: a deliberately different selection MUST make
+   * the comparison unequal, which is the standing proof that a green corpus run
+   * means "no divergence" rather than "the oracle is blind" (M11).
+   */
+  compare(optionsJson?: string): Promise<CorpusComparison>;
 }
 
 const SCRATCH_HOST_ID = '__futo_corpus_scratch_host';
@@ -155,10 +169,24 @@ export function installCorpusDriver(view: EditorView, extensions: Extension): vo
     typed: () => typed,
     doc: () => view.state.doc.toString(),
 
-    async compare() {
+    async select(position) {
+      const pos = Math.max(0, Math.min(Number(position) || 0, view.state.doc.length));
+      view.dispatch({
+        selection: EditorSelection.cursor(pos),
+        userEvent: 'select',
+        scrollIntoView: false,
+      });
+    },
+
+    async compare(optionsJson?: string) {
+      const overrides = optionsJson
+        ? (JSON.parse(optionsJson) as { selectionOverride?: number })
+        : {};
       const liveFocused = view.hasFocus;
       const doc = view.state.doc.toString();
       const main = view.state.selection.main;
+      const anchor = overrides.selectionOverride ?? main.anchor;
+      const head = overrides.selectionOverride ?? main.head;
 
       const host = ensureScratchHost(view);
       sizeScratchHost(view);
@@ -167,7 +195,7 @@ export function installCorpusDriver(view: EditorView, extensions: Extension): vo
         state: EditorState.create({
           doc,
           extensions,
-          selection: EditorSelection.single(main.anchor, main.head),
+          selection: EditorSelection.single(anchor, head),
         }),
         parent: host,
       });

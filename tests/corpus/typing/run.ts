@@ -38,7 +38,7 @@ import {
 } from '../../../factory/judge/layoutInvariants.ts';
 import type { CorpusComparison } from '../../../factory/driver/corpusTyping.ts';
 import { loadCorpus, type CorpusNote } from '../loader.ts';
-import { sampleCorpus, partition } from './sample.ts';
+import { makeRng, sampleCorpus, partition } from './sample.ts';
 import {
   checkpointCounts,
   segmentsBetween,
@@ -70,6 +70,8 @@ interface Options {
   checkpoint: number;
   maxKeys: number;
   workers: number;
+  /** Caret positions probed per checkpoint. 0 disables reveal probing. */
+  caretProbes: number;
   headed: boolean;
 }
 
@@ -92,15 +94,32 @@ export function parseOptions(argv: string[], env: NodeJS.ProcessEnv = process.en
     checkpoint: numberArg(argv, 'checkpoint', 32),
     maxKeys: numberArg(argv, 'max-keys', 4000),
     workers: numberArg(argv, 'workers', Math.min(8, Math.max(1, os.cpus().length >> 2))),
+    caretProbes: argv.includes('--no-caret-probe') ? 0 : numberArg(argv, 'caret-probes', 2),
     headed: argv.includes('--headed'),
   };
+}
+
+/** FNV-1a. Only needs to spread document ids across seeds, not resist anything. */
+function hashString(value: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
 }
 
 // ---------------------------------------------------------------------------
 // Failure records
 // ---------------------------------------------------------------------------
 
-type FailureType = 'decoration-divergence' | 'layout-violation' | 'page-error' | 'console-error';
+type FailureType =
+  | 'decoration-divergence'
+  /** Same oracle, but with the caret parked away from the typing position. */
+  | 'reveal-divergence'
+  | 'layout-violation'
+  | 'page-error'
+  | 'console-error';
 
 interface Failure {
   type: FailureType;
@@ -117,6 +136,8 @@ interface Failure {
   onlyFresh?: CorpusComparison['onlyFresh'];
   viewport?: { from: number; to: number };
   bisected?: boolean;
+  /** For reveal-divergence: where the caret was parked. */
+  caretAt?: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -187,15 +208,10 @@ async function openWorkerPage(browser: Browser): Promise<WorkerPage> {
 // In-page driver calls
 // ---------------------------------------------------------------------------
 
-interface InPageDriver {
-  reset(): Promise<void>;
-  type(text: string): Promise<void>;
-  compare(): Promise<CorpusComparison>;
-  doc(): string;
-}
+type DriverMethod = 'reset' | 'type' | 'compare' | 'doc' | 'select';
 
 function driverOf(page: Page) {
-  const call = <K extends keyof InPageDriver>(method: K, arg?: string) =>
+  const call = (method: DriverMethod, arg?: string) =>
     page.evaluate(
       ([m, a]) => {
         const d = (window as never as { __corpusDriver: Record<string, (x?: string) => unknown> })
@@ -208,9 +224,51 @@ function driverOf(page: Page) {
   return {
     reset: () => call('reset') as Promise<void>,
     type: (text: string) => call('type', text) as Promise<void>,
-    compare: () => call('compare') as Promise<CorpusComparison>,
+    compare: (options?: { selectionOverride: number }) =>
+      call('compare', options ? JSON.stringify(options) : '') as Promise<CorpusComparison>,
     doc: () => call('doc') as Promise<string>,
+    select: (position: number) => call('select', String(position)) as Promise<void>,
   };
+}
+
+/**
+ * Red-proof for the oracle itself, run once before any corpus document.
+ *
+ * A harness whose comparison silently reports "equal" for everything looks
+ * exactly like a clean run (M11). So: type a document with reveal-sensitive
+ * structure, confirm live == fresh, then rebuild the fresh view with the cursor
+ * parked inside the heading marker instead of at the end. That MUST change the
+ * decoration set. If it does not, the capture or the diff is broken and no
+ * result from this run means anything — abort rather than report a green.
+ */
+const SELF_TEST_DOC = '# Heading\n\n- item one\n- item two\n\n> quoted line\n';
+
+async function proveOracleSees(page: Page): Promise<void> {
+  const driver = driverOf(page);
+  await driver.reset();
+  await driver.type(SELF_TEST_DOC);
+
+  const baseline = await driver.compare();
+  if (!baseline.liveFocused) {
+    throw new Error('self-test: the live editor is not focused — every reveal check would be void');
+  }
+  if (!baseline.equal) {
+    throw new Error(
+      `self-test: live and fresh already differ on a trivial document (${describeComparison(baseline)}) — ` +
+        'fix that before trusting any corpus result',
+    );
+  }
+  // Position 2 is inside `# H`: the heading's markers reveal when the caret is
+  // on them, so a fresh view built at that selection must decorate differently.
+  const perturbed = await driver.compare({ selectionOverride: 2 });
+  if (perturbed.equal) {
+    throw new Error(
+      "self-test: moving the fresh view's cursor onto a heading marker did NOT change its " +
+        'decoration set — the oracle is blind and a clean run would prove nothing',
+    );
+  }
+  console.log(`[corpus-type] oracle self-test ok (sees ${divergenceSignature(perturbed)})`);
+  await driver.reset();
 }
 
 // ---------------------------------------------------------------------------
@@ -220,6 +278,11 @@ function driverOf(page: Page) {
 interface DocResult {
   keystrokes: number;
   failures: Failure[];
+  comparisons: number;
+  /** Positions actually compared, summed over checkpoints. */
+  comparedPositions: number;
+  /** Positions that existed at those checkpoints, summed. The denominator. */
+  documentPositions: number;
 }
 
 async function runDocument(
@@ -231,6 +294,9 @@ async function runDocument(
   const text = note.body.slice(0, options.maxKeys);
   const failures: Failure[] = [];
   const seenInvariants = new Set<string>();
+  // Seeded per document so a caret probe that finds a bug is reproducible from
+  // (seed, docId) alone, and so lanes do not share a draw sequence.
+  const probeRng = makeRng(options.seed ^ hashString(note.id));
 
   const recordErrors = () => {
     for (const err of worker.drainErrors()) {
@@ -254,6 +320,9 @@ async function runDocument(
 
   let previousCount = 0;
   let diverged = false;
+  let comparisons = 0;
+  let comparedPositions = 0;
+  let documentPositions = 0;
 
   for (const segment of segments) {
     await driver.type(segment.text);
@@ -261,6 +330,9 @@ async function runDocument(
 
     const comparison = await driver.compare();
     recordErrors();
+    comparisons += 1;
+    comparedPositions += Math.max(0, comparison.viewport.to - comparison.viewport.from);
+    documentPositions += comparison.docLength;
 
     if (!comparison.liveFocused) {
       // Not a product failure and not something to swallow either: every
@@ -284,11 +356,115 @@ async function runDocument(
       diverged = true;
       break; // one pinned failure per document; the rest is downstream noise
     }
+
+    if (options.caretProbes > 0) {
+      const probe = await probeCaret(
+        worker,
+        driver,
+        note,
+        text,
+        segment.to,
+        options,
+        probeRng,
+        seenInvariants,
+      );
+      comparisons += probe.comparisons;
+      comparedPositions += probe.comparedPositions;
+      documentPositions += probe.documentPositions;
+      failures.push(...probe.violations);
+      recordErrors();
+      if (probe.failure) {
+        failures.push(probe.failure);
+        diverged = true;
+        break;
+      }
+    }
+
     previousCount = segment.to;
   }
 
   recordErrors();
-  return { keystrokes: diverged ? previousCount : text.length, failures };
+  return {
+    keystrokes: diverged ? previousCount : text.length,
+    failures,
+    comparisons,
+    comparedPositions,
+    documentPositions,
+  };
+}
+
+/**
+ * Park the caret somewhere behind the typing position and re-run the oracle.
+ *
+ * Forward-only typing never asks the editor to invalidate a decoration because
+ * the CARET moved — which is exactly the invalidation that reveal decorations
+ * (heading markers, list markers, link brackets) depend on, and exactly the bug
+ * class open on `fix/indented-list-marker-decoration`. A selection-only
+ * transaction is what an arrow key produces, so this stays inside "what typing
+ * a document does" while reaching the paths typing alone cannot.
+ *
+ * The caret is returned to the end of the document afterwards, so the next
+ * segment continues appending where it left off.
+ */
+async function probeCaret(
+  worker: WorkerPage,
+  driver: ReturnType<typeof driverOf>,
+  note: CorpusNote,
+  text: string,
+  typedSoFar: number,
+  options: Options,
+  rng: () => number,
+  seenInvariants: Set<string>,
+): Promise<{
+  failure?: Failure;
+  violations: Failure[];
+  comparisons: number;
+  comparedPositions: number;
+  documentPositions: number;
+}> {
+  let comparisons = 0;
+  let comparedPositions = 0;
+  let documentPositions = 0;
+  let failure: Failure | undefined;
+  const violations: Failure[] = [];
+
+  for (let i = 0; i < options.caretProbes && !failure; i += 1) {
+    const at = Math.floor(rng() * (typedSoFar + 1));
+    await driver.select(at);
+    const comparison = await driver.compare();
+    comparisons += 1;
+    comparedPositions += Math.max(0, comparison.viewport.to - comparison.viewport.from);
+    documentPositions += comparison.docLength;
+
+    // The caret-and-marker invariants only mean anything when the caret is on
+    // a marker line, which is precisely what a probe arranges.
+    for (const violation of await runLayoutInvariants(worker.page)) {
+      if (seenInvariants.has(violation.invariant)) continue;
+      seenInvariants.add(violation.invariant);
+      violations.push(layoutFailure(note, text, at, violation));
+    }
+
+    if (!comparison.equal) {
+      const { window, windowFrom } = textWindow(text, at);
+      failure = {
+        type: 'reveal-divergence',
+        docId: note.id,
+        keystrokeIndex: typedSoFar,
+        docLength: text.length,
+        signature: divergenceSignature(comparison),
+        detail: `caret at ${at}: ${describeComparison(comparison)}`,
+        window,
+        windowFrom,
+        onlyLive: comparison.onlyLive,
+        onlyFresh: comparison.onlyFresh,
+        viewport: comparison.viewport,
+        caretAt: at,
+      };
+    }
+  }
+
+  await driver.select(typedSoFar);
+  return { failure, violations, comparisons, comparedPositions, documentPositions };
 }
 
 function layoutFailure(
@@ -371,7 +547,8 @@ async function main(): Promise<number> {
 
   console.log(
     `[corpus-type] corpus=${options.corpus} sample=${options.sample} seed=${options.seed} ` +
-      `checkpoint=${options.checkpoint} max-keys=${options.maxKeys} workers=${options.workers}`,
+      `checkpoint=${options.checkpoint} max-keys=${options.maxKeys} workers=${options.workers} ` +
+      `caret-probes=${options.caretProbes}`,
   );
 
   const sampled = await sampleCorpus(loadCorpus(options.corpus), {
@@ -409,10 +586,29 @@ async function main(): Promise<number> {
   const browser: Browser = await chromium.launch({ headless: !options.headed });
   cleanups.push(() => browser.close());
 
+  const probe = await openWorkerPage(browser);
+  try {
+    await proveOracleSees(probe.page);
+  } catch (err) {
+    for (const fn of cleanups.reverse()) {
+      try {
+        await fn();
+      } catch {
+        /* teardown must not mask the verdict */
+      }
+    }
+    console.error(`[corpus-type] ${err instanceof Error ? err.message : String(err)}`);
+    return 2;
+  }
+  await probe.page.close();
+
   const started = Date.now();
   const lanes = partition(sampled, options.workers);
   let completed = 0;
   let keystrokes = 0;
+  let comparisons = 0;
+  let comparedPositions = 0;
+  let documentPositions = 0;
   const failures: Failure[] = [];
   const infraErrors: string[] = [];
 
@@ -423,6 +619,9 @@ async function main(): Promise<number> {
         try {
           const result = await runDocument(worker, note, options);
           keystrokes += result.keystrokes;
+          comparisons += result.comparisons;
+          comparedPositions += result.comparedPositions;
+          documentPositions += result.documentPositions;
           for (const failure of result.failures) {
             failures.push(failure);
             appendFileSync(FAILURES_PATH, `${JSON.stringify(failure)}\n`);
@@ -470,6 +669,13 @@ async function main(): Promise<number> {
     ).size;
   }
 
+  // What fraction of the typed text the oracle actually got to look at. CM6
+  // renders only its viewport, and the comparison is restricted to the range
+  // BOTH views had rendered — so this is the number that turns "no divergences"
+  // into a claim about the document rather than about an empty intersection.
+  const viewportCoverage =
+    documentPositions > 0 ? Number((comparedPositions / documentPositions).toFixed(4)) : 0;
+
   const byType = (type: FailureType) => failures.filter((f) => f.type === type).length;
   const summary = {
     corpus: options.corpus,
@@ -478,12 +684,16 @@ async function main(): Promise<number> {
     checkpoint: options.checkpoint,
     maxKeys: options.maxKeys,
     workers: options.workers,
+    caretProbes: options.caretProbes,
     documents: completed,
     keystrokes,
+    comparisons,
+    viewportCoverage,
     wallSeconds: Math.round((Date.now() - started) / 1000),
     failures: failures.length,
     byType: {
       'decoration-divergence': byType('decoration-divergence'),
+      'reveal-divergence': byType('reveal-divergence'),
       'layout-violation': byType('layout-violation'),
       'page-error': byType('page-error'),
       'console-error': byType('console-error'),
@@ -494,7 +704,8 @@ async function main(): Promise<number> {
   writeFileSync(SUMMARY_PATH, `${JSON.stringify(summary, null, 2)}\n`);
 
   console.log(
-    `\n[corpus-type] ${completed} docs, ${keystrokes} keystrokes, ${summary.wallSeconds}s, ` +
+    `\n[corpus-type] ${completed} docs, ${keystrokes} keystrokes, ${comparisons} comparisons ` +
+      `covering ${(viewportCoverage * 100).toFixed(1)}% of typed text, ${summary.wallSeconds}s, ` +
       `${failures.length} failures, ${infraErrors.length} infra errors`,
   );
   for (const [signature, cluster] of Object.entries(clusters).sort(
@@ -507,10 +718,22 @@ async function main(): Promise<number> {
   }
   console.log(`[corpus-type] report: ${path.relative(REPO, SUMMARY_PATH)}`);
 
-  // M11: no silent green. Zero keystrokes means the harness never typed, which
-  // is a harness failure wearing a passing run's clothes.
+  // M11: no silent green. Each of these is a way for a broken harness to look
+  // exactly like a clean run.
   if (keystrokes === 0) {
     console.error('[corpus-type] typed 0 keystrokes — the harness did not run.');
+    return 1;
+  }
+  if (comparisons === 0) {
+    console.error('[corpus-type] ran 0 comparisons — nothing was checked.');
+    return 1;
+  }
+  if (viewportCoverage < 0.2) {
+    console.error(
+      `[corpus-type] the oracle only saw ${(viewportCoverage * 100).toFixed(1)}% of the typed ` +
+        'text (viewport intersection). A verdict from that is not worth reporting — shrink ' +
+        '--max-keys or give the editor a taller window.',
+    );
     return 1;
   }
   return failures.length > 0 || infraErrors.length > 0 ? 1 : 0;
