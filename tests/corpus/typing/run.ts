@@ -47,7 +47,7 @@ import {
   findFirstFailingKeystroke,
   textWindow,
 } from './checkpoints.ts';
-import { divergenceSignature, describeComparison } from './decorationDiff.ts';
+import { divergenceSignature, describeComparison, EXCLUDED_KINDS } from './decorationDiff.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '../../..');
@@ -797,6 +797,7 @@ async function main(): Promise<number> {
       'console-error': byType('console-error'),
     },
     devServerDied: devDied,
+    excludedKinds: [...EXCLUDED_KINDS].sort(),
     infraErrors,
     clusters,
   };

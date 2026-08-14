@@ -33,9 +33,28 @@ export interface DecorationComparison {
   onlyFresh: DecorationDelta[];
 }
 
-/** `unknown` carries no semantic information — the factory diff drops it too. */
+/**
+ * Kinds the scratch-view oracle cannot speak for, and exactly why.
+ *
+ * `table-widget`: `interactiveTableEditor`'s state field derives its focus flag
+ * from focus EVENTS (`EditorView.focusChangeEffect`), not from `view.hasFocus`,
+ * and `create()` seeds it `false`. A freshly created state therefore always
+ * believes it is unfocused and renders a table the caret is sitting inside as a
+ * widget, where the live (focused) view correctly shows source. The harness's
+ * `hasFocus` patch covers every reader of `view.hasFocus`; it cannot fabricate a
+ * focus event, so every corpus document containing a table would report a
+ * divergence that says nothing about incremental correctness.
+ *
+ * (The same asymmetry is reachable in the app — `view.setState()` builds a fresh
+ * field while the editor is focused — but that is a product question, not
+ * something this comparison can adjudicate.)
+ *
+ * `unknown`: carries no semantic information; the factory diff drops it too.
+ */
+export const EXCLUDED_KINDS: ReadonlySet<string> = new Set(['unknown', 'table-widget']);
+
 function usable(d: DecoratedRange): boolean {
-  return d.kind !== 'unknown';
+  return !EXCLUDED_KINDS.has(d.kind);
 }
 
 /**

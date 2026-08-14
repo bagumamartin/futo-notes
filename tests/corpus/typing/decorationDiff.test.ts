@@ -4,6 +4,7 @@ import type { DecoratedRange, ElementKind } from '../../../factory/driver/protoc
 import {
   bucketByKind,
   coalesce,
+  EXCLUDED_KINDS,
   compareDecorations,
   describeComparison,
   divergenceSignature,
@@ -57,6 +58,14 @@ describe('bucketByKind', () => {
     const buckets = bucketByKind([range('unknown', 0, 1), range('bold-text', 2, 4)]);
     expect(buckets.has('unknown')).toBe(false);
     expect([...(buckets.get('bold-text') ?? []).keys()]).toEqual(['2..4']);
+  });
+
+  it('drops the kinds the scratch-view oracle cannot speak for', () => {
+    // table-widget: interactiveTableEditor's focus flag comes from focus
+    // EVENTS, so a freshly created state always believes it is unfocused.
+    expect([...EXCLUDED_KINDS].sort()).toEqual(['table-widget', 'unknown']);
+    const buckets = bucketByKind([range('table-widget', 0, 40, true)]);
+    expect(buckets.size).toBe(0);
   });
 
   it('never coalesces a replaced widget into a mark over the same text', () => {
