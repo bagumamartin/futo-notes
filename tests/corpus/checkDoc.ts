@@ -88,6 +88,7 @@ async function setDocAndCompare(page: Page, body: string): Promise<SetDocOutcome
       __cmGetView?: () => {
         state: { doc: { toString(): string } };
         scrollDOM: { scrollTop: number; scrollLeft: number };
+        requestMeasure(): void;
       } | null;
       __driver?: { setDoc(markdown: string): Promise<void> };
     };
@@ -108,6 +109,11 @@ async function setDocAndCompare(page: Page, body: string): Promise<SetDocOutcome
     await w.__driver.setDoc(input);
     view.scrollDOM.scrollTop = 0;
     view.scrollDOM.scrollLeft = 0;
+    // Ask CM6 for a measure pass and give it a frame to land. Without this the
+    // layout invariants can read `getBoundingClientRect` before CM has
+    // re-measured the new document, and under 12 concurrent pages that race
+    // resolves differently run to run.
+    view.requestMeasure();
     // Two frames: the driver awaits one to flush CM's own update cycle; the
     // second lets any decoration/measure pass that reschedules itself settle
     // before we read the document back.

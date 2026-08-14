@@ -159,6 +159,10 @@ async function loadEditorInto(page: Page): Promise<void> {
   await page.evaluate(() => {
     (window as unknown as { __name: (fn: unknown) => unknown }).__name = (fn) => fn;
   });
+  // Glyph metrics decide every x-position the layout invariants compare, and a
+  // page that starts measuring before its webfonts land measures a fallback
+  // face. Wait once per page rather than per document.
+  await page.evaluate(() => document.fonts.ready.then(() => undefined));
 }
 
 /**
