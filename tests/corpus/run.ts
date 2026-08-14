@@ -148,7 +148,7 @@ async function startDevServer(): Promise<() => void> {
   return () => proc.kill('SIGINT');
 }
 
-async function openEditorPage(page: Page): Promise<void> {
+async function loadEditorInto(page: Page): Promise<void> {
   await page.goto(`${DEV_URL}/#/note/new`, { waitUntil: 'domcontentloaded' });
   await page.waitForSelector('.cm-editor', { timeout: 30_000 });
   await page.waitForFunction(() => !!(window as unknown as { __driver?: unknown }).__driver, null, {
@@ -159,6 +159,50 @@ async function openEditorPage(page: Page): Promise<void> {
   await page.evaluate(() => {
     (window as unknown as { __name: (fn: unknown) => unknown }).__name = (fn) => fn;
   });
+}
+
+/**
+ * Load the editor, retrying, and returning a REPLACEMENT page if the old one
+ * cannot be revived.
+ *
+ * 16 pages reloading against one vite dev server occasionally lose a
+ * navigation ("interrupted by another navigation to chrome-error://"). A run
+ * over 31k documents cannot treat that as fatal — it aborted a full sweep at
+ * 5,500 documents, throwing away 18 minutes of remote time for a transient
+ * that costs one page to fix.
+ */
+async function openEditorPage(
+  page: Page,
+  browser: Browser,
+  onIncident: (detail: string) => void,
+): Promise<Page> {
+  let current = page;
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      await loadEditorInto(current);
+      return current;
+    } catch (error) {
+      lastError = error;
+      onIncident(
+        `page reload attempt ${attempt + 1} failed: ${
+          error instanceof Error ? error.message.split('\n')[0] : String(error)
+        }`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+      // A page whose renderer died never recovers; the second attempt onward
+      // gets a fresh one.
+      if (attempt >= 1) {
+        try {
+          await current.close();
+        } catch {
+          /* already gone */
+        }
+        current = await browser.newPage();
+      }
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(String(lastError));
 }
 
 // ---------------------------------------------------------------------------
@@ -208,6 +252,38 @@ interface Progress {
   failedDocs: number;
   perCheck: Record<string, number>;
   startedAt: number;
+  /** Transient harness trouble (page reloads that had to be retried). */
+  incidents: string[];
+}
+
+/**
+ * A page plus the error sink bound to it.
+ *
+ * `page.goto` keeps a page's listeners, so a plain recycle reuses the sink. A
+ * REPLACED page (renderer died) needs a fresh sink, or its errors accumulate
+ * in a listener nobody drains — re-attaching unconditionally would instead
+ * double-count every error after the first recycle.
+ */
+class Editor {
+  private constructor(
+    public page: Page,
+    public errors: PageErrorSink,
+    private readonly browser: Browser,
+    private readonly onIncident: (detail: string) => void,
+  ) {}
+
+  static async open(browser: Browser, onIncident: (detail: string) => void): Promise<Editor> {
+    const page = await openEditorPage(await browser.newPage(), browser, onIncident);
+    return new Editor(page, attachErrorSink(page), browser, onIncident);
+  }
+
+  async recycle(): Promise<void> {
+    const next = await openEditorPage(this.page, this.browser, this.onIncident);
+    if (next !== this.page) {
+      this.page = next;
+      this.errors = attachErrorSink(next);
+    }
+  }
 }
 
 async function sweep(
@@ -223,6 +299,13 @@ async function sweep(
     failedDocs: 0,
     perCheck: {},
     startedAt: Date.now(),
+    incidents: [],
+  };
+  const onIncident = (detail: string) => {
+    // Recorded and printed, never swallowed: a run that silently papered over
+    // fifty dead pages is not a run over 31k documents (M11).
+    progress.incidents.push(detail);
+    console.warn(`[corpus] harness incident: ${detail}`);
   };
   const failures: Failure[] = [];
 
@@ -245,9 +328,7 @@ async function sweep(
   };
 
   async function worker(index: number): Promise<void> {
-    const page = await browser.newPage();
-    const errors: PageErrorSink = attachErrorSink(page);
-    await openEditorPage(page);
+    const editor = await Editor.open(browser, onIncident);
     let sinceRecycle = 0;
 
     for (;;) {
@@ -258,7 +339,7 @@ async function sweep(
 
       try {
         const { failures: docFailures } = await withTimeout(
-          checkDocument(page, errors, { id: doc.id, body }),
+          checkDocument(editor.page, editor.errors, { id: doc.id, body }),
           options.docTimeoutMs,
           `doc ${doc.id}`,
         );
@@ -285,12 +366,12 @@ async function sweep(
       // across documents, and a leak in the app would otherwise show up as
       // "the corpus gets slower near the end" rather than as a finding.
       if (sinceRecycle >= options.recycleEvery) {
-        await openEditorPage(page);
+        await editor.recycle();
         sinceRecycle = 0;
       }
     }
 
-    await page.close();
+    await editor.page.close();
     void index;
   }
 
@@ -332,6 +413,7 @@ async function shrinkTopClusters(
   options: Options,
   clusters: Cluster[],
   topN: number,
+  onIncident: (detail: string) => void,
 ): Promise<Repro[]> {
   const chosen = clusters.slice(0, topN);
   if (!chosen.length) return [];
@@ -340,9 +422,7 @@ async function shrinkTopClusters(
   console.log(`[corpus] re-reading the corpus for ${ids.size} cluster representative(s)`);
   const bodies = await fetchBodies(options.corpus, ids);
 
-  const page = await browser.newPage();
-  const errors = attachErrorSink(page);
-  await openEditorPage(page);
+  const editor = await Editor.open(browser, onIncident);
 
   const repros: Repro[] = [];
   for (const cluster of chosen) {
@@ -367,7 +447,7 @@ async function shrinkTopClusters(
       if (candidate === '') return false;
       try {
         const { failures } = await withTimeout(
-          checkDocument(page, errors, { id: docId, body: candidate }),
+          checkDocument(editor.page, editor.errors, { id: docId, body: candidate }),
           options.docTimeoutMs,
           `shrink ${docId}`,
         );
@@ -381,7 +461,7 @@ async function shrinkTopClusters(
         const message = error instanceof Error ? error.message : String(error);
         const matched = matchesCluster(toFailure(docId, candidate, message));
         // A crashed page cannot measure the next candidate honestly.
-        await openEditorPage(page);
+        await editor.recycle();
         return matched;
       }
     };
@@ -404,7 +484,7 @@ async function shrinkTopClusters(
     );
   }
 
-  await page.close();
+  await editor.page.close();
   return repros;
 }
 
@@ -430,6 +510,11 @@ function printSummary(
       `${options.workers} workers)`,
   );
   console.log('per check  ' + (JSON.stringify(progress.perCheck) || '{}'));
+  if (progress.incidents.length) {
+    console.log(
+      `incidents  ${progress.incidents.length} transient harness retries (see summary.json)`,
+    );
+  }
   console.log('\ntop clusters');
   for (const cluster of clusters.slice(0, 15)) {
     console.log(
@@ -471,7 +556,10 @@ async function main(): Promise<number> {
     ({ progress, failures } = await sweep(browser, options, failuresOut));
     clusters = clusterFailures(failures);
     if (options.shrink) {
-      repros = await shrinkTopClusters(browser, options, clusters, options.shrinkTop);
+      repros = await shrinkTopClusters(browser, options, clusters, options.shrinkTop, (detail) => {
+        progress.incidents.push(detail);
+        console.warn(`[corpus] harness incident: ${detail}`);
+      });
     }
   } finally {
     await browser.close();
@@ -493,6 +581,7 @@ async function main(): Promise<number> {
           failing: progress.failedDocs,
         },
         failuresPerCheck: progress.perCheck,
+        harnessIncidents: progress.incidents,
         clusters,
         repros,
       },
