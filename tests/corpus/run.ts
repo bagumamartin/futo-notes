@@ -29,9 +29,10 @@ import { chromium, type Browser, type Page } from 'playwright';
 // @ts-expect-error - slot.mjs is plain JS shared with the shell tooling.
 import { webPort } from '../../scripts/lib/slot.mjs';
 import { attachErrorSink, checkDocument, type PageErrorSink } from './checkDoc.ts';
-import { clusterFailures, type Cluster, type Failure } from './clusters.ts';
+import { clusterFailures, toFailure, type Cluster, type Failure } from './clusters.ts';
 import { loadCorpus, normalizeLineEndings, type CorpusDoc } from './loader.ts';
 import { shrinkDocument } from './shrink.ts';
+import { sweepVerdict } from './verdict.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, '../..');
@@ -46,11 +47,6 @@ const DEFAULT_CORPUS = path.join(
   'Developer/futo-notes-ml/dataset/notes_corpus.jsonl.gz',
 );
 
-// The corpus is 30,995 documents. A run that quietly processed 300 of them and
-// exited green would be the exact silent pass M11 exists to prevent, so a full
-// run asserts an order of magnitude before it is allowed to succeed.
-const EXPECT_MIN_FULL_RUN = 25_000;
-
 interface Options {
   corpus: string;
   max?: number;
@@ -59,6 +55,7 @@ interface Options {
   recycleEvery: number;
   docTimeoutMs: number;
   shrink: boolean;
+  shrinkTop: number;
   expectMin?: number;
 }
 
@@ -78,15 +75,22 @@ function parseOptions(argv: string[]): Options {
   const unknown = argv.filter(
     (arg, i) =>
       arg.startsWith('--') &&
-      !['max', 'offset', 'workers', 'recycle', 'timeout', 'expect-min', 'no-shrink'].includes(
-        arg.slice(2),
-      ) &&
+      ![
+        'max',
+        'offset',
+        'workers',
+        'recycle',
+        'timeout',
+        'expect-min',
+        'shrink-top',
+        'no-shrink',
+      ].includes(arg.slice(2)) &&
       i >= 0,
   );
   if (unknown.length) {
     throw new Error(
       `unknown option(s): ${unknown.join(', ')}. ` +
-        'Supported: --max --offset --workers --recycle --timeout --expect-min --no-shrink',
+        'Supported: --max --offset --workers --recycle --timeout --expect-min --shrink-top --no-shrink',
     );
   }
 
@@ -98,6 +102,7 @@ function parseOptions(argv: string[]): Options {
     recycleEvery: number('recycle', 500)!,
     docTimeoutMs: number('timeout', 45_000)!,
     shrink: !argv.includes('--no-shrink'),
+    shrinkTop: number('shrink-top', 3)!,
     expectMin: number('expect-min'),
   };
 }
@@ -261,17 +266,14 @@ async function sweep(
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (message.startsWith('corpus harness fault')) throw error;
-        record([
-          {
-            id: doc.id,
-            check: 'timeout',
-            signature: 'doc exceeded the per-document budget',
-            detail: message.slice(0, 400),
-            excerpt: body.slice(0, 200),
-          },
-        ]);
-        // The page is in an unknown state after a hung evaluate; a fresh load
-        // is the only way to be sure the NEXT document is measured honestly.
+        // A rejected page.evaluate is NOT a timeout. The first full run filed
+        // 18 documents under "timeout" whose real detail was `RangeError:
+        // Decorations that replace line breaks may not be specified via
+        // plugins` — a hard editor crash, and the single most interesting
+        // product finding of the run, hidden behind the wrong check name.
+        record([toFailure(doc.id, body, message)]);
+        // The page is in an unknown state after a failed/hung evaluate; a
+        // fresh load is the only way to measure the NEXT document honestly.
         sinceRecycle = options.recycleEvery;
       }
 
@@ -329,7 +331,7 @@ async function shrinkTopClusters(
   browser: Browser,
   options: Options,
   clusters: Cluster[],
-  topN = 3,
+  topN: number,
 ): Promise<Repro[]> {
   const chosen = clusters.slice(0, topN);
   if (!chosen.length) return [];
@@ -458,7 +460,7 @@ async function main(): Promise<number> {
     ({ progress, failures } = await sweep(browser, options, failuresOut));
     clusters = clusterFailures(failures);
     if (options.shrink) {
-      repros = await shrinkTopClusters(browser, options, clusters);
+      repros = await shrinkTopClusters(browser, options, clusters, options.shrinkTop);
     }
   } finally {
     await browser.close();
@@ -491,28 +493,25 @@ async function main(): Promise<number> {
   printSummary(options, progress, clusters, repros, wallSeconds);
 
   // M11: a sweep that read nothing, or a fraction of what it should have, must
-  // fail red rather than report a clean corpus.
-  const expectMin = options.expectMin ?? (options.max === undefined ? EXPECT_MIN_FULL_RUN : 1);
-  if (progress.processed === 0) {
-    console.error(`FAIL: processed 0 documents — is ${options.corpus} present and readable?`);
-    return 1;
-  }
-  if (progress.processed < expectMin) {
+  // fail red rather than report a clean corpus. The decision lives in
+  // verdict.ts so it can be unit-tested rather than merely believed.
+  const verdict = sweepVerdict({
+    processed: progress.processed,
+    failureCount: failures.length,
+    max: options.max,
+    expectMin: options.expectMin,
+  });
+  if (verdict.code === 0) {
+    console.log(`PASS: ${verdict.reason}.`);
+  } else {
     console.error(
-      `FAIL: processed ${progress.processed} documents but expected at least ${expectMin} ` +
-        '(short read — do not treat this as a clean corpus)',
+      `FAIL: ${verdict.reason}` +
+        (failures.length
+          ? ` across ${progress.failedDocs} document(s) in ${clusters.length} cluster(s).`
+          : ` (corpus ${options.corpus}).`),
     );
-    return 1;
   }
-  if (failures.length) {
-    console.error(
-      `FAIL: ${failures.length} failure(s) across ${progress.failedDocs} document(s) ` +
-        `in ${clusters.length} cluster(s).`,
-    );
-    return 1;
-  }
-  console.log(`PASS: ${progress.processed} documents, no failures.`);
-  return 0;
+  return verdict.code;
 }
 
 main().then(
