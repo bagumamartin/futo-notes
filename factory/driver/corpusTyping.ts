@@ -69,6 +69,8 @@ export interface CorpusDriver {
    * forward-only typing never touches.
    */
   select(position: string): Promise<void>;
+  /** Replace the state with a freshly created one (the `openNote` shape). */
+  openFresh(json: string): Promise<void>;
   /**
    * @param optionsJson optional `{"selectionOverride": n}` — build the fresh
    * view with the cursor at `n` instead of the live cursor. Only the harness's
@@ -174,6 +176,24 @@ export function installCorpusDriver(view: EditorView, extensions: Extension): vo
 
     typed: () => typed,
     doc: () => view.state.doc.toString(),
+
+    /**
+     * Replace the whole editor state with a FRESHLY CREATED one, the way
+     * `openNote` does — `EditorState.create`, not a transaction. State fields
+     * that seed themselves in `create()` start over here, which is the
+     * difference a repro recording needs to show.
+     *
+     * @param json `{"doc": "...", "at": <caret offset>}`
+     */
+    async openFresh(json) {
+      const { doc, at } = JSON.parse(json ?? '{}') as { doc: string; at: number };
+      const state = EditorState.create({
+        doc,
+        extensions,
+        selection: EditorSelection.cursor(Math.max(0, Math.min(at, doc.length))),
+      });
+      view.setState(state);
+    },
 
     async select(position) {
       const pos = Math.max(0, Math.min(Number(position) || 0, view.state.doc.length));
