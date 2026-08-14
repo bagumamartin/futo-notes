@@ -19,6 +19,8 @@
 // Usage (see `just corpus-type`):
 //   tsx tests/corpus/typing/run.ts [--sample N] [--seed S] [--checkpoint K]
 //                                 [--max-keys M] [--workers W] [--corpus PATH]
+//                                 [--caret-probes N | --no-caret-probe]
+//                                 [--doc <content_hash prefix>]   # re-run one
 //
 // Corpus text never enters this repo: reports carry the dataset's content_hash,
 // a keystroke index, and a ≤200-character window, never a body.
@@ -65,6 +67,11 @@ const DEFAULT_CORPUS = path.join(
 
 interface Options {
   corpus: string;
+  /**
+   * content_hash prefix. Skips sampling and runs just that document — how a
+   * report line ("docId 12ab… @1600") gets turned back into a live repro.
+   */
+  doc?: string;
   sample: number;
   seed: number;
   checkpoint: number;
@@ -87,8 +94,10 @@ function numberArg(argv: string[], name: string, fallback: number): number {
 
 export function parseOptions(argv: string[], env: NodeJS.ProcessEnv = process.env): Options {
   const corpusFlag = argv.indexOf('--corpus');
+  const docFlag = argv.indexOf('--doc');
   return {
     corpus: corpusFlag !== -1 ? argv[corpusFlag + 1] : (env.FUTO_CORPUS ?? DEFAULT_CORPUS),
+    doc: docFlag !== -1 ? argv[docFlag + 1] : undefined,
     sample: numberArg(argv, 'sample', 300),
     seed: numberArg(argv, 'seed', 1337),
     checkpoint: numberArg(argv, 'checkpoint', 32),
@@ -579,6 +588,15 @@ async function bisect(
 // Run
 // ---------------------------------------------------------------------------
 
+/** Every corpus note whose content_hash starts with `prefix`. */
+async function findDocuments(corpus: string, prefix: string): Promise<CorpusNote[]> {
+  const found: CorpusNote[] = [];
+  for await (const note of loadCorpus(corpus)) {
+    if (note.id.startsWith(prefix)) found.push(note);
+  }
+  return found;
+}
+
 async function main(): Promise<number> {
   const options = parseOptions(process.argv.slice(2));
 
@@ -594,17 +612,27 @@ async function main(): Promise<number> {
       `caret-probes=${options.caretProbes}`,
   );
 
-  const sampled = await sampleCorpus(loadCorpus(options.corpus), {
-    size: options.sample,
-    seed: options.seed,
-    minBodyLength: 16,
-  });
+  const sampled = options.doc
+    ? await findDocuments(options.corpus, options.doc)
+    : await sampleCorpus(loadCorpus(options.corpus), {
+        size: options.sample,
+        seed: options.seed,
+        minBodyLength: 16,
+      });
   // M11: an empty sample must fail red, not report a clean run.
   if (sampled.length === 0) {
-    console.error('[corpus-type] sampled 0 documents — nothing was tested.');
+    console.error(
+      options.doc
+        ? `[corpus-type] no document in the corpus has id prefix '${options.doc}'.`
+        : '[corpus-type] sampled 0 documents — nothing was tested.',
+    );
     return 1;
   }
-  console.log(`[corpus-type] sampled ${sampled.length} documents`);
+  console.log(
+    options.doc
+      ? `[corpus-type] ${sampled.length} document(s) matching '${options.doc}'`
+      : `[corpus-type] sampled ${sampled.length} documents`,
+  );
 
   // Emptied now, written once at the end. Appending a failure line mid-run was
   // the cause of 130 "infra errors" in the first 300-document jfedora run:
