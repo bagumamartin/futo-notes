@@ -24,7 +24,7 @@
 // a keystroke index, and a ≤200-character window, never a body.
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { mkdirSync, rmSync, writeFileSync, appendFileSync, existsSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -167,10 +167,15 @@ interface WorkerPage {
   /** Errors seen since the last drain, with the keystroke index at the time. */
   drainErrors(): Array<{ type: 'page-error' | 'console-error'; message: string; at: number }>;
   setKeystroke(n: number): void;
+  /** Reload if the DEV driver has gone. Returns true if a recovery happened. */
+  ensureReady(): Promise<boolean>;
 }
 
 async function openWorkerPage(browser: Browser): Promise<WorkerPage> {
-  const page = await browser.newPage();
+  // Tall on purpose: CM6 renders only its viewport and the oracle can only
+  // speak for the range BOTH views rendered, so a short window quietly shrinks
+  // what a 4,000-character document actually gets checked (58.9% -> higher).
+  const page = await browser.newPage({ viewport: { width: 1280, height: 2400 } });
   let keystroke = 0;
   const errors: Array<{ type: 'page-error' | 'console-error'; message: string; at: number }> = [];
 
@@ -182,7 +187,36 @@ async function openWorkerPage(browser: Browser): Promise<WorkerPage> {
     errors.push({ type: 'console-error', message: msg.text().slice(0, 500), at: keystroke });
   });
 
-  await page.goto(`${DEV_URL}/#/note/new`, { waitUntil: 'domcontentloaded' });
+  await loadEditor(page, errors);
+
+  return {
+    page,
+    drainErrors: () => errors.splice(0, errors.length),
+    setKeystroke: (n) => {
+      keystroke = n;
+    },
+    async ensureReady() {
+      const alive = await page
+        .evaluate(() => Boolean((window as never as { __corpusDriver?: unknown }).__corpusDriver))
+        .catch(() => false);
+      if (alive) return false;
+      // The driver is installed by the editor component, so anything that
+      // remounts or reloads the page takes it with it. Re-establish the
+      // condition instead of failing every remaining document in this lane.
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await loadEditor(page, errors);
+      return true;
+    },
+  };
+}
+
+async function loadEditor(
+  page: Page,
+  errors: Array<{ type: 'page-error' | 'console-error'; message: string; at: number }>,
+): Promise<void> {
+  if (!page.url().includes('#/note/new')) {
+    await page.goto(`${DEV_URL}/#/note/new`, { waitUntil: 'domcontentloaded' });
+  }
   await page.waitForSelector('.cm-editor', { timeout: 60_000 });
   try {
     await page.waitForFunction(
@@ -211,14 +245,6 @@ async function openWorkerPage(browser: Browser): Promise<WorkerPage> {
   // A real CDP click, not `view.focus()`: reveal decorations key off
   // `hasFocus`, which needs the contentDOM to be the document's activeElement.
   await page.click('.cm-content');
-
-  return {
-    page,
-    drainErrors: () => errors.splice(0, errors.length),
-    setKeystroke: (n) => {
-      keystroke = n;
-    },
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -580,9 +606,14 @@ async function main(): Promise<number> {
   }
   console.log(`[corpus-type] sampled ${sampled.length} documents`);
 
+  // Emptied now, written once at the end. Appending a failure line mid-run was
+  // the cause of 130 "infra errors" in the first 300-document jfedora run:
+  // corpus-report/ lives inside the project, Vite's dev-server watcher sees the
+  // write, forces an HMR reload, and the reload takes the DEV driver with it —
+  // so every remaining document in that lane died on `__corpusDriver` being
+  // undefined. The harness must not perturb the app it is measuring.
   rmSync(REPORT_DIR, { recursive: true, force: true });
   mkdirSync(REPORT_DIR, { recursive: true });
-  writeFileSync(FAILURES_PATH, '');
 
   const cleanups: Array<() => void | Promise<void>> = [];
   let devProc: ChildProcess | null = null;
@@ -626,6 +657,7 @@ async function main(): Promise<number> {
   let comparisons = 0;
   let comparedPositions = 0;
   let documentPositions = 0;
+  let recoveries = 0;
   const failures: Failure[] = [];
   const infraErrors: string[] = [];
 
@@ -634,15 +666,13 @@ async function main(): Promise<number> {
       const worker = await openWorkerPage(browser);
       for (const note of lane) {
         try {
+          if (await worker.ensureReady()) recoveries += 1;
           const result = await runDocument(worker, note, options);
           keystrokes += result.keystrokes;
           comparisons += result.comparisons;
           comparedPositions += result.comparedPositions;
           documentPositions += result.documentPositions;
-          for (const failure of result.failures) {
-            failures.push(failure);
-            appendFileSync(FAILURES_PATH, `${JSON.stringify(failure)}\n`);
-          }
+          failures.push(...result.failures);
           completed += 1;
           const worst = result.failures[0];
           console.log(
@@ -670,6 +700,8 @@ async function main(): Promise<number> {
       /* teardown must not mask the verdict */
     }
   }
+
+  writeFileSync(FAILURES_PATH, failures.map((f) => `${JSON.stringify(f)}\n`).join(''));
 
   const clusters: Record<string, { count: number; documents: number; example: Failure }> = {};
   for (const failure of failures) {
@@ -704,6 +736,7 @@ async function main(): Promise<number> {
     caretProbes: options.caretProbes,
     documents: completed,
     keystrokes,
+    driverRecoveries: recoveries,
     comparisons,
     viewportCoverage,
     wallSeconds: Math.round((Date.now() - started) / 1000),
