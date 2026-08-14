@@ -85,14 +85,29 @@ interface SetDocOutcome {
 async function setDocAndCompare(page: Page, body: string): Promise<SetDocOutcome> {
   return (await page.evaluate(async (input: string) => {
     const w = window as unknown as {
-      __cmGetView?: () => { state: { doc: { toString(): string } } } | null;
+      __cmGetView?: () => {
+        state: { doc: { toString(): string } };
+        scrollDOM: { scrollTop: number; scrollLeft: number };
+      } | null;
       __driver?: { setDoc(markdown: string): Promise<void> };
     };
     const view = w.__cmGetView?.();
     if (!view) return { fatal: 'window.__cmGetView returned no view' };
     if (!w.__driver) return { fatal: 'window.__driver is missing' };
 
+    // Park the scroller at the top BEFORE the new document goes in. A reused
+    // page inherits the previous document's scroll offset, and CM6 only builds
+    // decorations for the rendered viewport — so which lines get measured (and
+    // therefore whether a geometry invariant fires) depended on how long the
+    // PREVIOUS document happened to be. Two full 31k runs disagreed by ~600
+    // documents on the top layout cluster because of it; round-trip and
+    // exception counts, which do not read geometry, matched exactly.
+    view.scrollDOM.scrollTop = 0;
+    view.scrollDOM.scrollLeft = 0;
+
     await w.__driver.setDoc(input);
+    view.scrollDOM.scrollTop = 0;
+    view.scrollDOM.scrollLeft = 0;
     // Two frames: the driver awaits one to flush CM's own update cycle; the
     // second lets any decoration/measure pass that reschedules itself settle
     // before we read the document back.

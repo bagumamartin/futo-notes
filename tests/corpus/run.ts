@@ -360,6 +360,9 @@ async function shrinkTopClusters(
     // The predicate is signature-specific on purpose: "does anything fail?"
     // would happily shrink one bug into a different one and report a repro
     // that never reproduced what it claims to.
+    const matchesCluster = (failure: Failure) =>
+      failure.check === cluster.check && failure.signature === cluster.signature;
+
     const stillFails = async (candidate: string): Promise<boolean> => {
       if (candidate === '') return false;
       try {
@@ -368,10 +371,18 @@ async function shrinkTopClusters(
           options.docTimeoutMs,
           `shrink ${docId}`,
         );
-        return failures.some((f) => f.check === cluster.check && f.signature === cluster.signature);
-      } catch {
+        return failures.some(matchesCluster);
+      } catch (error) {
+        // An in-page crash IS the failure for the exception clusters — the
+        // whole reason we want to shrink them. Treating a rejected evaluate as
+        // "no failure" made the predicate false even for the unmodified
+        // document, so `shrinkDocument`'s self-check bailed and both crash
+        // clusters were reported at their original size (1448 and 812 chars).
+        const message = error instanceof Error ? error.message : String(error);
+        const matched = matchesCluster(toFailure(docId, candidate, message));
+        // A crashed page cannot measure the next candidate honestly.
         await openEditorPage(page);
-        return false;
+        return matched;
       }
     };
 
