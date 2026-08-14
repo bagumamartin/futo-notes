@@ -122,6 +122,10 @@ handoff/
 # Verification
 test-screenshots
 
+# Corpus sweep output (`just corpus-sweep`). Regenerable, and derived from a
+# corpus repo whose text must never be committed here.
+corpus-report/
+
 # Perf harness output (regenerable). perf-results is already excluded from
 # remote runs (RSYNC_EXCLUDES in scripts/remote-test.mjs); .perf-course-cache
 # is ~47MB of seeded vaults rebuilt on demand.

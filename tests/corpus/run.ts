@@ -1,0 +1,524 @@
+#!/usr/bin/env node
+// Tier 1 of corpus-scale QA: paste every document in the offline notes corpus
+// through the REAL CM6 live-preview editor and assert the oracles that need no
+// expected output. See tests/corpus/checkDoc.ts for what those oracles are.
+//
+//   just corpus-sweep                      # the whole corpus
+//   just corpus-sweep --max 100            # smoke it
+//   just corpus-sweep --workers 12
+//   just corpus-sweep --offset 20000 --max 1000
+//   FUTO_CORPUS=/path/to/notes.jsonl.gz just corpus-sweep
+//
+// One chromium, N pages. Each page keeps its editor and re-uses it document
+// after document (setDoc, never navigate) — a page reload per document would
+// cap the whole sweep at a few docs/second and put the run in hours.
+//
+// Output: corpus-report/{failures.jsonl,summary.json} (gitignored). Bodies are
+// never written out: a failure carries the corpus content_hash plus a bounded
+// excerpt around the failure point, and the shrunk repros are small enough to
+// read inline.
+
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createWriteStream, mkdirSync, rmSync, writeFileSync, type WriteStream } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { chromium, type Browser, type Page } from 'playwright';
+
+// @ts-expect-error - slot.mjs is plain JS shared with the shell tooling.
+import { webPort } from '../../scripts/lib/slot.mjs';
+import { attachErrorSink, checkDocument, type PageErrorSink } from './checkDoc.ts';
+import { clusterFailures, type Cluster, type Failure } from './clusters.ts';
+import { loadCorpus, normalizeLineEndings, type CorpusDoc } from './loader.ts';
+import { shrinkDocument } from './shrink.ts';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(HERE, '../..');
+const REPORT_DIR = path.join(REPO, 'corpus-report');
+const DEV_URL = `http://localhost:${webPort()}`;
+
+// The jfedora checkout of the corpus repo. Defaulted rather than required
+// because `just remote` does not propagate local env into the remote shell —
+// the sweep has to work with no arguments at all on the box that has the data.
+const DEFAULT_CORPUS = path.join(
+  homedir(),
+  'Developer/futo-notes-ml/dataset/notes_corpus.jsonl.gz',
+);
+
+// The corpus is 30,995 documents. A run that quietly processed 300 of them and
+// exited green would be the exact silent pass M11 exists to prevent, so a full
+// run asserts an order of magnitude before it is allowed to succeed.
+const EXPECT_MIN_FULL_RUN = 25_000;
+
+interface Options {
+  corpus: string;
+  max?: number;
+  offset: number;
+  workers: number;
+  recycleEvery: number;
+  docTimeoutMs: number;
+  shrink: boolean;
+  expectMin?: number;
+}
+
+function parseOptions(argv: string[]): Options {
+  const value = (name: string): string | undefined => {
+    const index = argv.indexOf(`--${name}`);
+    return index === -1 ? undefined : argv[index + 1];
+  };
+  const number = (name: string, fallback?: number): number | undefined => {
+    const raw = value(name);
+    if (raw === undefined) return fallback;
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) throw new Error(`--${name} expects a number, got '${raw}'`);
+    return parsed;
+  };
+
+  const unknown = argv.filter(
+    (arg, i) =>
+      arg.startsWith('--') &&
+      !['max', 'offset', 'workers', 'recycle', 'timeout', 'expect-min', 'no-shrink'].includes(
+        arg.slice(2),
+      ) &&
+      i >= 0,
+  );
+  if (unknown.length) {
+    throw new Error(
+      `unknown option(s): ${unknown.join(', ')}. ` +
+        'Supported: --max --offset --workers --recycle --timeout --expect-min --no-shrink',
+    );
+  }
+
+  return {
+    corpus: process.env.FUTO_CORPUS || DEFAULT_CORPUS,
+    max: number('max'),
+    offset: number('offset', 0)!,
+    workers: number('workers', 8)!,
+    recycleEvery: number('recycle', 500)!,
+    docTimeoutMs: number('timeout', 45_000)!,
+    shrink: !argv.includes('--no-shrink'),
+    expectMin: number('expect-min'),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Browser lifecycle (mirrors factory/judge/run.ts's boot, minus Obsidian)
+// ---------------------------------------------------------------------------
+
+async function tryFetch(url: string): Promise<void> {
+  const response = await fetch(url, { signal: AbortSignal.timeout(2_000) });
+  if (!response.ok) throw new Error(`${url} -> ${response.status}`);
+}
+
+async function waitForUrl(url: string, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      await tryFetch(url);
+      return;
+    } catch {
+      if (Date.now() > deadline) throw new Error(`dev server never came up on ${url}`);
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+  }
+}
+
+async function startDevServer(): Promise<() => void> {
+  const alreadyUp = await tryFetch(DEV_URL).then(
+    () => true,
+    () => false,
+  );
+  if (alreadyUp) {
+    console.log(`[corpus] reusing dev server on ${DEV_URL}`);
+    return () => {};
+  }
+  console.log(`[corpus] starting pnpm run dev on ${DEV_URL}`);
+  const proc: ChildProcess = spawn('pnpm', ['run', 'dev'], {
+    cwd: REPO,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  proc.stderr?.on('data', (d) => process.stderr.write(`[dev!] ${d}`));
+  await waitForUrl(DEV_URL, 60_000);
+  return () => proc.kill('SIGINT');
+}
+
+async function openEditorPage(page: Page): Promise<void> {
+  await page.goto(`${DEV_URL}/#/note/new`, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('.cm-editor', { timeout: 30_000 });
+  await page.waitForFunction(() => !!(window as unknown as { __driver?: unknown }).__driver, null, {
+    timeout: 30_000,
+  });
+  // tsx/esbuild-transformed in-page callbacks reference __name; the factory
+  // driver needs the same polyfill.
+  await page.evaluate(() => {
+    (window as unknown as { __name: (fn: unknown) => unknown }).__name = (fn) => fn;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Work distribution
+// ---------------------------------------------------------------------------
+
+/**
+ * Serialise `next()` across workers.
+ *
+ * An async generator throws if two callers are inside `next()` at once, and N
+ * pages pulling concurrently is exactly that. Chaining on a promise keeps the
+ * stream single-reader while still handing each worker the next document the
+ * moment it asks — which is also the backpressure: at most `workers` documents
+ * are ever in memory.
+ */
+function sharedPuller<T>(iterable: AsyncIterable<T>): () => Promise<IteratorResult<T>> {
+  const iterator = iterable[Symbol.asyncIterator]();
+  let chain: Promise<unknown> = Promise.resolve();
+  return () => {
+    const pulled = chain.then(() => iterator.next());
+    chain = pulled.then(
+      () => undefined,
+      () => undefined,
+    );
+    return pulled;
+  };
+}
+
+async function withTimeout<T>(work: Promise<T>, ms: number, what: string): Promise<T> {
+  let timer: NodeJS.Timeout;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms: ${what}`)), ms);
+  });
+  try {
+    return await Promise.race([work, timeout]);
+  } finally {
+    clearTimeout(timer!);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The sweep
+// ---------------------------------------------------------------------------
+
+interface Progress {
+  processed: number;
+  failedDocs: number;
+  perCheck: Record<string, number>;
+  startedAt: number;
+}
+
+async function sweep(
+  browser: Browser,
+  options: Options,
+  failuresOut: WriteStream,
+): Promise<{ progress: Progress; failures: Failure[] }> {
+  const pull = sharedPuller(
+    loadCorpus(options.corpus, { max: options.max, offset: options.offset }),
+  );
+  const progress: Progress = {
+    processed: 0,
+    failedDocs: 0,
+    perCheck: {},
+    startedAt: Date.now(),
+  };
+  const failures: Failure[] = [];
+
+  const record = (docFailures: Failure[]) => {
+    if (docFailures.length) progress.failedDocs += 1;
+    for (const failure of docFailures) {
+      failures.push(failure);
+      progress.perCheck[failure.check] = (progress.perCheck[failure.check] ?? 0) + 1;
+      failuresOut.write(JSON.stringify(failure) + '\n');
+    }
+  };
+
+  const report = () => {
+    const seconds = (Date.now() - progress.startedAt) / 1000;
+    const rate = (progress.processed / seconds).toFixed(1);
+    console.log(
+      `[corpus] ${progress.processed} docs | ${rate}/s | ${progress.failedDocs} failing docs | ` +
+        `${failures.length} failures`,
+    );
+  };
+
+  async function worker(index: number): Promise<void> {
+    const page = await browser.newPage();
+    const errors: PageErrorSink = attachErrorSink(page);
+    await openEditorPage(page);
+    let sinceRecycle = 0;
+
+    for (;;) {
+      const next = await pull();
+      if (next.done) break;
+      const doc: CorpusDoc = next.value;
+      const body = normalizeLineEndings(doc.body);
+
+      try {
+        const { failures: docFailures } = await withTimeout(
+          checkDocument(page, errors, { id: doc.id, body }),
+          options.docTimeoutMs,
+          `doc ${doc.id}`,
+        );
+        record(docFailures);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.startsWith('corpus harness fault')) throw error;
+        record([
+          {
+            id: doc.id,
+            check: 'timeout',
+            signature: 'doc exceeded the per-document budget',
+            detail: message.slice(0, 400),
+            excerpt: body.slice(0, 200),
+          },
+        ]);
+        // The page is in an unknown state after a hung evaluate; a fresh load
+        // is the only way to be sure the NEXT document is measured honestly.
+        sinceRecycle = options.recycleEvery;
+      }
+
+      progress.processed += 1;
+      sinceRecycle += 1;
+      if (progress.processed % 500 === 0) report();
+
+      // Periodic reload: the in-memory browser note store accumulates state
+      // across documents, and a leak in the app would otherwise show up as
+      // "the corpus gets slower near the end" rather than as a finding.
+      if (sinceRecycle >= options.recycleEvery) {
+        await openEditorPage(page);
+        sinceRecycle = 0;
+      }
+    }
+
+    await page.close();
+    void index;
+  }
+
+  await Promise.all(Array.from({ length: options.workers }, (_, i) => worker(i)));
+  report();
+  return { progress, failures };
+}
+
+// ---------------------------------------------------------------------------
+// Shrinking the top clusters
+// ---------------------------------------------------------------------------
+
+interface Repro {
+  check: string;
+  signature: string;
+  clusterCount: number;
+  docId: string;
+  originalChars: number;
+  shrunkChars: number;
+  evaluations: number;
+  exhausted: boolean;
+  repro: string;
+}
+
+/** Re-read the corpus once to fetch the bodies of the chosen representatives. */
+async function fetchBodies(corpus: string, ids: Set<string>): Promise<Map<string, string>> {
+  const found = new Map<string, string>();
+  for await (const doc of loadCorpus(corpus)) {
+    if (ids.has(doc.id)) {
+      found.set(doc.id, normalizeLineEndings(doc.body));
+      if (found.size === ids.size) break;
+    }
+  }
+  return found;
+}
+
+async function shrinkTopClusters(
+  browser: Browser,
+  options: Options,
+  clusters: Cluster[],
+  topN = 3,
+): Promise<Repro[]> {
+  const chosen = clusters.slice(0, topN);
+  if (!chosen.length) return [];
+
+  const ids = new Set(chosen.map((cluster) => cluster.ids[0]));
+  console.log(`[corpus] re-reading the corpus for ${ids.size} cluster representative(s)`);
+  const bodies = await fetchBodies(options.corpus, ids);
+
+  const page = await browser.newPage();
+  const errors = attachErrorSink(page);
+  await openEditorPage(page);
+
+  const repros: Repro[] = [];
+  for (const cluster of chosen) {
+    const docId = cluster.ids[0];
+    const body = bodies.get(docId);
+    if (!body) {
+      console.warn(`[corpus] representative ${docId} not found in the corpus — skipping shrink`);
+      continue;
+    }
+    console.log(
+      `[corpus] shrinking ${cluster.check}/${cluster.signature} (${cluster.count} docs, ` +
+        `${body.length} chars)`,
+    );
+
+    // The predicate is signature-specific on purpose: "does anything fail?"
+    // would happily shrink one bug into a different one and report a repro
+    // that never reproduced what it claims to.
+    const stillFails = async (candidate: string): Promise<boolean> => {
+      if (candidate === '') return false;
+      try {
+        const { failures } = await withTimeout(
+          checkDocument(page, errors, { id: docId, body: candidate }),
+          options.docTimeoutMs,
+          `shrink ${docId}`,
+        );
+        return failures.some((f) => f.check === cluster.check && f.signature === cluster.signature);
+      } catch {
+        await openEditorPage(page);
+        return false;
+      }
+    };
+
+    const result = await shrinkDocument(body, stillFails);
+    repros.push({
+      check: cluster.check,
+      signature: cluster.signature,
+      clusterCount: cluster.count,
+      docId,
+      originalChars: body.length,
+      shrunkChars: result.text.length,
+      evaluations: result.evaluations,
+      exhausted: result.exhausted,
+      repro: result.text,
+    });
+    console.log(
+      `[corpus]   -> ${result.text.length} chars in ${result.evaluations} evaluations` +
+        (result.exhausted ? ' (budget exhausted)' : ''),
+    );
+  }
+
+  await page.close();
+  return repros;
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+function printSummary(
+  options: Options,
+  progress: Progress,
+  clusters: Cluster[],
+  repros: Repro[],
+  wallSeconds: number,
+): void {
+  console.log('\n============================ corpus sweep ============================');
+  console.log(`corpus     ${options.corpus}`);
+  console.log(
+    `docs       ${progress.processed} processed, ` +
+      `${progress.processed - progress.failedDocs} clean, ${progress.failedDocs} failing`,
+  );
+  console.log(
+    `wall       ${wallSeconds.toFixed(1)}s (${(progress.processed / wallSeconds).toFixed(1)} docs/s, ` +
+      `${options.workers} workers)`,
+  );
+  console.log('per check  ' + (JSON.stringify(progress.perCheck) || '{}'));
+  console.log('\ntop clusters');
+  for (const cluster of clusters.slice(0, 15)) {
+    console.log(
+      `  ${String(cluster.count).padStart(6)}  ${cluster.check.padEnd(16)} ${cluster.signature}`,
+    );
+    console.log(`          e.g. ${cluster.ids[0]}: ${cluster.sample.detail.slice(0, 160)}`);
+  }
+  if (repros.length) {
+    console.log('\nshrunk repros');
+    for (const repro of repros) {
+      console.log(
+        `\n--- ${repro.check} / ${repro.signature} (${repro.clusterCount} docs) ` +
+          `${repro.originalChars} -> ${repro.shrunkChars} chars, doc ${repro.docId}`,
+      );
+      console.log(JSON.stringify(repro.repro));
+    }
+  }
+  console.log('\nreport     ' + REPORT_DIR);
+  console.log('=====================================================================\n');
+}
+
+async function main(): Promise<number> {
+  const options = parseOptions(process.argv.slice(2));
+  console.log(`[corpus] corpus=${options.corpus} workers=${options.workers}`);
+
+  rmSync(REPORT_DIR, { recursive: true, force: true });
+  mkdirSync(REPORT_DIR, { recursive: true });
+  const failuresOut = createWriteStream(path.join(REPORT_DIR, 'failures.jsonl'), { flags: 'a' });
+
+  const stopDev = await startDevServer();
+  const browser = await chromium.launch({ headless: true });
+  const startedAt = Date.now();
+
+  let progress: Progress;
+  let failures: Failure[];
+  let clusters: Cluster[] = [];
+  let repros: Repro[] = [];
+  try {
+    ({ progress, failures } = await sweep(browser, options, failuresOut));
+    clusters = clusterFailures(failures);
+    if (options.shrink) {
+      repros = await shrinkTopClusters(browser, options, clusters);
+    }
+  } finally {
+    await browser.close();
+    stopDev();
+    await new Promise<void>((resolve) => failuresOut.end(resolve));
+  }
+
+  const wallSeconds = (Date.now() - startedAt) / 1000;
+  writeFileSync(
+    path.join(REPORT_DIR, 'summary.json'),
+    JSON.stringify(
+      {
+        corpus: options.corpus,
+        options: { ...options },
+        wallSeconds,
+        docs: {
+          processed: progress.processed,
+          clean: progress.processed - progress.failedDocs,
+          failing: progress.failedDocs,
+        },
+        failuresPerCheck: progress.perCheck,
+        clusters,
+        repros,
+      },
+      null,
+      2,
+    ) + '\n',
+  );
+
+  printSummary(options, progress, clusters, repros, wallSeconds);
+
+  // M11: a sweep that read nothing, or a fraction of what it should have, must
+  // fail red rather than report a clean corpus.
+  const expectMin = options.expectMin ?? (options.max === undefined ? EXPECT_MIN_FULL_RUN : 1);
+  if (progress.processed === 0) {
+    console.error(`FAIL: processed 0 documents — is ${options.corpus} present and readable?`);
+    return 1;
+  }
+  if (progress.processed < expectMin) {
+    console.error(
+      `FAIL: processed ${progress.processed} documents but expected at least ${expectMin} ` +
+        '(short read — do not treat this as a clean corpus)',
+    );
+    return 1;
+  }
+  if (failures.length) {
+    console.error(
+      `FAIL: ${failures.length} failure(s) across ${progress.failedDocs} document(s) ` +
+        `in ${clusters.length} cluster(s).`,
+    );
+    return 1;
+  }
+  console.log(`PASS: ${progress.processed} documents, no failures.`);
+  return 0;
+}
+
+main().then(
+  (code) => process.exit(code),
+  (error) => {
+    console.error(error);
+    process.exit(1);
+  },
+);

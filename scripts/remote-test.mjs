@@ -551,6 +551,9 @@ export const RSYNC_EXCLUDES = [
   'dist',
   'test-screenshots',
   'perf-results',
+  // `just corpus-sweep` output. Regenerable, and --delete would otherwise wipe
+  // the remote report the moment the next run rsyncs.
+  'corpus-report',
   '.tauri-data',
   '.build',
   '.build-device',

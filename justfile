@@ -396,6 +396,33 @@ test-e2e-rest:
 test-cross-platform:
   pnpm run test:cross-platform
 
+# ── Corpus-scale QA (tier 1): the paste sweep ──
+# Push ~31k real-world markdown notes through the REAL CM6 live-preview editor
+# and assert the three oracles that need no expected output: round-trip
+# integrity (the editor must NEVER mutate the content it was handed — a
+# divergence here is data loss), exception-freedom (pageerror / console error /
+# CM6 extension crash), and factory/judge's existing layout invariants. There is
+# no oracle app and no Obsidian: this is futo-notes only, one chromium with N
+# pages that re-use their editor document after document.
+#
+# The corpus is a SEPARATE repo whose text never lands here. $FUTO_CORPUS
+# overrides the path; the default is the jfedora checkout, so
+# `just remote --rsync corpus-sweep` needs no env (remote-test does not
+# propagate local env into the remote shell).
+#
+#   just corpus-sweep                      # the whole corpus (~31k docs)
+#   just corpus-sweep --max 100            # smoke it
+#   just corpus-sweep --workers 12 --no-shrink
+#   just corpus-sweep --offset 20000 --max 1000
+#
+# Writes corpus-report/{failures.jsonl,summary.json} (gitignored, no bodies —
+# content_hash plus a bounded excerpt), delta-debugs the top 3 clusters down to
+# a minimal repro, and fails red on any failure, an unreadable corpus, or a
+# short read. Like the Playwright suites this runs Linux Chromium remotely and
+# WKWebView-specific paint/IME behavior is out of its reach (M22).
+corpus-sweep *args:
+  pnpm exec tsx tests/corpus/run.ts {{args}}
+
 test-markdown-spec:
   pnpm run test:markdown-spec
 
