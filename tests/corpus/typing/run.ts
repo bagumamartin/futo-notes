@@ -645,6 +645,12 @@ async function main(): Promise<number> {
 
   const cleanups: Array<() => void | Promise<void>> = [];
   let devProc: ChildProcess | null = null;
+  // If the dev server dies, every remaining document fails with
+  // ERR_CONNECTION_REFUSED and the run reports hundreds of "infra errors" that
+  // all describe the same single event — which is what a 300-document jfedora
+  // run did, burying its cause. Keep the server's own last words and stop.
+  let devDied: string | null = null;
+  const devTail: string[] = [];
   const devUp = await tryFetch(DEV_URL).then(
     () => true,
     () => false,
@@ -652,7 +658,18 @@ async function main(): Promise<number> {
   if (!devUp) {
     console.log('[corpus-type] starting pnpm run dev');
     devProc = spawn('pnpm', ['run', 'dev'], { cwd: REPO, stdio: ['ignore', 'pipe', 'pipe'] });
-    devProc.stderr?.on('data', (d) => process.stderr.write(`[dev!] ${d}`));
+    const keepTail = (chunk: Buffer) => {
+      devTail.push(String(chunk).trimEnd());
+      if (devTail.length > 40) devTail.shift();
+    };
+    devProc.stdout?.on('data', keepTail);
+    devProc.stderr?.on('data', (d: Buffer) => {
+      keepTail(d);
+      process.stderr.write(`[dev!] ${d}`);
+    });
+    devProc.on('exit', (code, signal) => {
+      devDied = `pnpm run dev exited (code=${code}, signal=${signal})`;
+    });
     cleanups.push(() => devProc?.kill('SIGINT'));
     await waitForUrl(DEV_URL, 60_000);
   } else {
@@ -693,6 +710,7 @@ async function main(): Promise<number> {
     lanes.map(async (lane) => {
       const worker = await openWorkerPage(browser);
       for (const note of lane) {
+        if (devDied) break;
         try {
           if (await worker.ensureReady()) recoveries += 1;
           const result = await runDocument(worker, note, options);
@@ -715,20 +733,22 @@ async function main(): Promise<number> {
           console.log(
             `[${String(completed).padStart(4)}/${sampled.length}] ${note.id.slice(0, 12)} ERROR ${message}`,
           );
+          if (devDied) break;
         }
       }
-      await worker.page.close();
+      await worker.page.close().catch(() => {});
     }),
   );
 
-  for (const fn of cleanups.reverse()) {
-    try {
-      await fn();
-    } catch {
-      /* teardown must not mask the verdict */
-    }
+  if (devDied) {
+    console.error(`\n[corpus-type] ${devDied} MID-RUN. Its last output:`);
+    for (const line of devTail) console.error(`  [dev] ${line}`);
+    console.error('[corpus-type] every document after that point is void, not a product failure.');
   }
 
+  // Teardown comes AFTER the report is written and printed. `browser.close()`
+  // can hang, and a 23-minute run whose results die in housekeeping is worse
+  // than a leaked chromium.
   writeFileSync(FAILURES_PATH, failures.map((f) => `${JSON.stringify(f)}\n`).join(''));
 
   const clusters: Record<string, { count: number; documents: number; example: Failure }> = {};
@@ -776,6 +796,7 @@ async function main(): Promise<number> {
       'page-error': byType('page-error'),
       'console-error': byType('console-error'),
     },
+    devServerDied: devDied,
     infraErrors,
     clusters,
   };
@@ -796,8 +817,18 @@ async function main(): Promise<number> {
   }
   console.log(`[corpus-type] report: ${path.relative(REPO, SUMMARY_PATH)}`);
 
+  for (const fn of cleanups.reverse()) {
+    // A hung browser.close() must not outlive the report it is cleaning up
+    // after; the process exits explicitly below either way.
+    await Promise.race([
+      Promise.resolve(fn()).catch(() => {}),
+      new Promise((r) => setTimeout(r, 15_000)),
+    ]);
+  }
+
   // M11: no silent green. Each of these is a way for a broken harness to look
   // exactly like a clean run.
+  if (devDied) return 2;
   if (keystrokes === 0) {
     console.error('[corpus-type] typed 0 keystrokes — the harness did not run.');
     return 1;

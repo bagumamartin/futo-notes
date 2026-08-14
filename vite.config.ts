@@ -29,6 +29,9 @@ const IGNORED_WATCH_DIRS = [
   'build',
   'playwright-report',
   'factory/captures',
+  // `just corpus-type` writes its report here. It runs AGAINST this dev server,
+  // so a watched write would make the harness reload the page it is measuring.
+  'corpus-report',
   'apps/android/app/build',
   'apps/android/build',
   'apps/android/app/src/main/assets/editor.html',
