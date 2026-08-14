@@ -149,7 +149,19 @@ async function startDevServer(): Promise<() => void> {
 }
 
 async function loadEditorInto(page: Page): Promise<void> {
-  await page.goto(`${DEV_URL}/#/note/new`, { waitUntil: 'domcontentloaded' });
+  // `page.goto` to a URL that differs only in its FRAGMENT is a same-document
+  // navigation: the JS context survives, `window.__driver` stays live, and
+  // nothing reloads. Proven directly — a `window.__marker` set before a repeat
+  // `goto('/#/note/new')` was still there afterwards, and gone after
+  // `page.reload()`. So the periodic recycle and the post-crash recovery were
+  // both silent no-ops: state accumulated across all 30,995 documents on a page
+  // that never reloaded, which is why the geometry oracle would not reproduce
+  // and why one document's crash poisoned every document after it on that page.
+  if (page.url().startsWith(DEV_URL)) {
+    await page.reload({ waitUntil: 'domcontentloaded' });
+  } else {
+    await page.goto(`${DEV_URL}/#/note/new`, { waitUntil: 'domcontentloaded' });
+  }
   await page.waitForSelector('.cm-editor', { timeout: 30_000 });
   await page.waitForFunction(() => !!(window as unknown as { __driver?: unknown }).__driver, null, {
     timeout: 30_000,
@@ -348,6 +360,13 @@ async function sweep(
           `doc ${doc.id}`,
         );
         record(docFailures);
+        // An editor that threw for THIS document cannot be trusted to measure
+        // the next one — CM6 catches plugin exceptions into console.error, so
+        // a poisoned decoration set survives without ever rejecting the
+        // evaluate. Every exception buys a real reload.
+        if (docFailures.some((failure) => failure.check === 'exception')) {
+          sinceRecycle = options.recycleEvery;
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (message.startsWith('corpus harness fault')) throw error;
