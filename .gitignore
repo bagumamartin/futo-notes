@@ -128,6 +128,12 @@ test-screenshots
 .perf-course-cache/
 perf-results/
 
+# Corpus QA output (`just corpus-type`). Regenerable, and — more importantly —
+# derived from a corpus of other people's real notes that must never land in
+# this repo. The reports carry hashes and short windows, but the directory
+# stays ignored so nothing from a corpus run can be committed by accident.
+corpus-report/
+
 # Factory run captures — screenshots, last-run.json, parity matrices. Only the
 # captures/ dirs: factories/*/ itself holds tracked source (see the
 # rich-text-factory), so a blanket `factories/` ignore would hide real code.

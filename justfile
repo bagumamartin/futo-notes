@@ -515,6 +515,31 @@ factory-summary:
     console.log('\\nWorst scenarios:'); \
     for (const x of fail.slice(0, 15)) console.log(' ', String(x.divergences.length).padStart(3), x.name);"
 
+# ── Corpus QA — tier 2: sampled typing ──
+# Replays real-world markdown notes through the live CM6 editor KEYSTROKE BY
+# KEYSTROKE and checks the interim states a paste-based test can never reach.
+# The oracle needs no hand-written expectations: after N keystrokes the live
+# view's decoration set must equal a FRESH view's over the identical text and
+# selection, so any difference is stale incremental state (a missed
+# invalidation, a decoration cache that outlived its range). The factory's
+# layout invariants run at every checkpoint, page/console errors are attributed
+# to the document and keystroke that produced them, and a failing checkpoint is
+# re-typed one character at a time to pin the exact keystroke.
+#
+#   just corpus-type                                    # 300 docs, seed 1337
+#   just corpus-type --sample 20 --checkpoint 8         # quick local pass
+#   just corpus-type --seed 42 --max-keys 2000 --workers 4
+#   just remote --rsync corpus-type --sample 300        # on the Linux box
+#
+# The corpus is 31k real notes living OUTSIDE this repo (futo-notes-ml) and is
+# never committed here; $FUTO_CORPUS or `--corpus <path>` overrides the default
+# ~/Developer/futo-notes-ml/dataset/notes_corpus.jsonl.gz. Output lands in the
+# gitignored corpus-report/ (summary.json + typing-failures.jsonl, carrying
+# content hashes and ≤200-char windows, never note bodies). Exits non-zero on
+# any divergence, invariant failure, page error, or an empty sample.
+corpus-type *args:
+  pnpm exec tsx tests/corpus/typing/run.ts {{args}}
+
 # Regenerate docs/spec/GAPS.md from the inline `> **Gap:**` notes in
 # docs/spec/*.md (which remain the source of truth).
 spec-gaps:

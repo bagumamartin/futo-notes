@@ -14,6 +14,10 @@ export default defineConfig({
       'markdown-spec/**/*.test.ts',
       'scripts/**/*.test.mjs',
       'tests/lib/**/*.test.mjs',
+      // Corpus harness logic (loader, sampler, decoration diff, bisection).
+      // Pure and fixture-driven — it never reads the real corpus, so it runs
+      // in `just check` on a machine that does not have the dataset.
+      'tests/corpus/**/*.test.ts',
     ],
     mockReset: true,
     // Newer Node releases install an experimental localStorage getter that

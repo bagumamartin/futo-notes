@@ -43,7 +43,7 @@ function isWidgetEl(el: Element): boolean {
   );
 }
 
-function extractDecorations(view: EditorView): DecoratedRange[] {
+export function extractDecorations(view: EditorView): DecoratedRange[] {
   const out: DecoratedRange[] = [];
   const root = view.contentDOM;
   // TreeWalker over elements only — text nodes inherit class context

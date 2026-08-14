@@ -128,6 +128,12 @@
       import('../../../factory/driver/futoNotes').then(({ installDriver }) => {
         if (view) installDriver(view);
       });
+      // The corpus typing harness (tests/corpus/typing/) builds its
+      // from-scratch comparison view out of THIS runtime's extension list, so
+      // "a fresh render of the same text" can't drift from what the app ships.
+      import('../../../factory/driver/corpusTyping').then(({ installCorpusDriver }) => {
+        if (view) installCorpusDriver(view, runtime.extensions);
+      });
     }
 
     return () => {
