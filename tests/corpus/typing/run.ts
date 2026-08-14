@@ -182,15 +182,32 @@ async function openWorkerPage(browser: Browser): Promise<WorkerPage> {
     errors.push({ type: 'console-error', message: msg.text().slice(0, 500), at: keystroke });
   });
 
-  await page.goto(`${DEV_URL}/#/note/new`);
-  await page.waitForSelector('.cm-editor', { timeout: 30_000 });
-  await page.waitForFunction(
-    () => Boolean((window as never as { __corpusDriver?: unknown }).__corpusDriver),
-    null,
-    {
-      timeout: 30_000,
-    },
-  );
+  await page.goto(`${DEV_URL}/#/note/new`, { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('.cm-editor', { timeout: 60_000 });
+  try {
+    await page.waitForFunction(
+      () => Boolean((window as never as { __corpusDriver?: unknown }).__corpusDriver),
+      null,
+      { timeout: 60_000 },
+    );
+  } catch {
+    // A bare "waitForFunction timed out" says nothing about WHY the DEV driver
+    // never installed, and this failed once on a cold remote box for reasons
+    // the timeout hid. Report the page's own account of itself instead.
+    const state = await page.evaluate(() => {
+      const w = window as never as { __driver?: unknown; __corpusDriver?: unknown };
+      return {
+        factoryDriver: Boolean(w.__driver),
+        corpusDriver: Boolean(w.__corpusDriver),
+        editors: document.querySelectorAll('.cm-editor').length,
+        url: location.href,
+      };
+    });
+    throw new Error(
+      `the DEV corpus driver never installed: ${JSON.stringify(state)}; ` +
+        `page errors: ${JSON.stringify(errors.slice(0, 5))}`,
+    );
+  }
   // A real CDP click, not `view.focus()`: reveal decorations key off
   // `hasFocus`, which needs the contentDOM to be the document's activeElement.
   await page.click('.cm-content');
